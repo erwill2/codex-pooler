@@ -8,7 +8,6 @@ import { LiveSocket } from "phoenix_live_view";
 import { hooks as colocatedHooks } from "phoenix-colocated/codex_pooler";
 import topbar from "topbar";
 import { renderSVG } from "uqr";
-import { ClipboardCopy } from "./clipboard_copy.mjs";
 import {
 	adminEscapeTarget,
 	shouldDismissOpenPopoverFromPointer,
