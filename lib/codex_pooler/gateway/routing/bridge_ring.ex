@@ -125,9 +125,9 @@ defmodule CodexPooler.Gateway.Routing.BridgeRing do
         route_state
       )
       |> apply_prompt_cache_locality(prompt_cache_locality)
-      |> apply_routing_priority()
       |> apply_affinity(affinity)
       |> apply_codex_session_preference(session_preference)
+      |> apply_routing_priority()
       |> apply_quota_tier_and_demotions(demotions, model, request_options, route_state)
 
     ring_size = max(settings.bridge_ring_size || @default_ring_size, 1)
@@ -594,9 +594,9 @@ defmodule CodexPooler.Gateway.Routing.BridgeRing do
 
   defp apply_prompt_cache_locality(candidates, _locality), do: candidates
 
-  # Priority is an operator preference layered over the configured strategy.
-  # Keeping the strategy position as the second key makes equal-priority rows
-  # behave exactly as they did before priorities were configured.
+  # Explicit priority outranks soft affinity and session preferences. Keeping
+  # their position as the second key preserves continuity among equal priorities.
+  # Hard continuity filters run before planning; quota tiers and demotions follow.
   defp apply_routing_priority([]), do: []
   defp apply_routing_priority([_] = candidates), do: candidates
 
@@ -604,8 +604,7 @@ defmodule CodexPooler.Gateway.Routing.BridgeRing do
     candidates
     |> Enum.with_index()
     |> Enum.sort_by(fn {{assignment, _identity}, strategy_index} ->
-      {assignment.routing_priority || PoolUpstreamAssignment.default_routing_priority(),
-       strategy_index}
+      {assignment.routing_priority || PoolUpstreamAssignment.default_routing_priority(), strategy_index}
     end)
     |> Enum.map(&elem(&1, 0))
   end

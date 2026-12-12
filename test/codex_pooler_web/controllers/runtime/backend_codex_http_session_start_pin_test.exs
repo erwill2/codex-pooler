@@ -176,6 +176,26 @@ defmodule CodexPoolerWeb.Runtime.BackendCodexHttpSessionStartPinTest do
     end
 
     @tag mode: mode
+    test "#{mode}: a higher priority account takes over a soft-pinned session", %{mode: mode} do
+      s =
+        session_start!(
+          mode,
+          [p: [completed_sse("resp_priority_previous")], b: [completed_sse("resp_priority_selected")]],
+          keep_session?: true
+        )
+
+      Repo.update_all(from(a in PoolUpstreamAssignment, where: a.id == ^s.p.id), set: [routing_priority: 5])
+      Repo.update_all(from(a in PoolUpstreamAssignment, where: a.id == ^s.b.id), set: [routing_priority: 1])
+      assert session_pin(s) == s.p.id
+
+      assert {200, body} = post!(s, "turn-priority-change")
+      assert body =~ "resp_priority_selected"
+      [_predecessor, served] = await_settled!(s, 2)
+      assert attempt_trail(served) == [{s.b.id, "succeeded"}]
+      assert session_pin(s) == s.b.id
+    end
+
+    @tag mode: mode
     test "#{mode}: a pinned account that became unavailable falls through to the other account", %{mode: mode} do
       gate = make_ref()
       s = session_start!(mode, p: [cut_output(gate, "resp_pin_unavailable_first")], b: [completed_sse("resp_pin_unavailable_second")])

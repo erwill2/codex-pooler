@@ -608,6 +608,8 @@ defmodule CodexPoolerWeb.Admin.UpstreamAccountsReadModel.QuotaProjection do
   defp humanize_quota_label("gpt-5.3-codex-spark"), do: "GPT-5.3-Codex-Spark"
   defp humanize_quota_label("gpt_6_astra"), do: "GPT-6-Astra"
   defp humanize_quota_label("gpt-6-astra"), do: "GPT-6-Astra"
+  defp humanize_quota_label("gpt_6_1_sol"), do: "GPT-6.1-Sol"
+  defp humanize_quota_label("gpt-6.1-sol"), do: "GPT-6.1-Sol"
 
   defp humanize_quota_label(label) when is_binary(label) do
     label

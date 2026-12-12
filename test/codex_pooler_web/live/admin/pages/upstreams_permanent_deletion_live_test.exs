@@ -14,7 +14,7 @@ defmodule CodexPoolerWeb.Admin.UpstreamsPermanentDeletionLiveTest do
   setup :register_and_log_in_user
 
   test "failed enqueue keeps both confirmation dialogs alive and reports retry guidance", %{conn: conn} do
-    identity = active_upstream_identity_fixture(%{account_label: "Sample delete failure"})
+    %{identity: identity, assignment: assignment} = upstream_assignment_fixture(pool_fixture(), %{account_label: "Sample delete failure"})
     Repo.query!("CREATE FUNCTION pg_temp.reject_ui_deletion() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.worker = 'CodexPooler.Jobs.UpstreamDeletionWorker' THEN RAISE EXCEPTION 'sample insert failure' USING ERRCODE = 'object_not_in_prerequisite_state'; END IF; RETURN NEW; END $$")
     Repo.query!("CREATE TRIGGER reject_ui_deletion BEFORE INSERT ON oban_jobs FOR EACH ROW EXECUTE FUNCTION pg_temp.reject_ui_deletion()")
 
@@ -29,6 +29,7 @@ defmodule CodexPoolerWeb.Admin.UpstreamsPermanentDeletionLiveTest do
       assert has_element?(view, "##{form}")
       assert has_element?(view, "#flash-error", "upstream deletion could not be queued; retry Delete")
       assert Repo.get!(UpstreamIdentity, identity.id).status == "active"
+      assert Repo.get!(PoolUpstreamAssignment, assignment.id) == assignment
       refute Repo.get!(UpstreamIdentity, identity.id).metadata["permanent_deletion_requested_at"]
     end
   end
@@ -180,8 +181,6 @@ defmodule CodexPoolerWeb.Admin.UpstreamsPermanentDeletionLiveTest do
     %{api_key: api_key} = api_key_fixture(pool)
     request = request_fixture(%{pool: pool, api_key: api_key}, %{status: "in_progress", completed_at: nil})
     attempt_fixture(request, assignment, %{status: "in_progress", completed_at: nil})
-    assert {:ok, _result} = PoolAssignments.delete_pool_assignment(pool, assignment)
-
     {:ok, view, _html} = live(conn, ~p"/admin/upstreams")
     view |> element("#delete-upstream-account-#{identity.id}") |> render_click()
     submit_delete(view, identity, identity.account_label)
@@ -208,7 +207,14 @@ defmodule CodexPoolerWeb.Admin.UpstreamsPermanentDeletionLiveTest do
     assert Repo.get!(UpstreamIdentity, identity.id).account_label == "Renamed account"
   end
 
-  test "Delete requires removal from every Pool, including disabled assignments", %{conn: conn} do
+  for status <- UpstreamIdentity.statuses() do
+    @status status
+    test "Delete is available for an #{@status} account in both account views", %{conn: conn} do
+      assert_status_deletion(conn, @status)
+    end
+  end
+
+  test "Delete removes every Pool assignment, including disabled assignments", %{conn: conn} do
     first_pool = pool_fixture()
     second_pool = pool_fixture()
     %{identity: identity, assignment: first_assignment} = upstream_assignment_fixture(first_pool)
@@ -217,21 +223,40 @@ defmodule CodexPoolerWeb.Admin.UpstreamsPermanentDeletionLiveTest do
              PoolAssignments.create_pool_assignment(second_pool, identity, %{status: "disabled"})
 
     {:ok, view, _html} = live(conn, ~p"/admin/upstreams")
-    reason = "Remove this account from all Pools before deleting it."
-    assert has_element?(view, "#delete-upstream-account-#{identity.id}[disabled][title='#{reason}']")
-    render_click(view, "open_delete_account", %{"id" => identity.id})
-    refute has_element?(view, "#delete-upstream-account-dialog")
-
-    assert {:ok, _result} = PoolAssignments.delete_pool_assignment(first_pool, first_assignment)
-    {:ok, cockpit, _html} = live(conn, ~p"/admin/upstreams/#{identity.id}")
-    assert has_element?(cockpit, "#cockpit-delete-upstream-account-#{identity.id}[disabled][title='#{reason}']")
-
-    assert {:ok, _result} = PoolAssignments.delete_pool_assignment(second_pool, second_assignment)
-    {:ok, view, _html} = live(conn, ~p"/admin/upstreams")
     assert has_element?(view, "#delete-upstream-account-#{identity.id}:not([disabled])")
+    {:ok, cockpit, _html} = live(conn, ~p"/admin/upstreams/#{identity.id}")
+    assert has_element?(cockpit, "#cockpit-delete-upstream-account-#{identity.id}:not([disabled])")
     view |> element("#delete-upstream-account-#{identity.id}") |> render_click()
     submit_delete(view, identity, identity.account_label)
     refute Repo.get(UpstreamIdentity, identity.id)
+    refute Repo.get(PoolUpstreamAssignment, first_assignment.id)
+    refute Repo.get(PoolUpstreamAssignment, second_assignment.id)
+  end
+
+  defp assert_status_deletion(conn, status) do
+    for surface <- [:index, :cockpit] do
+      %{identity: identity, assignment: assignment} =
+        upstream_assignment_fixture(pool_fixture(), %{identity_status: status, assignment_status: status})
+
+      {route, trigger, form} =
+        case surface do
+          :index -> {~p"/admin/upstreams", "delete-upstream-account-#{identity.id}", "delete-upstream-account-form"}
+          :cockpit -> {~p"/admin/upstreams/#{identity.id}", "cockpit-delete-upstream-account-#{identity.id}", "cockpit-delete-upstream-account-form"}
+        end
+
+      {:ok, view, _html} = live(conn, route)
+      assert has_element?(view, "##{trigger}:not([disabled])")
+      view |> element("##{trigger}") |> render_click()
+      view |> element("##{form}") |> render_submit(%{"upstream_delete" => %{"id" => identity.id, "confirmation_label" => identity.account_label}})
+
+      case surface do
+        :index -> refute has_element?(view, "#upstream-account-#{identity.id}")
+        :cockpit -> assert_redirect(view, ~p"/admin/upstreams")
+      end
+
+      refute Repo.get(UpstreamIdentity, identity.id)
+      refute Repo.get(PoolUpstreamAssignment, assignment.id)
+    end
   end
 
   defp legacy_account(pool) do

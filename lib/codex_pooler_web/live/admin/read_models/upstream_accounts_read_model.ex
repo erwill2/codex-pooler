@@ -308,18 +308,6 @@ defmodule CodexPoolerWeb.Admin.UpstreamAccountsReadModel do
     Enum.filter(pools, &MapSet.member?(visible_pool_ids, &1.id))
   end
 
-  defp visible_assigned_identities(scope, assignments) do
-    scope
-    |> Upstreams.list_visible_upstream_identities()
-    |> Enum.filter(&Map.has_key?(assignments, &1.id))
-  end
-
-  defp pool_filter_selected?(%{"pool_id" => pool_id})
-       when is_binary(pool_id) and pool_id != "",
-       do: true
-
-  defp pool_filter_selected?(_filters), do: false
-
   @spec oauth_flow_state(term(), [term()], DateTimeDisplay.preferences(), keyword()) ::
           oauth_flow_state()
   def oauth_flow_state(scope, pools, datetime_preferences, opts \\ [])

@@ -161,6 +161,128 @@ defmodule CodexPooler.Gateway.Routing.BridgeRingTest do
     end
   end
 
+  describe "plan_route/1 routing priority precedence" do
+    for strategy <- ["bridge_ring", "deterministic_rotation", "least_recent_success", "quota_first"] do
+      @tag routing_strategy: strategy
+      test "#{strategy} keeps numeric priority ahead of an existing affinity when truncating the ring", %{routing_strategy: strategy} do
+        setup = routing_setup(2)
+        candidates = Enum.zip_with(setup.candidates, [1, 5], &prioritize_candidate/2)
+        [{priority_assignment, _priority_identity}, {sticky_assignment, sticky_identity}] = candidates
+        seed = "priority-before-affinity-#{strategy}"
+
+        insert_affinity!(setup, sticky_assignment, sticky_identity, seed)
+
+        plan = plan_for(setup, strategy, seed, candidates: candidates, ring_size: 1)
+
+        assert plan.affinity.status == "hit"
+        assert plan.selected_assignment_id == priority_assignment.id
+        assert candidate_ids(plan.candidates) == [priority_assignment.id]
+      end
+
+      for {kind, preference_option} <- [
+            {"pinned", :session_assignment_id},
+            {"recreated", :recreated_from_assignment_id},
+            {"previous_window", :previous_window_assignment_id}
+          ] do
+        @tag routing_strategy: strategy, preference_kind: kind, preference_option: preference_option
+        test "#{strategy} keeps numeric priority ahead of a #{kind} session preference", %{
+          routing_strategy: strategy,
+          preference_kind: kind,
+          preference_option: preference_option
+        } do
+          setup = routing_setup(2)
+          candidates = Enum.zip_with(setup.candidates, [1, 5], &prioritize_candidate/2)
+          [{priority_assignment, _priority_identity}, {sticky_assignment, _sticky_identity}] = candidates
+          opts = [{:candidates, candidates}, {preference_option, sticky_assignment.id}]
+
+          plan = plan_for(setup, strategy, "priority-before-#{kind}-#{strategy}", opts)
+
+          assert plan.request_metadata["session_preference_kind"] == kind
+          assert plan.selected_assignment_id == priority_assignment.id
+          assert candidate_ids(plan.candidates) == [priority_assignment.id, sticky_assignment.id]
+        end
+      end
+    end
+
+    for {kind, preference_option} <- [
+          {"pinned", :session_assignment_id},
+          {"recreated", :recreated_from_assignment_id},
+          {"previous_window", :previous_window_assignment_id}
+        ] do
+      @tag preference_kind: kind, preference_option: preference_option
+      test "equal numeric priorities preserve a #{kind} session preference", %{
+        preference_kind: kind,
+        preference_option: preference_option
+      } do
+        setup = routing_setup(2)
+        candidates = Enum.map(setup.candidates, &prioritize_candidate(&1, 5))
+        [{_other_assignment, _other_identity}, {sticky_assignment, _sticky_identity}] = candidates
+        seed = seed_avoiding_assignment(candidates, sticky_assignment.id)
+        opts = [{:candidates, candidates}, {preference_option, sticky_assignment.id}]
+
+        plan = plan_for(setup, "bridge_ring", seed, opts)
+
+        assert plan.request_metadata["session_preference_kind"] == kind
+        assert plan.selected_assignment_id == sticky_assignment.id
+      end
+    end
+
+    test "equal numeric priorities preserve an existing affinity" do
+      setup = routing_setup(2)
+      candidates = Enum.map(setup.candidates, &prioritize_candidate(&1, 5))
+      [{_other_assignment, _other_identity}, {sticky_assignment, sticky_identity}] = candidates
+      seed = seed_avoiding_assignment(candidates, sticky_assignment.id)
+      insert_affinity!(setup, sticky_assignment, sticky_identity, seed)
+
+      plan = plan_for(setup, "bridge_ring", seed, candidates: candidates)
+
+      assert plan.affinity.status == "hit"
+      assert plan.selected_assignment_id == sticky_assignment.id
+    end
+
+    test "numeric priority and session affinity cannot promote a demoted account ahead of a healthy account" do
+      %{setup: setup, candidates: original_candidates, route_state: route_state} =
+        tiered_setup([:ordinary, :ordinary])
+
+      candidates = Enum.zip_with(original_candidates, [1, 5], &prioritize_candidate/2)
+      [{priority_assignment, priority_identity}, {healthy_assignment, _healthy_identity}] = candidates
+      seed = "priority-preserves-demotion"
+      insert_affinity!(setup, priority_assignment, priority_identity, seed)
+      insert_demotion!(setup, priority_assignment, priority_identity, "upstream_5xx")
+
+      plan =
+        plan_for(setup, "bridge_ring", seed,
+          candidates: candidates,
+          route_state: route_state,
+          session_assignment_id: priority_assignment.id
+        )
+
+      assert Map.has_key?(plan.demotions, priority_assignment.id)
+      assert candidate_ids(plan.candidates) == [healthy_assignment.id, priority_assignment.id]
+      assert plan.selected_assignment_id == healthy_assignment.id
+    end
+
+    test "numeric priority and session affinity cannot promote a windowless account ahead of an ordinary quota account" do
+      %{setup: setup, candidates: original_candidates, route_state: route_state} =
+        tiered_setup([:windowless, :ordinary])
+
+      candidates = Enum.zip_with(original_candidates, [1, 5], &prioritize_candidate/2)
+      [{windowless_assignment, windowless_identity}, {ordinary_assignment, _ordinary_identity}] = candidates
+      seed = "priority-preserves-quota-tier"
+      insert_affinity!(setup, windowless_assignment, windowless_identity, seed)
+
+      plan =
+        plan_for(setup, "bridge_ring", seed,
+          candidates: candidates,
+          route_state: route_state,
+          session_assignment_id: windowless_assignment.id
+        )
+
+      assert candidate_ids(plan.candidates) == [ordinary_assignment.id, windowless_assignment.id]
+      assert plan.selected_assignment_id == ordinary_assignment.id
+    end
+  end
+
   describe "plan_route/1 deterministic distribution" do
     test "bridge_ring distributes first selection across fixed request seeds" do
       setup = routing_setup(3)
@@ -2165,6 +2287,20 @@ defmodule CodexPooler.Gateway.Routing.BridgeRingTest do
             codex_session: %CodexSession{
               pool_upstream_assignment_id: nil,
               recreated_from_assignment_id: assignment_id
+            }
+          )
+
+        :error ->
+          request_options
+      end
+
+    request_options =
+      case Keyword.fetch(opts, :previous_window_assignment_id) do
+        {:ok, assignment_id} ->
+          RequestOptions.put_continuity(request_options,
+            codex_session: %CodexSession{
+              pool_upstream_assignment_id: nil,
+              previous_window_assignment_id: assignment_id
             }
           )
 

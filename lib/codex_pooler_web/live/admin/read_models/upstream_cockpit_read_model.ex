@@ -862,8 +862,7 @@ defmodule CodexPoolerWeb.Admin.UpstreamCockpitReadModel do
   defp deletion_unavailable_reason(%{deletion_state: :in_progress}),
     do: "account deletion is already in progress"
 
-  defp deletion_unavailable_reason(%{assignments: [_ | _]}),
-    do: "Remove this account from all Pools before deleting it."
+  defp deletion_unavailable_reason(%{can_delete?: true}), do: nil
 
   defp deletion_unavailable_reason(_account),
     do: "You do not have permission to permanently delete this account."

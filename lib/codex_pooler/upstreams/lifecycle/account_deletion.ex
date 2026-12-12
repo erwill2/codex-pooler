@@ -69,8 +69,7 @@ defmodule CodexPooler.Upstreams.Lifecycle.AccountDeletion do
     with {:ok, id} <- identity_id(identity_or_id),
          %UpstreamIdentity{} = identity <- Repo.get(UpstreamIdentity, id),
          assignments = assignments(identity.id),
-         :ok <- authorize_assignments(scope, assignments),
-         :ok <- require_unassigned(assignments) do
+         :ok <- authorize_assignments(scope, assignments) do
       {:ok, identity}
     else
       nil -> {:error, error(:upstream_identity_not_found, "upstream account was not found")}
@@ -87,14 +86,14 @@ defmodule CodexPooler.Upstreams.Lifecycle.AccountDeletion do
     visible_pools = scope |> Pools.list_visible_pools() |> MapSet.new(& &1.id)
 
     assignments_by_identity =
-      Repo.all(from assignment in PoolUpstreamAssignment, where: assignment.upstream_identity_id in ^identity_ids, select: %{upstream_identity_id: assignment.upstream_identity_id, pool_id: assignment.pool_id, status: assignment.status})
+      Repo.all(from assignment in PoolUpstreamAssignment, where: assignment.upstream_identity_id in ^identity_ids, select: %{upstream_identity_id: assignment.upstream_identity_id, pool_id: assignment.pool_id})
       |> Enum.group_by(& &1.upstream_identity_id)
 
     Map.new(identity_ids, fn id ->
       assignments = Map.get(assignments_by_identity, id, [])
       pool_ids = Enum.map(assignments, & &1.pool_id)
       allowed? = owner? or (pool_ids != [] and Enum.all?(pool_ids, &MapSet.member?(visible_pools, &1)))
-      {id, MapSet.member?(existing, id) and allowed? and require_unassigned(assignments) == :ok}
+      {id, MapSet.member?(existing, id) and allowed?}
     end)
   end
 
@@ -110,11 +109,11 @@ defmodule CodexPooler.Upstreams.Lifecycle.AccountDeletion do
 
     with [identity] <- identities,
          :ok <- authorize_assignments(scope, assignments),
-         :ok <- require_unassigned(assignments),
          :ok <- validate_confirmation(identity, attrs) do
       timestamp = DateTime.utc_now() |> DateTime.truncate(:microsecond)
       metadata = Map.put_new(identity.metadata || %{}, @marker, DateTime.to_iso8601(timestamp))
       identity = identity |> Ecto.Changeset.change(status: "deleted", disabled_at: identity.disabled_at || timestamp, updated_at: timestamp, metadata: metadata) |> Repo.update!()
+      assignments = mark_assignments_deleted(assignments, timestamp)
       Secrets.revoke_active_secrets(identity.id, timestamp)
 
       job =
@@ -130,6 +129,20 @@ defmodule CodexPooler.Upstreams.Lifecycle.AccountDeletion do
       [] -> Repo.rollback(error(:upstream_identity_not_found, "upstream account was not found"))
       {:error, reason} -> Repo.rollback(reason)
     end
+  end
+
+  defp mark_assignments_deleted(assignments, timestamp) do
+    Enum.map(assignments, fn assignment ->
+      assignment
+      |> Ecto.Changeset.change(
+        status: "deleted",
+        health_status: "disabled",
+        eligibility_status: "ineligible",
+        disabled_at: assignment.disabled_at || timestamp,
+        updated_at: timestamp
+      )
+      |> Repo.update!()
+    end)
   end
 
   defp try_immediate(identity_id, actor_id) do
@@ -224,7 +237,7 @@ defmodule CodexPooler.Upstreams.Lifecycle.AccountDeletion do
         :gone
 
       %{identities: [%UpstreamIdentity{status: "deleted", metadata: %{@marker => _}} = identity], assignments: assignments} ->
-        with :ok <- require_unassigned(assignments), do: operation.(identity, assignments)
+        operation.(identity, assignments)
 
       _other ->
         {:cancel, :upstream_account_not_deleting}
@@ -296,14 +309,6 @@ defmodule CodexPooler.Upstreams.Lifecycle.AccountDeletion do
     case Pools.require_capability(scope, Pools.capability(:pool_operate), pool_id: pool_id) do
       {:ok, _decision} -> {:cont, :ok}
       {:error, reason} -> {:halt, {:error, reason}}
-    end
-  end
-
-  defp require_unassigned(assignments) do
-    if Enum.all?(assignments, &(&1.status == "deleted")) do
-      :ok
-    else
-      {:error, error(:upstream_account_assigned, "remove this account from all Pools before deleting it")}
     end
   end
 

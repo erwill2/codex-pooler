@@ -70,25 +70,10 @@ defmodule CodexPooler.Upstreams.AccountDeletionTest do
     assert Repo.get!(UpstreamIdentity, identity.id).status == "deleted"
   end
 
-  for status <- ["active", "deleted"] do
+  for status <- UpstreamIdentity.statuses() do
     @status status
     test "permanently removes an #{@status} account and its encrypted credentials", %{scope: scope} do
-      %{identity: identity, assignment: assignment} = active_upstream_assignment_fixture()
-
-      assert {:ok, [quota]} = Windows.upsert_quota_windows(identity, [%{window_kind: "primary", window_minutes: 300, used_percent: Decimal.new("12"), source: "codex_usage_api", freshness_state: "fresh"}])
-
-      if @status == "deleted" do
-        identity |> change(status: "deleted") |> Repo.update!()
-        assignment |> change(status: "deleted", eligibility_status: "ineligible") |> Repo.update!()
-      else
-        remove_from_pool(assignment)
-      end
-
-      assert Repo.exists?(from secret in EncryptedSecret, where: secret.upstream_identity_id == ^identity.id)
-      assert {:ok, %{status: :deleted, secret_status: :missing}} = Upstreams.delete_account_for_scope(scope, identity.id)
-      assert_account_absent(identity.id, assignment.id)
-      refute Repo.get(AccountQuotaWindow, quota.id)
-      assert :gone = Upstreams.continue_account_deletion(identity.id, scope.user.id, deadline())
+      assert_status_deletion(scope, @status)
     end
   end
 
@@ -132,15 +117,13 @@ defmodule CodexPooler.Upstreams.AccountDeletionTest do
     refute Repo.exists?(from row in DailyRollup, where: row.upstream_identity_id == ^fixture.identity.id or row.pool_upstream_assignment_id == ^fixture.assignment.id)
   end
 
-  test "an admin must operate every retained Pool, including deleted assignments", %{owner: owner} do
+  test "an admin must operate every Pool, including deleted assignments", %{owner: owner} do
     %{user: admin} = operator_fixture(owner, %{"email" => unique_user_email()})
     first_pool = pool_fixture()
     second_pool = pool_fixture()
     %{identity: identity, assignment: first_assignment} = active_upstream_assignment_fixture(first_pool)
     {:ok, second_assignment} = PoolAssignments.create_pool_assignment(second_pool, identity)
     second_assignment |> change(status: "deleted", eligibility_status: "ineligible") |> Repo.update!()
-    first_assignment = remove_from_pool(first_assignment)
-    identity = identity |> change(status: "deleted") |> Repo.update!()
     operator_pool_assignment_fixture(admin, first_pool)
     scope = Scope.for_user(admin)
     secrets = Repo.all(from secret in EncryptedSecret, where: secret.upstream_identity_id == ^identity.id)
@@ -171,7 +154,7 @@ defmodule CodexPooler.Upstreams.AccountDeletionTest do
     %{user: admin} = operator_fixture(owner, %{"email" => unique_user_email()})
     pool = pool_fixture()
     operator_pool_assignment_fixture(admin, pool)
-    %{identity: allowed} = upstream_assignment_fixture(pool, %{identity_status: "deleted", assignment_status: "deleted"})
+    %{identity: allowed} = upstream_assignment_fixture(pool)
     %{identity: shared} = upstream_assignment_fixture(pool)
     {:ok, _} = PoolAssignments.create_pool_assignment(pool_fixture(), shared)
     orphan = active_upstream_identity_fixture()
@@ -179,12 +162,11 @@ defmodule CodexPooler.Upstreams.AccountDeletionTest do
     ids = [allowed.id, shared.id, orphan.id, missing]
 
     assert Upstreams.account_deletion_permissions(Scope.for_user(admin), ids) == %{allowed.id => true, shared.id => false, orphan.id => false, missing => false}
-    assert Upstreams.account_deletion_permissions(owner_scope, ids) == %{allowed.id => true, shared.id => false, orphan.id => true, missing => false}
+    assert Upstreams.account_deletion_permissions(owner_scope, ids) == %{allowed.id => true, shared.id => true, orphan.id => true, missing => false}
   end
 
   test "confirmation checks the freshly stored label before any deletion write", %{scope: scope} do
     %{identity: identity, assignment: assignment} = active_upstream_assignment_fixture()
-    assignment = remove_from_pool(assignment)
     updated = identity |> change(account_label: "Renamed account") |> Repo.update!()
     secrets = Repo.all(from secret in EncryptedSecret, where: secret.upstream_identity_id == ^identity.id)
     assert {:error, %{code: :confirmation_mismatch}} = Upstreams.delete_account_for_scope(scope, identity.id, %{confirmation_label: identity.account_label})
@@ -204,13 +186,13 @@ defmodule CodexPooler.Upstreams.AccountDeletionTest do
       key = api_key_fixture(pool)
       request = request_fixture(key, %{status: @request_status})
       attempt = attempt_fixture(request, assignment, %{status: @attempt_status})
-      remove_from_pool(assignment)
 
       assert {:deleting, _} = Upstreams.delete_account_for_scope(scope, identity.id)
       pending = Repo.get!(UpstreamIdentity, identity.id)
       assert pending.status == "deleted"
       assert is_binary(pending.metadata["permanent_deletion_requested_at"])
       assert Repo.get!(PoolUpstreamAssignment, assignment.id).status == "deleted"
+      assert Repo.get!(PoolUpstreamAssignment, assignment.id).health_status == "disabled"
       assert Repo.get!(PoolUpstreamAssignment, assignment.id).eligibility_status == "ineligible"
       refute Repo.exists?(from secret in EncryptedSecret, where: secret.upstream_identity_id == ^identity.id and secret.status == "active")
       assert Upstreams.account_deletion_states([identity.id]) == %{identity.id => :in_progress}
@@ -243,7 +225,6 @@ defmodule CodexPooler.Upstreams.AccountDeletionTest do
     fixture = accounting_setup()
     assert {:ok, reserved} = Accounting.reserve(fixture.auth, fixture.model, %{"model" => fixture.model.exposed_model_id, "max_output_tokens" => 5}, %{correlation_id: "delete-drain-#{System.unique_integer([:positive])}"})
     assert {:ok, attempt} = Accounting.create_attempt(reserved.request, fixture.assignment)
-    remove_from_pool(fixture.assignment)
 
     assert {:deleting, _} = Upstreams.delete_account_for_scope(scope, fixture.identity.id)
     assert :more = Upstreams.continue_account_deletion(fixture.identity.id, scope.user.id, deadline())
@@ -283,14 +264,46 @@ defmodule CodexPooler.Upstreams.AccountDeletionTest do
     end
   end
 
-  test "assigned accounts cannot be deleted even by the instance owner", %{scope: scope} do
+  test "deletion removes assignments from every Pool regardless of assignment status", %{scope: scope} do
     %{identity: identity, assignment: assignment} = active_upstream_assignment_fixture()
+
+    assignments =
+      for status <- PoolUpstreamAssignment.statuses() do
+        {:ok, assignment} = PoolAssignments.create_pool_assignment(pool_fixture(), identity, %{status: status})
+        assignment
+      end
+
+    assert {:ok, %{status: :deleted}} = Upstreams.delete_account_for_scope(scope, identity.id)
+    assert_account_absent(identity.id, assignment.id)
+    for assignment <- assignments, do: refute(Repo.get(PoolUpstreamAssignment, assignment.id))
+  end
+
+  test "deletion enqueue failure restores all assigned Pool states", %{scope: scope} do
+    %{identity: identity, assignment: assignment} = active_upstream_assignment_fixture()
+    {:ok, disabled} = PoolAssignments.create_pool_assignment(pool_fixture(), identity, %{status: "disabled"})
     secrets = Repo.all(from secret in EncryptedSecret, where: secret.upstream_identity_id == ^identity.id)
-    assert {:error, %{code: :upstream_account_assigned}} = Upstreams.delete_account_for_scope(scope, identity.id)
+    Repo.query!("CREATE FUNCTION pg_temp.reject_assigned_deletion() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.worker = 'CodexPooler.Jobs.UpstreamDeletionWorker' THEN RAISE EXCEPTION 'sample insert failure' USING ERRCODE = 'object_not_in_prerequisite_state'; END IF; RETURN NEW; END $$")
+    Repo.query!("CREATE TRIGGER reject_assigned_deletion BEFORE INSERT ON oban_jobs FOR EACH ROW EXECUTE FUNCTION pg_temp.reject_assigned_deletion()")
+
+    assert {:error, %{code: :upstream_deletion_unavailable}} = Upstreams.delete_account_for_scope(scope, identity.id)
     assert Repo.get!(UpstreamIdentity, identity.id) == identity
     assert Repo.get!(PoolUpstreamAssignment, assignment.id) == assignment
+    assert Repo.get!(PoolUpstreamAssignment, disabled.id) == disabled
     assert Repo.all(from secret in EncryptedSecret, where: secret.upstream_identity_id == ^identity.id) == secrets
     assert deletion_jobs(identity.id) == []
+  end
+
+  defp assert_status_deletion(scope, status) do
+    %{identity: identity, assignment: assignment} = active_upstream_assignment_fixture()
+    identity |> change(status: status) |> Repo.update!()
+    assignment |> change(status: status) |> Repo.update!()
+    assert {:ok, [quota]} = Windows.upsert_quota_windows(identity, [%{window_kind: "primary", window_minutes: 300, used_percent: Decimal.new("12"), source: "codex_usage_api", freshness_state: "fresh"}])
+
+    assert Repo.exists?(from secret in EncryptedSecret, where: secret.upstream_identity_id == ^identity.id)
+    assert {:ok, %{status: :deleted, secret_status: :missing}} = Upstreams.delete_account_for_scope(scope, identity.id)
+    assert_account_absent(identity.id, assignment.id)
+    refute Repo.get(AccountQuotaWindow, quota.id)
+    assert :gone = Upstreams.continue_account_deletion(identity.id, scope.user.id, deadline())
   end
 
   defp remove_from_pool(assignment) do

@@ -171,3 +171,8 @@ if config_env() == :prod do
 
   config :codex_pooler, CodexPooler.Mailer, []
 end
+
+if client_version = System.get_env("CODEX_CLIENT_VERSION") do
+  catalog_config = Application.get_env(:codex_pooler, CodexPooler.Catalog, [])
+  config :codex_pooler, CodexPooler.Catalog, Keyword.put(catalog_config, :codex_client_version, client_version)
+end

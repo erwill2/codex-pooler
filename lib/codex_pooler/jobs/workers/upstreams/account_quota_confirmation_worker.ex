@@ -24,13 +24,14 @@ defmodule CodexPooler.Jobs.AccountQuotaConfirmationWorker do
   alias CodexPooler.Upstreams.Quota.Windows
   alias CodexPooler.Upstreams.Quota.Windows.EvidenceStore
   alias CodexPooler.Upstreams.Schemas.{PoolUpstreamAssignment, UpstreamIdentity}
+  alias CodexPooler.Upstreams.StatusVocabulary.Assignment, as: AssignmentStatus
 
   @manual_triggers ~w(admin_upstreams_live admin_upstream_cockpit_live)
   @settle_buffer_seconds 5
   @reconcilable_statuses [
-    PoolUpstreamAssignment.active_status(),
-    PoolUpstreamAssignment.refresh_due_status(),
-    PoolUpstreamAssignment.refresh_failed_status()
+    AssignmentStatus.active_status(),
+    AssignmentStatus.refresh_due_status(),
+    AssignmentStatus.refresh_failed_status()
   ]
 
   @spec enqueue_if_pending(map(), String.t()) ::

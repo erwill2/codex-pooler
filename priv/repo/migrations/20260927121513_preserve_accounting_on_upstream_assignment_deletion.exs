@@ -9,6 +9,8 @@ defmodule CodexPooler.Repo.Migrations.PreserveAccountingOnUpstreamAssignmentDele
     execute(fn ->
       catalog_change(fn ->
         repo().query!("ALTER TABLE public.attempts ALTER COLUMN pool_upstream_assignment_id DROP NOT NULL")
+        repo().query!("UPDATE public.attempts SET pool_upstream_assignment_id = NULL WHERE pool_upstream_assignment_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM public.pool_upstream_assignments WHERE id = attempts.pool_upstream_assignment_id)")
+        repo().query!("UPDATE public.codex_sessions SET pool_upstream_assignment_id = NULL WHERE pool_upstream_assignment_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM public.pool_upstream_assignments WHERE id = codex_sessions.pool_upstream_assignment_id)")
         replace_assignment_constraint("attempts", "SET NULL")
         replace_assignment_constraint("codex_sessions", "SET NULL")
       end)
@@ -52,7 +54,7 @@ defmodule CodexPooler.Repo.Migrations.PreserveAccountingOnUpstreamAssignmentDele
 
   defp replace_assignment_constraint(table, action) do
     name = "#{table}_pool_upstream_assignment_id_fkey"
-    repo().query!("ALTER TABLE public.#{table} DROP CONSTRAINT #{name}")
+    repo().query!("ALTER TABLE public.#{table} DROP CONSTRAINT IF EXISTS #{name}")
     repo().query!("ALTER TABLE public.#{table} ADD CONSTRAINT #{name} FOREIGN KEY (pool_upstream_assignment_id) REFERENCES public.pool_upstream_assignments(id) ON DELETE #{action} NOT VALID")
   end
 

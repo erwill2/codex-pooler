@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+### Bug Fixes
+
+* **upstreams:** allow account deletion in every status without removing Pool assignments first.
+* **gateway:** honor upstream routing priorities ahead of soft session affinity while preserving hard continuity and quota safeguards.
+
 ## [0.11.4](https://github.com/icoretech/codex-pooler/compare/codex-pooler-v0.11.3...codex-pooler-v0.11.4) (2026-10-08)
 
 

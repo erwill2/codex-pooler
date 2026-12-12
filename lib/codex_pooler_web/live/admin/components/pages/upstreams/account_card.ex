@@ -640,7 +640,6 @@ defmodule CodexPoolerWeb.Admin.UpstreamPageComponents.AccountCard do
         class="btn btn-ghost btn-sm btn-square"
         tabindex="0"
         aria-label={"Actions for #{@account.label}"}
-        title={"Actions for #{@account.label}"}
         title={actions_menu_title(@account)}
       >
         <.icon name="hero-ellipsis-vertical" class="size-5" />
@@ -659,7 +658,7 @@ defmodule CodexPoolerWeb.Admin.UpstreamPageComponents.AccountCard do
             disabled={@account.identity.status == "deleted"}
           />
         </li>
-        <li>
+        <li :if={@account.identity.status != "deleted"}>
           <AdminComponents.dropdown_action_item
             id={"rename-upstream-account-#{@account.identity.id}"}
             icon="hero-pencil-square"
@@ -763,7 +762,7 @@ defmodule CodexPoolerWeb.Admin.UpstreamPageComponents.AccountCard do
             disabled={!refreshable?(@account.identity.status)}
           />
         </li>
-        <li>
+        <li :if={@account.identity.status != "deleted"}>
           <AdminComponents.dropdown_action_item
             id={"saved-reset-policy-upstream-account-#{@account.identity.id}"}
             icon="hero-building-library-micro"
@@ -795,9 +794,6 @@ defmodule CodexPoolerWeb.Admin.UpstreamPageComponents.AccountCard do
     do: "Account deletion is already in progress."
 
   defp delete_unavailable_reason(%{can_delete?: true}), do: nil
-
-  defp delete_unavailable_reason(%{assignments: [_ | _]}),
-    do: "Remove this account from all Pools before deleting it."
 
   defp delete_unavailable_reason(_account),
     do: "You do not have permission to permanently delete this account."

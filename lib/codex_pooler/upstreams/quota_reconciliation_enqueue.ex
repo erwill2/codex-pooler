@@ -7,15 +7,16 @@ defmodule CodexPooler.Upstreams.QuotaReconciliationEnqueue do
 
   alias CodexPooler.Upstreams.Assignments.PoolAssignments
   alias CodexPooler.Upstreams.Lifecycle.{AccountAudit, AccountLifecycle}
-  alias CodexPooler.Upstreams.Schemas.{PoolUpstreamAssignment, UpstreamIdentity}
+  alias CodexPooler.Upstreams.Schemas.UpstreamIdentity
   alias CodexPooler.Upstreams.Secrets
+  alias CodexPooler.Upstreams.StatusVocabulary.Assignment, as: AssignmentStatus
 
   @reconcilable_assignment_statuses [
-    PoolUpstreamAssignment.active_status(),
-    PoolUpstreamAssignment.refresh_due_status(),
-    PoolUpstreamAssignment.refresh_failed_status()
+    AssignmentStatus.active_status(),
+    AssignmentStatus.refresh_due_status(),
+    AssignmentStatus.refresh_failed_status()
   ]
-  @deleted_assignment PoolUpstreamAssignment.deleted_status()
+  @deleted_assignment AssignmentStatus.deleted_status()
 
   @type lifecycle_error :: CodexPooler.Upstreams.lifecycle_error()
   @type identity_ref :: UpstreamIdentity.t() | Ecto.UUID.t()

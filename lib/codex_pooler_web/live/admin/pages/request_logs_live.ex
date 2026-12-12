@@ -435,7 +435,7 @@ defmodule CodexPoolerWeb.Admin.RequestLogsLive do
     {filters, form_values, filter_errors} =
       RequestLogFilterForm.parse_filters(params, selected_pool, visible_upstream_identity_ids, socket.assigns.datetime_preferences.timezone)
 
-    {page, page_error} = LogPagination.parse_page(params)
+    {_page, page_error} = LogPagination.parse_page(params)
     filter_errors = Enum.reject([pool_error, page_error | filter_errors], &is_nil/1)
     visible_pool_ids = pool_ids(pools)
     snapshot_at = snapshot_at(params)
