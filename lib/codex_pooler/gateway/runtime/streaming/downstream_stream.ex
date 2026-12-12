@@ -532,11 +532,11 @@ defmodule CodexPooler.Gateway.Runtime.Streaming.DownstreamStream do
 
   defp public_openai_responses_stream?(_opts), do: false
 
+  @sse_line_markers ["\nevent: ", "\revent: ", "\ndata: ", "\rdata: ", "\n\n", "\n\r", "\r\r"]
+
   defp codex_responses_sse_chunk?(data) when is_binary(data) do
-    String.starts_with?(data, "event: ") or String.starts_with?(data, "data: ") or
-      String.contains?(data, ["\nevent: ", "\revent: "]) or
-      String.contains?(data, ["\ndata: ", "\rdata: "]) or
-      String.contains?(data, ["\n\n", "\n\r", "\r\r"])
+    String.starts_with?(data, ["event: ", "data: "]) or
+      (String.contains?(data, ["\n", "\r"]) and String.contains?(data, @sse_line_markers))
   end
 
   defp public_openai_chat_stream?(%RequestOptions{

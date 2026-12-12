@@ -123,8 +123,7 @@ defmodule CodexPooler.Gateway.Routing.RouteFiltering do
              request_options,
              candidates
            ) do
-      kept_ids = MapSet.new(candidates, fn {assignment, _identity} -> assignment.id end)
-      dropped = Enum.reject(classified_candidates, fn {assignment, _identity} -> MapSet.member?(kept_ids, assignment.id) end)
+      dropped = dropped_candidates(classified_candidates, candidates)
 
       route_state =
         route_state
@@ -134,6 +133,14 @@ defmodule CodexPooler.Gateway.Routing.RouteFiltering do
 
       {:ok, candidates, request_options, route_state}
     end
+  end
+
+  defp dropped_candidates(candidates, candidates), do: []
+  defp dropped_candidates(classified_candidates, []), do: classified_candidates
+
+  defp dropped_candidates(classified_candidates, candidates) do
+    kept_ids = MapSet.new(candidates, fn {assignment, _identity} -> assignment.id end)
+    Enum.reject(classified_candidates, fn {assignment, _identity} -> MapSet.member?(kept_ids, assignment.id) end)
   end
 
   defp pop_quota_exclusions(nil), do: {%{}, nil}

@@ -21,7 +21,7 @@ defmodule CodexPoolerWeb.Runtime.BackendCodexWebsocket.SpendLimitTerminalTest do
   alias CodexPooler.Gateway.Websocket, as: Gateway
   alias CodexPooler.Repo
 
-  for code <- ~w(credit_balance_exhausted api_key_spend_limit_exceeded organization_spend_limit_exceeded project_spend_limit_exceeded insufficient_quota) do
+  for code <- ~w(credit_balance_exhausted api_key_spend_limit_exceeded organization_spend_limit_exceeded project_spend_limit_exceeded spend_limit_reached insufficient_quota) do
     @tag spend_code: code
     test "native websocket response.incomplete #{code} fails the turn and demotes the assignment", %{spend_code: code} do
       upstream = start_upstream(incomplete_stream(code))

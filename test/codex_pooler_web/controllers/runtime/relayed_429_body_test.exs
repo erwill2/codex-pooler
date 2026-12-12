@@ -36,6 +36,7 @@ defmodule CodexPoolerWeb.Runtime.Relayed429BodyTest do
   @arms [
     {:resetless_usage_limit, %{"type" => "usage_limit_reached", "message" => @provider_message, "plan_type" => "team"}, %{"type" => "usage_limit_reached", "code" => "upstream_rate_limited", "message" => "upstream usage limit reached"}},
     {:api_key_spend_limit, %{"type" => "insufficient_quota", "code" => "api_key_spend_limit_exceeded", "message" => @provider_message}, %{"type" => "insufficient_quota", "code" => "api_key_spend_limit_exceeded", "message" => "upstream usage limit reached"}},
+    {:gateway_spend_limit, %{"type" => "usage_limit_reached", "code" => "spend_limit_reached", "message" => @provider_message}, %{"type" => "usage_limit_reached", "code" => "spend_limit_reached", "message" => "upstream usage limit reached"}},
     {:plain_throttle, %{"code" => "rate_limit_exceeded", "message" => @provider_message}, %{"type" => "rate_limit_error", "code" => "rate_limit_exceeded", "message" => "upstream rate limited the request"}}
   ]
 

@@ -112,7 +112,8 @@ defmodule CodexPooler.Gateway.Transports.Streaming.StreamProtocolTest do
             "credit_balance_exhausted",
             "api_key_spend_limit_exceeded",
             "organization_spend_limit_exceeded",
-            "project_spend_limit_exceeded"
+            "project_spend_limit_exceeded",
+            "spend_limit_reached"
           ] do
         frame =
           sse_event("response.incomplete", %{
@@ -151,6 +152,7 @@ defmodule CodexPooler.Gateway.Transports.Streaming.StreamProtocolTest do
         "api_key_spend_limit_exceeded",
         "organization_spend_limit_exceeded",
         "project_spend_limit_exceeded",
+        "spend_limit_reached",
         "usage_not_included",
         "cyber_policy",
         "misalignment_policy_violation",
@@ -190,7 +192,8 @@ defmodule CodexPooler.Gateway.Transports.Streaming.StreamProtocolTest do
             "credit_balance_exhausted",
             "api_key_spend_limit_exceeded",
             "organization_spend_limit_exceeded",
-            "project_spend_limit_exceeded"
+            "project_spend_limit_exceeded",
+            "spend_limit_reached"
           ] do
         refute StreamProtocol.ErrorCodes.health_neutral_error_code?(code)
         refute StreamProtocol.ErrorCodes.provider_overload_error_code?(code)

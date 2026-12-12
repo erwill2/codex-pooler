@@ -31,7 +31,7 @@ defmodule CodexPooler.Gateway.Runtime.Finalization.NativeRateLimitRelay do
   @throttle_type "rate_limit_error"
   # The codes the released client classifies a `429` by, plus the provider's
   # own throttle and usage-limit codes; any other code is not relayed.
-  @classified_codes ~w(insufficient_quota credit_balance_exhausted api_key_spend_limit_exceeded organization_spend_limit_exceeded project_spend_limit_exceeded organization_usage_limit_exceeded rate_limit_exceeded usage_limit_reached usage_limit_exceeded)
+  @classified_codes ~w(insufficient_quota credit_balance_exhausted api_key_spend_limit_exceeded organization_spend_limit_exceeded project_spend_limit_exceeded spend_limit_reached organization_usage_limit_exceeded rate_limit_exceeded usage_limit_reached usage_limit_exceeded)
   @body_max_bytes 65_536
   @max_reset_seconds 32 * 24 * 3_600
 

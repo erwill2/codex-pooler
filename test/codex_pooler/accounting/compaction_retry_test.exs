@@ -363,6 +363,7 @@ defmodule CodexPooler.Accounting.CompactionRetryTest do
         "api_key_spend_limit_exceeded",
         "organization_spend_limit_exceeded",
         "project_spend_limit_exceeded",
+        "spend_limit_reached",
         "usage_not_included",
         "cyber_policy",
         "misalignment_policy_violation",
