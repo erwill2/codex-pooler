@@ -227,7 +227,7 @@ This section exists because the mode is easy to over-attribute. Lite and Full pr
   <tbody>
     <tr>
       <td>Context window</td>
-      <td>None. A model advertises the same context window in Lite and in Full. On native Codex routes, Codex Pooler derives the raw advertised window from the operator context-window override and the model's pricing bucket, while preserving the effective context-window percentage for Codex to apply once. On <code>/v1/models</code>, Pooler flattens that percentage into <code>context_length</code>. Serving mode is not an input, and the Lite boolean is applied after context policy has already run</td>
+      <td>None. A model advertises the same context window in Lite and in Full. On native Codex routes, the selected upstream's advertised metadata and any operator context-window override govern the raw window, while Codex Pooler preserves the effective context-window percentage for Codex to apply once. On <code>/v1/models</code>, Pooler flattens that percentage into <code>context_length</code>. Pricing cutoffs and rates are independent: importing prices does not change advertised context, compaction, or catalog ETags. Serving mode is not an input, and the Lite boolean is applied after context policy has already run</td>
     </tr>
     <tr>
       <td>Token budgets and auto-compaction limits</td>
@@ -266,7 +266,7 @@ Most OpenAI-compatible clients are unaware of Lite and need no configuration for
 
 - `parallel_tool_calls` is overridden to `false`, so parallel tool calling is off regardless of what was requested.
 - `reasoning.context` is forced to `all_turns`.
-- `detail` pins on input images are not forwarded. A `detail` of `high` or `low` has no effect in Lite.
+- `detail` pins on input images are not forwarded. A `detail` of `high` or `low` has no effect in Lite. The local [image allowance](/operators/api-keys/#token-estimates-and-budget-pressure) is 1,600 estimated input tokens per occurrence in both modes, independent of detail; ordinary JSON overhead can still differ. This accounting estimate does not change the separate native Images contract below.
 - The response, including the event stream, is unchanged.
 
 On native, non-compact Codex backend Responses routes, a present `input` or `tools` value must be an array. A non-list value is rejected before dispatch with `400 invalid_request` in both Lite and Full, so it is never silently dropped or forwarded with changed meaning. The narrow `/v1` surface continues to normalize a string `input` into an item array before serving-mode handling, so existing `/v1` string-input behavior is unaffected.
@@ -281,7 +281,7 @@ The conversion runs in one direction only. Codex Pooler translates an ordinary r
 
 ## Image generation and masked edits
 
-Unmasked GPT Image 2/2.5 generation and edits use the native Codex Images service. Its catalog host is an account-capacity carrier; a Full or Lite label on that request does not change the native image payload or establish a quality level.
+Unmasked GPT Image 2/2.6 generation and edits use the native Codex Images service. Its catalog host is an account-capacity carrier; a Full or Lite label on that request does not change the native image payload or establish a quality level.
 
 Masked `POST /v1/images/edits` requests instead require a Full Responses host with image-input support. Codex Pooler preserves the original mask in `input_image_mask` and explicitly selects the image generation tool. An eligible Full host is selected under the Pool's configured model and serving policy; an explicit Lite override on an exact requested model is not bypassed. The resolved mode is checked again before reservation.
 

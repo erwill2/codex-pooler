@@ -25,7 +25,7 @@ defmodule CodexPooler.Gateway.Routing.BridgeRing do
   alias CodexPooler.Gateway.Routing.RoutePlanInput
   alias CodexPooler.Gateway.Runtime.Dispatch.RouteState
   alias CodexPooler.Pools.Routing, as: PoolRouting
-  alias CodexPooler.Pools.RoutingSettings
+  alias CodexPooler.Pools.{RoutingSettings, RoutingStrategy}
   alias CodexPooler.Quotas.Evidence
   alias CodexPooler.Repo
   alias CodexPooler.Upstreams.Quota.RoutingQuotaSnapshot
@@ -107,13 +107,13 @@ defmodule CodexPooler.Gateway.Routing.BridgeRing do
     # written after it is state this turn was never in a position to disprove.
     planned_at = now()
     settings = routing_settings(auth, route_state)
-    affinity = affinity_context(auth, model, route_plan_input, request_options, settings)
+    affinity = affinity_context(auth, model, route_plan_input, request_options)
     demotions = active_demotions(auth, model, candidates)
 
     prompt_cache_locality =
       prompt_cache_locality_context(auth, model, request_options, settings, affinity, candidates)
 
-    session_preference = codex_session_preference_context(request_options, candidates)
+    session_preference = codex_session_preference_context(request_options, candidates, route_state)
 
     ordered =
       strategy_order_unless_prompt_cache_locality(
@@ -352,6 +352,9 @@ defmodule CodexPooler.Gateway.Routing.BridgeRing do
   @spec demotion_metadata(term()) :: map()
   defdelegate demotion_metadata(reason_code), to: Metadata
 
+  defp strategy_order(_strategy, [], _model, _seed, _route_state), do: []
+  defp strategy_order(_strategy, [_] = candidates, _model, _seed, _route_state), do: candidates
+
   defp strategy_order("deterministic_rotation", candidates, _model, seed, _route_state) do
     rotate_candidates(candidates, seed)
   end
@@ -402,9 +405,7 @@ defmodule CodexPooler.Gateway.Routing.BridgeRing do
        ),
        do: strategy_order(strategy, candidates, model, seed, route_state)
 
-  # Reason: affinity selection intentionally compares all sticky routing inputs together.
-  # credo:disable-for-next-line Credo.Check.Refactor.CyclomaticComplexity
-  defp affinity_context(auth, model, %RoutePlanInput{} = input, opts, settings) do
+  defp affinity_context(auth, model, %RoutePlanInput{} = input, opts) do
     %{
       codex_session: codex_session,
       request_id: explicit_request_id,
@@ -413,7 +414,7 @@ defmodule CodexPooler.Gateway.Routing.BridgeRing do
 
     {enabled?, kind, key_value} =
       cond do
-        codex_session && settings.sticky_websocket_sessions ->
+        codex_session ->
           {true, "codex_session", codex_session.id}
 
         is_binary(idempotency_key) and idempotency_key != "" ->
@@ -421,9 +422,6 @@ defmodule CodexPooler.Gateway.Routing.BridgeRing do
 
         is_binary(explicit_request_id) and explicit_request_id != "" ->
           {true, "request_correlation", explicit_request_id}
-
-        settings.sticky_http_sessions ->
-          {true, "request_correlation", input.correlation_id}
 
         true ->
           {false, nil, nil}
@@ -521,7 +519,7 @@ defmodule CodexPooler.Gateway.Routing.BridgeRing do
   # candidates at all: `prefer_assignment/2` hoists nothing when it is absent,
   # so without this a preference that found nothing would be indistinguishable
   # from one that was honoured.
-  defp codex_session_preference_context(%RequestOptions{} = request_options, candidates) do
+  defp codex_session_preference_context(%RequestOptions{} = request_options, candidates, route_state) do
     case codex_session_preference(request_options) do
       {kind, assignment_id} ->
         %{
@@ -529,11 +527,17 @@ defmodule CodexPooler.Gateway.Routing.BridgeRing do
           assignment_id: assignment_id,
           status: preference_status(candidates, assignment_id)
         }
+        |> put_unavailable_reason(route_state)
 
       nil ->
         %{}
     end
   end
+
+  defp put_unavailable_reason(%{status: "candidate_unavailable", assignment_id: assignment_id} = preference, route_state),
+    do: Map.merge(preference, RouteState.filter_exclusion(route_state, assignment_id))
+
+  defp put_unavailable_reason(preference, _route_state), do: preference
 
   defp codex_session_preference(%RequestOptions{
          continuity: %{codex_session: %CodexSession{pool_upstream_assignment_id: assignment_id}}
@@ -651,37 +655,28 @@ defmodule CodexPooler.Gateway.Routing.BridgeRing do
     %{status: "unavailable", applied?: false, unhonored_reason: Map.fetch!(@unusable_prompt_cache_key_reasons, state)}
   end
 
-  defp prompt_cache_locality_status(%RequestOptions{}, settings, affinity, prompt_cache_key, candidate_count),
-    do: prompt_cache_locality_status(settings, affinity, prompt_cache_key, candidate_count)
+  defp prompt_cache_locality_status(%RequestOptions{}, settings, affinity, prompt_cache_key, candidate_count) do
+    cond do
+      not valid_prompt_cache_key?(prompt_cache_key) ->
+        %{status: "unavailable", applied?: false, unhonored_reason: "prompt_cache_key_absent"}
 
-  defp prompt_cache_locality_status(_settings, _affinity, prompt_cache_key, _candidate_count)
-       when not (is_binary(prompt_cache_key) and prompt_cache_key != "") do
-    %{status: "unavailable", applied?: false, unhonored_reason: "prompt_cache_key_absent"}
+      not RoutingStrategy.prompt_cache_locality?(settings.routing_strategy) ->
+        %{status: "disabled", applied?: false, unhonored_reason: "routing_strategy_policy"}
+
+      true ->
+        prompt_cache_continuity_status(affinity, candidate_count)
+    end
   end
 
-  defp prompt_cache_locality_status(
-         %RoutingSettings{prompt_cache_affinity_enabled: false},
-         _affinity,
-         _prompt_cache_key,
-         _candidate_count
-       ) do
-    %{status: "disabled", applied?: false, unhonored_reason: "pool_toggle_disabled"}
-  end
-
-  defp prompt_cache_locality_status(_settings, _affinity, _prompt_cache_key, 0) do
+  defp prompt_cache_continuity_status(_affinity, 0) do
     %{status: "unavailable", applied?: false, unhonored_reason: "no_eligible_candidates"}
   end
 
-  defp prompt_cache_locality_status(_settings, _affinity, _prompt_cache_key, 1) do
+  defp prompt_cache_continuity_status(_affinity, 1) do
     %{status: "unavailable", applied?: false, unhonored_reason: "single_eligible_candidate"}
   end
 
-  defp prompt_cache_locality_status(
-         _settings,
-         %{row: %BridgeAffinity{}},
-         _prompt_cache_key,
-         _count
-       ) do
+  defp prompt_cache_continuity_status(%{row: %BridgeAffinity{}}, _count) do
     %{
       status: "blocked_by_stronger_continuity",
       applied?: false,
@@ -689,12 +684,7 @@ defmodule CodexPooler.Gateway.Routing.BridgeRing do
     }
   end
 
-  defp prompt_cache_locality_status(
-         _settings,
-         %{kind: "codex_session"},
-         _prompt_cache_key,
-         _count
-       ) do
+  defp prompt_cache_continuity_status(%{kind: "codex_session"}, _count) do
     %{
       status: "blocked_by_stronger_continuity",
       applied?: false,
@@ -702,12 +692,7 @@ defmodule CodexPooler.Gateway.Routing.BridgeRing do
     }
   end
 
-  defp prompt_cache_locality_status(
-         _settings,
-         %{kind: "idempotency_key"},
-         _prompt_cache_key,
-         _count
-       ) do
+  defp prompt_cache_continuity_status(%{kind: "idempotency_key"}, _count) do
     %{
       status: "blocked_by_stronger_continuity",
       applied?: false,
@@ -715,7 +700,7 @@ defmodule CodexPooler.Gateway.Routing.BridgeRing do
     }
   end
 
-  defp prompt_cache_locality_status(_settings, _affinity, _prompt_cache_key, _candidate_count) do
+  defp prompt_cache_continuity_status(_affinity, _candidate_count) do
     %{status: "applied", applied?: true, unhonored_reason: nil}
   end
 
@@ -771,9 +756,29 @@ defmodule CodexPooler.Gateway.Routing.BridgeRing do
     |> Map.new(&{&1.pool_upstream_assignment_id, &1})
   end
 
-  # Capacity basis is outermost; affinity, strategy and demotion never promote
-  # a credit-dependent candidate above a compatible non-credit candidate.
-  defp apply_quota_tier_and_demotions(candidates, demotions, %Model{} = model, request_options, route_state) do
+  # Capacity group is outermost: ordinary, windowless, credits, then legacy.
+  # Within the same capacity group, non-reserve candidates outrank reserve-only
+  # fallbacks unless the request explicitly targets reserve, and demotion only
+  # changes ordering within a group while preserving strategy/priority order.
+  defp apply_quota_tier_and_demotions([], _demotions, _model, _request_options, _route_state),
+    do: []
+
+  defp apply_quota_tier_and_demotions(
+         [_] = candidates,
+         _demotions,
+         _model,
+         _request_options,
+         _route_state
+       ),
+       do: candidates
+
+  defp apply_quota_tier_and_demotions(
+         candidates,
+         demotions,
+         %Model{} = model,
+         request_options,
+         route_state
+       ) do
     Enum.sort_by(candidates, fn {assignment, identity} = candidate ->
       reserve_tier =
         if explicit_reserve_request?(request_options) or
@@ -814,7 +819,7 @@ defmodule CodexPooler.Gateway.Routing.BridgeRing do
     snapshot = RouteState.quota_snapshot_for_identity(route_state, identity)
     context = ProviderCredits.request_context(model)
     eligibility = ProviderCredits.eligibility(snapshot, context)
-    if ProviderCredits.non_credit_basis?(eligibility.capacity_basis), do: 0, else: ProviderCredits.tier(eligibility)
+    ProviderCredits.tier(eligibility)
   end
 
   # One affinity row is one event record: the assignment, the identity, the
@@ -1128,9 +1133,6 @@ defmodule CodexPooler.Gateway.Routing.BridgeRing do
   defp latest_success_sort_key(%DateTime{} = timestamp),
     do: DateTime.to_unix(timestamp, :microsecond)
 
-  defp rotate_candidates([], _seed), do: []
-  defp rotate_candidates([_] = candidates, _seed), do: candidates
-
   defp rotate_candidates(candidates, seed) do
     {head, tail} = Enum.split(candidates, :erlang.phash2(seed, length(candidates)))
     tail ++ head
@@ -1245,9 +1247,6 @@ defmodule CodexPooler.Gateway.Routing.BridgeRing do
       pool_id: pool_id,
       routing_strategy: @default_strategy,
       bridge_ring_size: @default_ring_size,
-      sticky_websocket_sessions: true,
-      sticky_http_sessions: false,
-      prompt_cache_affinity_enabled: true,
       metadata: %{}
     }
   end

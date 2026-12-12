@@ -44,7 +44,7 @@ defmodule CodexPooler.Gateway.Payloads.CompactionTriggerTest do
 
       assert projected["input"] == payload["input"]
       assert projected["store"] == false
-      assert projected["stream"] == true
+      refute Map.has_key?(projected, "stream")
     end
 
     test "keeps public visible-input strictness for a zero-byte function output" do
@@ -120,11 +120,6 @@ defmodule CodexPooler.Gateway.Payloads.CompactionTriggerTest do
       end
 
       assert CompactionTrigger.compaction_result_transport(%{}) == :buffered
-
-      assert CompactionTrigger.compaction_result_transport(%{"stream" => true}) == :sse
-
-      assert CompactionTrigger.project_responses_payload(%{"stream" => true}, :sse)["stream"] ==
-               true
     end
 
     @tag :compaction_state_contract
@@ -431,18 +426,6 @@ defmodule CodexPooler.Gateway.Payloads.CompactionTriggerTest do
                }
 
       assert result_transport(fixture["request"]) == :sse
-    end
-
-    test "public compact projection streams when the request carries the V2 marker" do
-      payload =
-        incremental_scenario!("anchored_tool_output_and_trigger")
-        |> Map.put("model", "gpt-fixture")
-
-      assert {:ok, projected} = CompactionTrigger.prepare_bridge("/v1/responses", payload)
-      assert projected["stream"] == true
-      assert projected["store"] == false
-      assert projected["previous_response_id"] == payload["previous_response_id"]
-      assert projected["input"] == payload["input"]
     end
 
     test "streams V2 metadata with pre-turn phase and unrelated prompt-like additive metadata" do

@@ -79,13 +79,13 @@ defmodule CodexPooler.InstanceSettings.Settings do
       field :max_compressed_body_bytes, :integer
       field :max_decompressed_body_bytes, :integer
       field :max_decompression_ratio, :integer
+      field :body_read_timeout_ms, :integer
       field :decompression_timeout_ms, :integer
     end
 
     embeds_one :files, Files, on_replace: :update, primary_key: false do
       field :max_size_bytes, :integer
       field :upload_ttl_seconds, :integer
-      field :abandoned_upload_cleanup_interval_seconds, :integer
     end
 
     embeds_one :transcription, Transcription, on_replace: :update, primary_key: false do
@@ -196,6 +196,7 @@ defmodule CodexPooler.InstanceSettings.Settings do
         db_available?: db_available?,
         secrets_available?: db_available?,
         gateway: default_gateway(settings.gateway),
+        ingress: default_ingress(settings.ingress),
         catalog: default_catalog(settings.catalog),
         development: default_development(settings.development),
         metrics: mark_metrics_status(settings.metrics, source),
@@ -318,6 +319,7 @@ defmodule CodexPooler.InstanceSettings.Settings do
 
   defp ingress_changeset(ingress, attrs) do
     ingress
+    |> default_ingress()
     |> cast(attrs, [
       :firewall_allowlist,
       :trusted_proxies,
@@ -327,6 +329,7 @@ defmodule CodexPooler.InstanceSettings.Settings do
       :max_compressed_body_bytes,
       :max_decompressed_body_bytes,
       :max_decompression_ratio,
+      :body_read_timeout_ms,
       :decompression_timeout_ms
     ])
     |> validate_required([
@@ -337,6 +340,7 @@ defmodule CodexPooler.InstanceSettings.Settings do
       :max_compressed_body_bytes,
       :max_decompressed_body_bytes,
       :max_decompression_ratio,
+      :body_read_timeout_ms,
       :decompression_timeout_ms
     ])
     |> validate_change(:firewall_allowlist, &validate_cidr_rules/2)
@@ -350,6 +354,7 @@ defmodule CodexPooler.InstanceSettings.Settings do
     |> validate_positive_integer(:max_compressed_body_bytes)
     |> validate_positive_integer(:max_decompressed_body_bytes)
     |> validate_positive_integer(:max_decompression_ratio)
+    |> validate_positive_integer(:body_read_timeout_ms)
     |> validate_positive_integer(:decompression_timeout_ms)
   end
 
@@ -370,19 +375,10 @@ defmodule CodexPooler.InstanceSettings.Settings do
 
   defp files_changeset(files, attrs) do
     files
-    |> cast(attrs, [
-      :max_size_bytes,
-      :upload_ttl_seconds,
-      :abandoned_upload_cleanup_interval_seconds
-    ])
-    |> validate_required([
-      :max_size_bytes,
-      :upload_ttl_seconds,
-      :abandoned_upload_cleanup_interval_seconds
-    ])
+    |> cast(attrs, [:max_size_bytes, :upload_ttl_seconds])
+    |> validate_required([:max_size_bytes, :upload_ttl_seconds])
     |> validate_positive_integer(:max_size_bytes)
     |> validate_positive_integer(:upload_ttl_seconds)
-    |> validate_positive_integer(:abandoned_upload_cleanup_interval_seconds)
   end
 
   defp transcription_changeset(transcription, attrs) do
@@ -524,7 +520,7 @@ defmodule CodexPooler.InstanceSettings.Settings do
     |> update_change(:username, &blank_to_nil/1)
     |> update_change(:from, &String.trim/1)
     |> validate_positive_integer(:port)
-    |> validate_positive_integer(:retries)
+    |> validate_number(:retries, greater_than_or_equal_to: 0)
     |> validate_inclusion(:tls, @tls_values)
     |> validate_smtp_enabled_host()
     |> maybe_apply_smtp_password()
@@ -569,7 +565,7 @@ defmodule CodexPooler.InstanceSettings.Settings do
 
   defp maybe_apply_smtp_password(changeset) do
     action = get_field(changeset, :password_action)
-    password = changeset |> get_field(:password) |> blank_to_nil()
+    password = changeset |> get_field(:password) |> nonblank_exact()
 
     cond do
       action == "clear" ->
@@ -749,6 +745,13 @@ defmodule CodexPooler.InstanceSettings.Settings do
     |> Map.new()
   end
 
+  # Existing ingress rows used the decompression timeout for uploads as well.
+  # Keep that saved policy until an operator chooses a separate body timeout.
+  defp default_ingress(%{body_read_timeout_ms: nil} = ingress),
+    do: %{ingress | body_read_timeout_ms: ingress.decompression_timeout_ms}
+
+  defp default_ingress(ingress), do: ingress
+
   defp default_catalog(nil), do: default().catalog
 
   defp default_catalog(%{openai_pricing_url: nil} = catalog) do
@@ -800,6 +803,10 @@ defmodule CodexPooler.InstanceSettings.Settings do
   end
 
   defp blank_to_nil(value), do: value
+
+  # A credential keeps its exact bytes; only a blank value counts as absent.
+  defp nonblank_exact(value) when is_binary(value), do: if(String.trim(value) == "", do: nil, else: value)
+  defp nonblank_exact(value), do: value
 
   defp decode64(value) when is_binary(value), do: Base.decode64(value)
   defp decode64(_value), do: :error

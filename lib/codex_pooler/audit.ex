@@ -8,6 +8,7 @@ defmodule CodexPooler.Audit do
   alias CodexPooler.Accounts.Scope
   alias CodexPooler.Accounts.User
   alias CodexPooler.Audit.AuditEvent
+  alias CodexPooler.Platform.LikePattern
   alias CodexPooler.Pools
   alias CodexPooler.Pools.ModelServingOverride
   alias CodexPooler.Pools.Pool
@@ -51,6 +52,7 @@ defmodule CodexPooler.Audit do
     {"Upstream account deleted", "upstream_account.delete"},
     {"Upstream account saved reset policy updated", "upstream_account.saved_reset_policy_update"},
     {"Upstream account provider credits policy updated", "upstream_account.provider_credits_policy_update"},
+    {"Upstream account usage cap updated", "upstream_account.usage_cap_policy_update"},
     {"Upstream account saved reset redemption queued", "upstream_account.saved_reset_redeem_enqueue"},
     {"API key created", "api_key.create"},
     {"API key updated", "api_key.update"},
@@ -376,7 +378,7 @@ defmodule CodexPooler.Audit do
   defp maybe_filter_actor(query, nil), do: query
 
   defp maybe_filter_actor(query, actor) do
-    pattern = CodexPooler.SearchPattern.contains(actor)
+    pattern = LikePattern.contains(actor)
 
     from([event, user, _pool] in query,
       where:
@@ -395,7 +397,7 @@ defmodule CodexPooler.Audit do
   defp maybe_filter_target(query, nil), do: query
 
   defp maybe_filter_target(query, target) do
-    pattern = CodexPooler.SearchPattern.contains(target)
+    pattern = LikePattern.contains(target)
 
     from([event, ...] in query,
       where:
@@ -407,7 +409,7 @@ defmodule CodexPooler.Audit do
   defp maybe_filter_request(query, nil), do: query
 
   defp maybe_filter_request(query, request) do
-    pattern = CodexPooler.SearchPattern.contains(request)
+    pattern = LikePattern.contains(request)
 
     from([event, ...] in query,
       where:

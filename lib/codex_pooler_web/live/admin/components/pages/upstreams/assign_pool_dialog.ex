@@ -22,13 +22,13 @@ defmodule CodexPoolerWeb.Admin.UpstreamPageComponents.AssignPoolDialog do
       <div class="modal-box max-w-xl border border-base-300 bg-base-100 p-0 shadow-2xl">
         <div class="border-b border-base-300 px-6 py-5">
           <p class="text-sm font-semibold uppercase tracking-wide text-primary">
-            Upstream account
+            {gettext("Upstream account")}
           </p>
 
-          <h2 class="mt-1 text-2xl font-bold text-base-content">Assign to Pool</h2>
+          <h2 class="mt-1 text-2xl font-bold text-base-content">{gettext("Assign to Pool")}</h2>
 
           <p class="mt-2 text-sm leading-6 text-base-content/70">
-            Select a target Pool for <strong>{@account.label}</strong>.
+            {gettext("Select a target Pool for %{label}.", label: @account.label)}
           </p>
         </div>
 
@@ -42,9 +42,9 @@ defmodule CodexPoolerWeb.Admin.UpstreamPageComponents.AssignPoolDialog do
           <.input
             field={@form[:pool_id]}
             type="select"
-            label="Target Pool"
+            label={gettext("Target Pool")}
             options={@pool_options}
-            prompt="Select Pool"
+            prompt={gettext("Select Pool")}
             required
           />
         </.form>
@@ -57,13 +57,13 @@ defmodule CodexPoolerWeb.Admin.UpstreamPageComponents.AssignPoolDialog do
             <AdminComponents.action_button
               id="assign-pool-cancel"
               icon="hero-x-mark"
-              label="Cancel"
+              label={gettext("Cancel")}
               phx-click="close_assign_pool"
             />
             <AdminComponents.action_button
               id="assign-pool-submit"
               icon="hero-server-stack"
-              label="Assign to Pool"
+              label={gettext("Assign to Pool")}
               type="submit"
               form="assign-pool-form"
               variant={:primary}
@@ -74,7 +74,7 @@ defmodule CodexPoolerWeb.Admin.UpstreamPageComponents.AssignPoolDialog do
       </div>
 
       <form method="dialog" class="modal-backdrop">
-        <button type="button" phx-click="close_assign_pool">close</button>
+        <button type="button" phx-click="close_assign_pool">{gettext("close")}</button>
       </form>
     </dialog>
     """

@@ -3,6 +3,7 @@ defmodule CodexPooler.Upstreams.Quota.Windows.Routing do
 
   alias CodexPooler.Quotas.{Evidence, ModelWeeklyResetSemantics, WindowClassifier}
   alias CodexPooler.Upstreams.Quota
+  alias CodexPooler.Upstreams.Quota.Windows.ResetRecoverySelection
 
   alias CodexPooler.Upstreams.Quota.{
     AccountAvailabilityStore,
@@ -21,32 +22,39 @@ defmodule CodexPooler.Upstreams.Quota.Windows.Routing do
     if reserve_model_request?(opts) do
       selection_data_for_reserve(windows, timestamp)
     else
-      routing_windows =
-        windows
-        |> Enum.filter(&window_in_model_scope?(&1, opts))
-        |> reject_dropped_meter_windows(timestamp)
-        |> reject_unrefreshable_stale_meter_windows(timestamp)
-        |> reject_superseded_primary_windows(timestamp)
-        |> WindowSelector.logical_windows(timestamp)
-        |> select_current_account_primary_variant(timestamp)
+      windows
+      |> ordinary_selection_data(opts, timestamp)
+      |> maybe_fallback_to_reserve(windows, opts, timestamp)
+    end
+  end
 
-      %{
-        windows: windows,
-        routing_windows: routing_windows,
-        primary: WindowSelector.best_account_primary_variant(routing_windows, timestamp),
-        secondary: WindowSelector.best_account_window(routing_windows, :weekly_secondary, timestamp),
-        fresh_windows: Enum.filter(routing_windows, &fresh_window?(&1, timestamp)),
-        blocked_windows: Enum.reject(routing_windows, &usable_window?(&1, timestamp)),
-        usable?: Enum.any?(routing_windows, &usable_window?(&1, timestamp))
-      }
-      |> then(fn ordinary ->
-        if not routing_quota_eligible?(routing_quota_state(ordinary, timestamp)) and luna_reserve_supported?(opts) do
-          reserve = selection_data_for_reserve(windows, timestamp)
-          if reserve.usable?, do: reserve, else: ordinary
-        else
-          ordinary
-        end
-      end)
+  defp ordinary_selection_data(windows, opts, timestamp) do
+    routing_windows =
+      windows
+      |> Enum.filter(&window_in_model_scope?(&1, opts))
+      |> reject_dropped_meter_windows(timestamp)
+      |> reject_unrefreshable_stale_meter_windows(timestamp)
+      |> reject_superseded_primary_windows(timestamp)
+      |> WindowSelector.logical_windows(timestamp)
+      |> select_current_account_primary_variant(timestamp)
+
+    %{
+      windows: windows,
+      routing_windows: routing_windows,
+      primary: WindowSelector.best_account_primary_variant(routing_windows, timestamp),
+      secondary: WindowSelector.best_account_window(routing_windows, :weekly_secondary, timestamp),
+      fresh_windows: Enum.filter(routing_windows, &fresh_window?(&1, timestamp)),
+      blocked_windows: Enum.reject(routing_windows, &usable_window?(&1, timestamp)),
+      usable?: Enum.any?(routing_windows, &usable_window?(&1, timestamp))
+    }
+  end
+
+  defp maybe_fallback_to_reserve(ordinary, windows, opts, timestamp) do
+    if not routing_quota_eligible?(routing_quota_state(ordinary, timestamp)) and luna_reserve_supported?(opts) do
+      reserve = selection_data_for_reserve(windows, timestamp)
+      if reserve.usable?, do: reserve, else: ordinary
+    else
+      ordinary
     end
   end
 
@@ -62,7 +70,7 @@ defmodule CodexPooler.Upstreams.Quota.Windows.Routing do
       when is_list(opts) do
     opts = Keyword.put(opts, :at, snapshot.as_of)
     raw_windows = RoutingQuotaSnapshot.time_visible_raw_windows(snapshot)
-    ordinary = eligibility_from_windows(raw_windows, opts)
+    ordinary = raw_windows |> ResetRecoverySelection.reject_recovered_prior_cycles(snapshot) |> eligibility_from_windows(opts)
 
     cond do
       applicable_model_denial?(ordinary.selection, snapshot.as_of) ->
@@ -547,6 +555,7 @@ defmodule CodexPooler.Upstreams.Quota.Windows.Routing do
         quota_group_key(other) == quota_group_key(window) and
           other.source == "codex_usage_api" and fresh_window?(other, timestamp) and
           match?(%DateTime{}, other.observed_at) and match?(%DateTime{}, window.observed_at) and
+          DateTime.compare(other.observed_at, timestamp) != :gt and
           DateTime.compare(other.observed_at, window.observed_at) == :gt
       end)
   end
@@ -615,6 +624,34 @@ defmodule CodexPooler.Upstreams.Quota.Windows.Routing do
       reset_at: iso8601_or_nil(window.reset_at)
     }
   end
+
+  defp diagnostic_window_exclusion(window, windows, timestamp) do
+    exclusion = window_exclusion(window, timestamp)
+
+    if retained_feature_refusal?(window, windows, timestamp) do
+      Map.merge(exclusion, %{
+        message: "a provider usage-limit refusal is retained until this feature window resets",
+        retained_refusal_code: window.metadata["rate_limit_error_code"],
+        retained_refusal_observed_at: DateTime.to_iso8601(window.observed_at),
+        retained_refusal_reset_at: DateTime.to_iso8601(window.reset_at)
+      })
+    else
+      exclusion
+    end
+  end
+
+  defp retained_feature_refusal?(%Quota.AccountQuotaWindow{quota_scope: "feature", observed_at: %DateTime{}, reset_at: %DateTime{}, metadata: %{"rate_limit_error_code" => code}} = window, windows, timestamp)
+       when code in ["usage_limit_reached", "usage_limit_exceeded"] do
+    group = Enum.filter(windows, &(quota_group_key(&1) == quota_group_key(window)))
+
+    window.source in ["codex_response_headers", "codex_rate_limit_event", "codex_rate_limit_error"] and
+      DateTime.compare(window.observed_at, timestamp) != :gt and
+      Evidence.current_freshness_state(window, timestamp) == "stale" and
+      not Evidence.expired?(window, timestamp) and
+      Enum.all?(group, &(&1.source != "codex_usage_api" and not fresh_window?(&1, timestamp)))
+  end
+
+  defp retained_feature_refusal?(_window, _windows, _timestamp), do: false
 
   @spec window_reason_codes(Quota.AccountQuotaWindow.t(), DateTime.t()) :: [String.t()]
   def window_reason_codes(%Quota.AccountQuotaWindow{} = window, timestamp \\ now()) do
@@ -719,7 +756,7 @@ defmodule CodexPooler.Upstreams.Quota.Windows.Routing do
       exclusions:
         Enum.map(
           applicable_unusable_windows(selection, timestamp),
-          &window_exclusion(&1, timestamp)
+          &diagnostic_window_exclusion(&1, selection.windows, timestamp)
         )
     }
   end
@@ -933,7 +970,7 @@ defmodule CodexPooler.Upstreams.Quota.Windows.Routing do
     quota_primary_missing_exclusion()
   end
 
-  defp quota_routing_exclusions(%{blocked_windows: blocked_windows}, timestamp, false)
+  defp quota_routing_exclusions(%{blocked_windows: blocked_windows, windows: all_windows}, timestamp, false)
        when is_list(blocked_windows) do
     case blocked_windows do
       [] ->
@@ -945,7 +982,7 @@ defmodule CodexPooler.Upstreams.Quota.Windows.Routing do
         ]
 
       windows ->
-        Enum.map(windows, &window_exclusion(&1, timestamp))
+        Enum.map(windows, &diagnostic_window_exclusion(&1, all_windows, timestamp))
     end
   end
 
@@ -982,16 +1019,7 @@ defmodule CodexPooler.Upstreams.Quota.Windows.Routing do
     if reserve_model_request?(opts) do
       reserve_window?(window)
     else
-      case model_candidates(opts) do
-        [] ->
-          true
-
-        candidates ->
-          Enum.any?(candidates, fn candidate ->
-            same_optional_token?(candidate, window.model) or
-              same_optional_token?(candidate, window.upstream_model)
-          end)
-      end
+      model_scope_matches?(window, model_candidates(opts))
     end
   end
 
@@ -1017,41 +1045,57 @@ defmodule CodexPooler.Upstreams.Quota.Windows.Routing do
     end
   end
 
+  defp model_scope_matches?(_window, []), do: true
+
+  defp model_scope_matches?(window, candidates) do
+    Enum.any?(candidates, fn candidate ->
+      same_optional_token?(candidate, window.model) or
+        same_optional_token?(candidate, window.upstream_model)
+    end)
+  end
+
   defp selection_data_for_reserve(windows, timestamp) do
-    reserve_windows =
+    best_reserve =
       windows
       |> Enum.filter(&reserve_window?/1)
       |> WindowSelector.logical_windows(timestamp)
-
-    best_reserve =
-      reserve_windows
-      |> Enum.sort_by(
-        fn w ->
-          {
-            if(fresh_window?(w, timestamp), do: 1, else: 0),
-            if(reserve_usable_window?(w, timestamp), do: 1, else: 0),
-            DateTime.to_unix(w.reset_at || ~U[1970-01-01 00:00:00Z])
-          }
-        end,
-        :desc
-      )
+      |> Enum.sort_by(&reserve_sort_key(&1, timestamp), :desc)
       |> List.first()
 
-    usable? = best_reserve != nil and reserve_usable_window?(best_reserve, timestamp)
+    build_reserve_selection_data(windows, best_reserve, timestamp)
+  end
 
-    blocked_windows =
-      case best_reserve do
-        nil -> []
-        w -> if usable?, do: [], else: [w]
-      end
+  defp reserve_sort_key(window, timestamp) do
+    {
+      if(fresh_window?(window, timestamp), do: 1, else: 0),
+      if(reserve_usable_window?(window, timestamp), do: 1, else: 0),
+      DateTime.to_unix(window.reset_at || ~U[1970-01-01 00:00:00Z])
+    }
+  end
+
+  defp build_reserve_selection_data(windows, nil, _timestamp) do
+    %{
+      windows: windows,
+      routing_windows: [],
+      primary: nil,
+      secondary: nil,
+      fresh_windows: [],
+      blocked_windows: [],
+      usable?: false,
+      reserve_mode?: true
+    }
+  end
+
+  defp build_reserve_selection_data(windows, best_reserve, timestamp) do
+    usable? = reserve_usable_window?(best_reserve, timestamp)
 
     %{
       windows: windows,
-      routing_windows: if(best_reserve, do: [best_reserve], else: []),
+      routing_windows: [best_reserve],
       primary: nil,
       secondary: best_reserve,
-      fresh_windows: if(best_reserve && fresh_window?(best_reserve, timestamp), do: [best_reserve], else: []),
-      blocked_windows: blocked_windows,
+      fresh_windows: if(fresh_window?(best_reserve, timestamp), do: [best_reserve], else: []),
+      blocked_windows: if(usable?, do: [], else: [best_reserve]),
       usable?: usable?,
       reserve_mode?: true
     }

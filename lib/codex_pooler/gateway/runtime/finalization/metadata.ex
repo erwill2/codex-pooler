@@ -22,6 +22,8 @@ defmodule CodexPooler.Gateway.Runtime.Finalization.Metadata do
   @rejection_body_max_bytes 65_536
   @rejection_token_max_bytes 80
   @rejection_token_pattern ~r/\A[A-Za-z0-9_.-]+\z/
+  @runtime_auth_denial_codes ~w(runtime_assertion_invalid runtime_instance_paused runtime_instance_revoked invalid_agent_instance_assertion)
+  @identity_error_header_max_bytes 8_192
   @rejection_detail_classes %{"Stream must be set to true" => "stream_must_be_true"}
   @unsupported_parameter_code "unsupported_parameter"
   @invalid_request_error_type "invalid_request_error"
@@ -195,6 +197,37 @@ defmodule CodexPooler.Gateway.Runtime.Finalization.Metadata do
     response
     |> rejection_body()
     |> decode_rejection_error()
+  end
+
+  @spec http_auth_failure_kind(Req.Response.t()) :: :runtime_denial | :credential | :other
+  def http_auth_failure_kind(%Req.Response{status: status} = response) when status in [401, 403] do
+    if terminal_identity_error?(response) do
+      :runtime_denial
+    else
+      code = response |> rejection_error() |> Map.get(:code)
+
+      cond do
+        code in @runtime_auth_denial_codes -> :runtime_denial
+        status == 401 or ErrorCodes.websocket_auth_refresh_event_code?(code) -> :credential
+        true -> :other
+      end
+    end
+  end
+
+  def http_auth_failure_kind(%Req.Response{}), do: :other
+
+  # Codex's identity error header is canonical standard-base64 JSON, not a
+  # plain error token. Bound it before decoding and inspect only error.code;
+  # malformed, unknown and unavailable-verification errors keep normal handling.
+  defp terminal_identity_error?(response) do
+    with [encoded | _rest] when is_binary(encoded) and byte_size(encoded) <= @identity_error_header_max_bytes <- Req.Response.get_header(response, "x-error-json"),
+         {:ok, body} <- Base.decode64(encoded),
+         true <- Base.encode64(body) == encoded,
+         {:ok, %{"error" => %{"code" => code}}} <- CodexPooler.JSON.decode(body) do
+      code in @runtime_auth_denial_codes
+    else
+      _other -> false
+    end
   end
 
   @doc """
@@ -547,13 +580,23 @@ defmodule CodexPooler.Gateway.Runtime.Finalization.Metadata do
     |> Map.put("stream_terminal_type", failure.event_type)
     |> Map.put("stream_error_code", failure.code)
     |> maybe_put_quota_rejection_proof(failure)
+    |> maybe_put_request_local_terminal(failure)
     |> Map.merge(StreamTiming.failure_metadata(failure))
   end
 
-  defp maybe_put_quota_rejection_proof(metadata, %{quota_rejection_before_output?: true}),
-    do: Map.put(metadata, "quota_rejection_before_output", true)
+  defp maybe_put_quota_rejection_proof(metadata, %{quota_rejection_before_output?: true, quota_rejection_proof_version: 2}),
+    do: Map.merge(metadata, %{"quota_rejection_before_output" => true, "quota_rejection_proof_version" => 2})
 
   defp maybe_put_quota_rejection_proof(metadata, _failure), do: metadata
+
+  @spec maybe_put_request_local_terminal(map(), term()) :: map()
+  def maybe_put_request_local_terminal(metadata, %{request_local_terminal?: true, upstream_code: "budget_reached"}),
+    do: Map.put(metadata, "session_budget_terminal", true)
+
+  def maybe_put_request_local_terminal(metadata, %{request_local_terminal?: true}),
+    do: Map.put(metadata, "request_policy_terminal", true)
+
+  def maybe_put_request_local_terminal(metadata, _failure), do: metadata
 
   @spec merge_stream_state_metadata(map(), term()) :: map()
   def merge_stream_state_metadata(metadata, state) when is_map(metadata) do
@@ -561,6 +604,8 @@ defmodule CodexPooler.Gateway.Runtime.Finalization.Metadata do
     |> Map.merge(public_openai_responses_stream_metadata(state))
     |> Map.merge(DownstreamStream.native_http_progress_metadata(state))
     |> Map.merge(DownstreamStream.native_http_tool_metadata(state))
+    |> Map.merge(DownstreamStream.native_sse_observation_metadata(state))
+    |> Map.merge(native_preamble_metadata(state))
     |> Map.merge(StreamTiming.metadata(state))
   end
 
@@ -625,8 +670,12 @@ defmodule CodexPooler.Gateway.Runtime.Finalization.Metadata do
   @spec json_content?(Req.Response.t()) :: boolean()
   def json_content?(response), do: (header(response, "content-type") || "") =~ "application/json"
 
+  defp native_preamble_metadata(%{native_preamble_limit: diagnostic}), do: %{"native_preamble_limit" => diagnostic}
+  defp native_preamble_metadata(_state), do: %{}
+
   @spec safe_reason(term()) :: String.t()
-  def safe_reason({:chunk, :closed}), do: "client disconnected while writing downstream stream"
+  def safe_reason(:native_preamble_limit_exceeded), do: "native stream preamble exceeded maximum allowed size"
+  def safe_reason({:chunk, reason}) when reason in [:closed, :econnreset, :enotconn, :epipe, :einval], do: "client disconnected while writing downstream stream"
   def safe_reason({:chunk, reason}), do: "downstream chunk failed: #{reason_class(reason)}"
   def safe_reason({:upstream_idle_timeout, _reason}), do: "upstream stream idle timeout"
   def safe_reason(:upstream_websocket_receive_timeout), do: "upstream stream idle timeout"

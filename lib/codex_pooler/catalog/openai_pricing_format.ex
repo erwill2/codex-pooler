@@ -1,6 +1,7 @@
 defmodule CodexPooler.Catalog.OpenAIPricingFormat do
   @moduledoc false
 
+  alias CodexPooler.Catalog.ContextPricing
   alias CodexPooler.ServiceTier
 
   @root_fields ~w(generated_at models models_count source source_url tools tools_count)
@@ -8,9 +9,21 @@ defmodule CodexPooler.Catalog.OpenAIPricingFormat do
   @tool_fields ~w(details price pricing tool)
   @expanded_tool_fields @tool_fields ++ ~w(amounts price_semantics rates)
   @tool_rate_fields ~w(amounts details pricing tool)
+  @tool_price_semantics "first listed rate; consult rates for billing conditions"
+  @video_input_rate %{"tool" => "Video understanding", "details" => "Frames and audio", "pricing" => "Model input rates No additional fee per call", "amounts" => []}
+  @video_input_tool Map.merge(@video_input_rate, %{"price" => nil, "price_semantics" => @tool_price_semantics, "rates" => [@video_input_rate]})
   @snapshot_buckets ~w(default short_context long_context)
-  @price_fields ~w(input cached_input cache_write output reasoning)
+  @price_fields ~w(input cached_input cache_write cache_write_30m cache_write_12h output reasoning)
+  # PostgreSQL rounds numeric(30,9) to nine fractional places before checking its range.
+  @snapshot_rate_overflow Decimal.new("999999999999999999999.9999999995")
   @pricing_type "per_1m_tokens"
+  @session_billing %{
+    "version" => 1,
+    "currency" => "USD",
+    "rate_unit" => "minute",
+    "billing_increment_seconds" => 1,
+    "standby_requires" => %{"transport" => "webrtc", "inference" => "paused"}
+  }
 
   defmodule Row do
     @moduledoc false
@@ -25,10 +38,16 @@ defmodule CodexPooler.Catalog.OpenAIPricingFormat do
             input: Decimal.t() | nil,
             cached_input: Decimal.t() | nil,
             cache_write: Decimal.t() | nil,
+            cache_write_30m: Decimal.t() | nil,
+            cache_write_12h: Decimal.t() | nil,
             output: Decimal.t() | nil,
             reasoning: Decimal.t() | nil,
             request_base: Decimal.t() | nil,
-            reasoning_price_source: String.t() | nil
+            reasoning_price_source: String.t() | nil,
+            effective_at: DateTime.t() | nil,
+            pricing_applicability: map() | nil,
+            catalog_schema_version: pos_integer(),
+            context_pricing: map()
           }
     defstruct [
       :model_identifier,
@@ -40,10 +59,16 @@ defmodule CodexPooler.Catalog.OpenAIPricingFormat do
       :input,
       :cached_input,
       :cache_write,
+      :cache_write_30m,
+      :cache_write_12h,
       :output,
       :reasoning,
       :request_base,
       :reasoning_price_source,
+      :effective_at,
+      :pricing_applicability,
+      :catalog_schema_version,
+      :context_pricing,
       categories: []
     ]
   end
@@ -87,17 +112,26 @@ defmodule CodexPooler.Catalog.OpenAIPricingFormat do
   def classify(payload) do
     state = empty_state()
 
-    with {:ok, root} <- exact_object(payload, @root_fields, "$", state),
+    with {:ok, root} <- exact_object(payload, root_fields(payload), "$", state),
          {:ok, generated_at, state} <- validate_root(root, state),
          {:ok, state} <- validate_tools(root["tools"], state),
          {:ok, state} <- validate_models(root["models"], generated_at, state) do
-      finalize(state, generated_at)
+      %{finalize(state, generated_at) | generated_at_raw: root["generated_at"]}
     else
       {:error, state} -> finalize(state, nil)
     end
   end
 
+  defp root_fields(payload) when is_map(payload) do
+    if Map.has_key?(payload, "schema_version"), do: ["schema_version" | @root_fields], else: @root_fields
+  end
+
+  defp root_fields(_payload), do: @root_fields
+
   defp validate_root(root, state) do
+    state = if Map.has_key?(root, "schema_version") and root["schema_version"] !== 2, do: add_error(state, :invalid_schema_version, "schema_version must be integer 2", "schema_version"), else: state
+    state = Map.merge(state, %{catalog_schema_version: Map.get(root, "schema_version", 1), source_url: root["source_url"]})
+
     state =
       state
       |> validate_nonblank(root["source"], "source")
@@ -105,7 +139,7 @@ defmodule CodexPooler.Catalog.OpenAIPricingFormat do
       |> validate_count(root["models_count"], root["models"], "models_count")
       |> validate_count(root["tools_count"], root["tools"], "tools_count")
       |> validate_nonempty_map(root["models"], "models")
-      |> validate_nonempty_map(root["tools"], "tools")
+      |> validate_tool_collection(root["tools"])
 
     case parse_timestamp(root["generated_at"]) do
       {:ok, generated_at} when state.errors == [] ->
@@ -125,7 +159,10 @@ defmodule CodexPooler.Catalog.OpenAIPricingFormat do
     end
   end
 
-  defp validate_tools(tools, state) when is_map(tools) and map_size(tools) > 0 do
+  defp validate_tool_collection(%{catalog_schema_version: 2} = state, tools) when is_map(tools), do: state
+  defp validate_tool_collection(state, tools), do: validate_nonempty_map(state, tools, "tools")
+
+  defp validate_tools(tools, state) when is_map(tools) do
     state =
       tools
       |> Enum.sort_by(&elem(&1, 0))
@@ -135,6 +172,9 @@ defmodule CodexPooler.Catalog.OpenAIPricingFormat do
   end
 
   defp validate_tools(_tools, state), do: {:error, state}
+
+  # Frames and audio use model input rates. Only this complete descriptor has no separate fee.
+  defp validate_tool(%{catalog_schema_version: 2} = state, "video-understanding", tool) when tool === @video_input_tool, do: state
 
   defp validate_tool(state, key, tool) do
     path = "tools.#{key}"
@@ -163,7 +203,7 @@ defmodule CodexPooler.Catalog.OpenAIPricingFormat do
     valid? = is_list(rates) and rates != [] and Enum.all?(rates, &valid_tool_rate?/1)
 
     if valid? and valid_amounts?(tool["amounts"]) and
-         tool["price_semantics"] == "first listed rate; consult rates for billing conditions" and
+         tool["price_semantics"] == @tool_price_semantics and
          tool["price"] == hd(tool["amounts"]) and
          Map.take(tool, @tool_rate_fields) == hd(rates) do
       state
@@ -208,7 +248,7 @@ defmodule CodexPooler.Catalog.OpenAIPricingFormat do
     path = "models.#{key}"
 
     with true <- is_binary(key),
-         {:ok, model} <- exact_object(model, @model_fields, path, state) do
+         {:ok, model} <- exact_object(model, model_fields(model, state.catalog_schema_version), path, state) do
       normalized_key = normalize_identity(key)
       normalized_model = normalize_identity(model["model"])
 
@@ -218,8 +258,9 @@ defmodule CodexPooler.Catalog.OpenAIPricingFormat do
         |> validate_string_list(model["categories"], path <> ".categories")
         |> validate_string_list(model["pricing_types"], path <> ".pricing_types")
         |> validate_nonempty_map(model["prices"], path <> ".prices")
+        |> validate_pricing_applicability(model["pricing_applicability"], path)
         |> validate_model_identity(normalized_key, normalized_model, path)
-        |> validate_model_timestamp(model["timestamp"], generated_at, path)
+        |> validate_optional_model_timestamp(model, generated_at, path)
         |> validate_pricing_types(model["pricing_type"], model["pricing_types"], path)
 
       cond do
@@ -239,6 +280,7 @@ defmodule CodexPooler.Catalog.OpenAIPricingFormat do
 
         true ->
           state = classify_model(state, normalized_model, model, path)
+          state = attach_context_pricing(state, normalized_model, model, path)
           {state, MapSet.put(identities, normalized_model)}
       end
     else
@@ -250,11 +292,190 @@ defmodule CodexPooler.Catalog.OpenAIPricingFormat do
     end
   end
 
+  defp model_fields(model, schema) when is_map(model) do
+    fields = if Map.has_key?(model, "timestamp"), do: @model_fields, else: @model_fields -- ["timestamp"]
+    optional = if model["pricing_type"] == "per_minute", do: ~w(context_pricing pricing_applicability session_billing), else: ~w(context_pricing pricing_applicability)
+    if schema == 2, do: fields ++ Map.keys(Map.take(model, optional)), else: fields
+  end
+
+  defp model_fields(_model, _schema), do: @model_fields
+
+  defp validate_optional_model_timestamp(state, model, generated_at, path) do
+    if Map.has_key?(model, "timestamp"), do: validate_model_timestamp(state, model["timestamp"], generated_at, path), else: state
+  end
+
+  defp attach_context_pricing(state, identifier, model, path) do
+    rows = Enum.filter(state.rows, &(&1.model_identifier == identifier))
+    tiers = rows |> Enum.map(& &1.raw_service_tier) |> Enum.uniq() |> Enum.sort()
+
+    rules = context_rules(state, model, tiers)
+
+    case rules do
+      {:ok, rules} ->
+        state = %{
+          state
+          | rows:
+              Enum.map(state.rows, fn row ->
+                if row.model_identifier == identifier, do: %{row | catalog_schema_version: state.catalog_schema_version, context_pricing: rules[row.raw_service_tier]}, else: row
+              end)
+        }
+
+        if state.catalog_schema_version == 2, do: validate_default_short_alias(state, rows, model["prices"], path), else: state
+
+      :error ->
+        add_error(state, :invalid_context_pricing, "context pricing must completely describe importable tiers", path <> ".context_pricing")
+    end
+  end
+
+  defp context_rules(%{catalog_schema_version: 1}, _model, tiers), do: {:ok, Map.new(tiers, &{&1, ContextPricing.legacy()})}
+
+  defp context_rules(_state, model, []), do: if(Map.has_key?(model, "context_pricing"), do: :error, else: {:ok, %{}})
+
+  defp context_rules(state, model, tiers) do
+    model["context_pricing"]
+    |> drop_unsupported_context_tiers(model["pricing_applicability"], tiers)
+    |> ContextPricing.normalize(tiers, model["prices"], state.source_url)
+  end
+
+  defp drop_unsupported_context_tiers(%{"tiers" => rules} = context, applicability, tiers)
+       when is_map(rules) and is_map(applicability) do
+    unsupported =
+      applicability
+      |> Map.get("tiers", %{})
+      |> Enum.filter(fn {tier, rule} -> tier not in tiers and unsupported_applicability?(rule) end)
+      |> Enum.map(&elem(&1, 0))
+
+    Map.put(context, "tiers", Map.drop(rules, unsupported))
+  end
+
+  defp drop_unsupported_context_tiers(context, _applicability, _tiers), do: context
+
+  defp validate_default_short_alias(state, rows, prices, path) do
+    Enum.reduce(Enum.group_by(rows, & &1.raw_service_tier), state, fn {tier, tier_rows}, acc ->
+      by_bucket = Map.new(tier_rows, &{&1.price_bucket, &1})
+
+      if Map.has_key?(prices[tier], "default") and Map.has_key?(prices[tier], "short_context") do
+        compare_default_short(acc, by_bucket["default"], by_bucket["short_context"], path)
+      else
+        acc
+      end
+    end)
+  end
+
+  defp compare_default_short(state, %Row{} = default, %Row{} = short, path) do
+    fields = ~w(availability input cached_input cache_write cache_write_30m cache_write_12h output reasoning request_base)a
+    if Map.take(semantic_row(default), fields) == Map.take(semantic_row(short), fields), do: state, else: default_short_error(state, path)
+  end
+
+  defp compare_default_short(state, _default, _short, path), do: default_short_error(state, path)
+
+  defp default_short_error(state, path), do: add_error(state, :conflicting_default_short_alias, "default and short_context prices conflict", path <> ".prices")
+
   defp validate_model_scalars(state, model, path) do
-    Enum.reduce(~w(model category pricing_type timestamp), state, fn field, acc ->
+    Enum.reduce(~w(model category pricing_type), state, fn field, acc ->
       validate_trimmed_nonblank(acc, model[field], path <> ".#{field}")
     end)
   end
+
+  defp validate_pricing_applicability(state, nil, _path), do: state
+
+  defp validate_pricing_applicability(state, value, path) do
+    if valid_pricing_applicability?(value) do
+      state
+    else
+      add_error(
+        state,
+        :invalid_pricing_applicability,
+        "pricing applicability must describe versioned tier selection rules",
+        path <> ".pricing_applicability"
+      )
+    end
+  end
+
+  defp valid_pricing_applicability?(%{"version" => 1, "tiers" => tiers}) when is_map(tiers) do
+    Enum.all?(tiers, fn {tier, rule} ->
+      is_binary(tier) and tier == String.trim(tier) and tier != "" and
+        valid_pricing_applicability_rule?(rule)
+    end)
+  end
+
+  defp valid_pricing_applicability?(_value), do: false
+
+  defp unsupported_applicability?(%{"status" => "unsupported", "reason" => reason})
+       when is_binary(reason) do
+    reason != "" and reason == String.trim(reason) and byte_size(reason) <= 80
+  end
+
+  defp unsupported_applicability?(_value), do: false
+
+  defp valid_pricing_applicability_rule?(%{"mode" => mode} = rule)
+       when mode in ["skip", "unavailable"] do
+    valid_unsupported_rule?(rule)
+  end
+
+  defp valid_pricing_applicability_rule?(%{"mode" => "effective"} = rule) do
+    valid_effective_rule?(rule)
+  end
+
+  defp valid_pricing_applicability_rule?(_rule), do: false
+
+  defp valid_unsupported_rule?(rule),
+    do: exact_keys?(rule, ~w(mode reason status)) and unsupported_applicability?(rule)
+
+  defp valid_effective_rule?(rule) do
+    exact_keys?(rule, ~w(effective_at effective_until mode reason status timezone)) and
+      valid_supported_rule?(rule) and
+      valid_effective_timestamp?(rule["effective_at"]) and
+      valid_effective_timestamp?(rule["effective_until"]) and
+      (is_binary(rule["effective_at"]) or is_binary(rule["effective_until"])) and
+      effective_bounds_ordered?(rule["effective_at"], rule["effective_until"])
+  end
+
+  defp valid_supported_rule?(rule) do
+    rule["status"] == "supported" and valid_reason?(rule["reason"]) and
+      is_binary(rule["timezone"]) and rule["timezone"] == String.trim(rule["timezone"])
+  end
+
+  defp valid_reason?(reason),
+    do: is_binary(reason) and reason != "" and reason == String.trim(reason) and byte_size(reason) <= 80
+
+  defp valid_effective_timestamp?(nil), do: true
+  defp valid_effective_timestamp?(value), do: match?({:ok, _}, parse_timestamp(value))
+
+  defp effective_bounds_ordered?(nil, _until), do: true
+  defp effective_bounds_ordered?(_at, nil), do: true
+
+  defp effective_bounds_ordered?(effective_at, effective_until) do
+    {:ok, effective_at} = parse_timestamp(effective_at)
+    {:ok, effective_until} = parse_timestamp(effective_until)
+    DateTime.compare(effective_at, effective_until) == :lt
+  end
+
+  defp skip_applicability?(%{"pricing_applicability" => applicability}, tier)
+       when is_map(applicability) and is_binary(tier) do
+    applicability
+    |> Map.get("tiers", %{})
+    |> Map.get(tier)
+    |> case do
+      %{"mode" => "skip"} -> true
+      _rule -> false
+    end
+  end
+
+  defp skip_applicability?(_model, _tier), do: false
+
+  defp unavailable_applicability?(%{"pricing_applicability" => applicability}, tier)
+       when is_map(applicability) and is_binary(tier) do
+    applicability
+    |> Map.get("tiers", %{})
+    |> Map.get(tier)
+    |> case do
+      %{"mode" => "unavailable"} -> true
+      _rule -> false
+    end
+  end
+
+  defp unavailable_applicability?(_model, _tier), do: false
 
   defp classify_model(state, identifier, model, path) do
     case model["pricing_type"] do
@@ -288,17 +509,35 @@ defmodule CodexPooler.Catalog.OpenAIPricingFormat do
     tier_path = path <> ".prices.#{raw_tier}"
     state = validate_pricing_key(state, raw_tier, path <> ".prices")
 
-    if is_map(buckets) and map_size(buckets) > 0 and state.errors == [] do
-      tier = ServiceTier.canonicalize(raw_tier)
+    cond do
+      not is_map(buckets) or map_size(buckets) == 0 ->
+        add_error(state, :invalid_tier_shape, "tier prices must be a non-empty map", tier_path)
 
-      buckets
-      |> Enum.sort_by(&elem(&1, 0))
-      |> Enum.reduce(state, fn {bucket, values}, acc ->
-        classify_token_bucket(acc, identifier, model, raw_tier, tier, bucket, values, tier_path)
-      end)
-    else
-      add_error(state, :invalid_tier_shape, "tier prices must be a non-empty map", tier_path)
+      state.errors != [] ->
+        add_error(state, :invalid_tier_shape, "tier prices must be a non-empty map", tier_path)
+
+      skip_applicability?(model, raw_tier) ->
+        skip_unsupported_service_tier(
+          state,
+          identifier,
+          ServiceTier.canonicalize(raw_tier),
+          buckets,
+          tier_path
+        )
+
+      true ->
+        classify_supported_token_tier(state, identifier, model, raw_tier, buckets, tier_path)
     end
+  end
+
+  defp classify_supported_token_tier(state, identifier, model, raw_tier, buckets, tier_path) do
+    tier = ServiceTier.canonicalize(raw_tier)
+
+    buckets
+    |> Enum.sort_by(&elem(&1, 0))
+    |> Enum.reduce(state, fn {bucket, values}, acc ->
+      classify_token_bucket(acc, identifier, model, raw_tier, tier, bucket, values, tier_path)
+    end)
   end
 
   defp classify_token_bucket(state, identifier, model, raw_tier, tier, bucket, values, tier_path) do
@@ -311,7 +550,7 @@ defmodule CodexPooler.Catalog.OpenAIPricingFormat do
 
       descriptor_valid?(bucket, values) ->
         state
-        |> increment(:skipped_price_buckets)
+        |> skip_bucket(identifier, tier, bucket)
         |> add_warning(:unsupported_price_bucket, "complete non-snapshot bucket is skipped", path)
 
       true ->
@@ -326,6 +565,20 @@ defmodule CodexPooler.Catalog.OpenAIPricingFormat do
 
   defp classify_snapshot_bucket(state, identifier, model, raw_tier, tier, bucket, values, path) do
     cond do
+      unavailable_applicability?(model, raw_tier) ->
+        row = row(identifier, model, raw_tier, tier, bucket, "unavailable", %{})
+
+        state
+        |> add_row(row)
+        |> increment(:importable_rows)
+        |> increment(:unavailable_rows)
+        |> increment_bucket(bucket)
+        |> add_warning(
+          :unsupported_pricing_applicability,
+          "promotional pricing applicability is unsupported",
+          path
+        )
+
       values == %{"available" => false} ->
         row = row(identifier, model, raw_tier, tier, bucket, "unavailable", %{})
 
@@ -337,7 +590,7 @@ defmodule CodexPooler.Catalog.OpenAIPricingFormat do
 
       raw_tier == "standard" and bucket == "default" and exact_numeric_keys?(values, ["input"]) ->
         state
-        |> increment(:skipped_price_buckets)
+        |> skip_bucket(identifier, tier, bucket)
         |> add_warning(
           :incomplete_price_bucket,
           "supported bucket is incomplete and skipped",
@@ -346,12 +599,7 @@ defmodule CodexPooler.Catalog.OpenAIPricingFormat do
 
       priced_bucket?(values) ->
         row = row(identifier, model, raw_tier, tier, bucket, "priced", values)
-
-        state
-        |> add_row(row)
-        |> increment(:importable_rows)
-        |> increment(:priced_rows)
-        |> increment_bucket(bucket)
+        add_priced_snapshot(state, row, path)
 
       true ->
         add_error(
@@ -364,9 +612,7 @@ defmodule CodexPooler.Catalog.OpenAIPricingFormat do
   end
 
   defp classify_unsupported_prices(state, model, path) do
-    valid? = unsupported_prices_valid?(model["pricing_type"], model["prices"])
-
-    if valid? do
+    if valid_unsupported_model?(model, state.catalog_schema_version) do
       state
       |> increment(:skipped_models)
       |> add_warning(
@@ -382,6 +628,24 @@ defmodule CodexPooler.Catalog.OpenAIPricingFormat do
         path <> ".prices"
       )
     end
+  end
+
+  defp valid_unsupported_model?(
+         %{"pricing_type" => "per_minute", "category" => "realtime_audio", "categories" => ["realtime_audio"], "prices" => %{"standard" => %{"default" => rates} = buckets} = prices} = model,
+         2
+       )
+       when map_size(prices) == 1 and map_size(buckets) == 1 do
+    case Map.fetch(model, "session_billing") do
+      :error ->
+        numeric_key_set?(rates, [~w(price_per_minute), ~w(active_rate standby_rate)])
+
+      {:ok, billing} ->
+        billing === @session_billing and exact_numeric_keys?(rates, ~w(active_rate standby_rate price_per_minute)) and rates["price_per_minute"] == rates["active_rate"]
+    end
+  end
+
+  defp valid_unsupported_model?(model, _schema) do
+    not Map.has_key?(model, "session_billing") and unsupported_prices_valid?(model["pricing_type"], model["prices"])
   end
 
   defp unsupported_prices_valid?("mixed", %{"standard" => buckets} = prices)
@@ -463,7 +727,7 @@ defmodule CodexPooler.Catalog.OpenAIPricingFormat do
   end
 
   defp descriptor_valid?("audio", values),
-    do: numeric_key_set?(values, [~w(cached_input input output), ~w(input output), ~w(output)])
+    do: numeric_key_set?(values, [~w(cached_input input output), ~w(cached_input input), ~w(input output), ~w(output)])
 
   defp descriptor_valid?("image", values),
     do: numeric_key_set?(values, [~w(cached_input input), ~w(cached_input input output)])
@@ -505,6 +769,20 @@ defmodule CodexPooler.Catalog.OpenAIPricingFormat do
 
   defp descriptor_valid?(_bucket, _values), do: false
 
+  defp skip_unsupported_service_tier(state, identifier, tier, buckets, tier_path) do
+    Enum.reduce(buckets, state, fn {bucket, _values}, acc ->
+      path = tier_path <> ".#{bucket}"
+
+      acc
+      |> skip_bucket(identifier, tier, bucket)
+      |> add_warning(
+        :unsupported_service_tier,
+        "service tier applicability is unsupported",
+        path
+      )
+    end)
+  end
+
   defp priced_bucket?(values) when is_map(values) do
     keys = Map.keys(values)
     allowed = ["available" | @price_fields]
@@ -517,6 +795,24 @@ defmodule CodexPooler.Catalog.OpenAIPricingFormat do
   end
 
   defp priced_bucket?(_values), do: false
+
+  defp add_priced_snapshot(state, row, path) do
+    oversized_rate =
+      Enum.find(~w(input cached_input output reasoning)a, fn field ->
+        rate = Map.fetch!(row, field)
+        not is_nil(rate) and Decimal.gte?(rate, @snapshot_rate_overflow)
+      end)
+
+    if oversized_rate do
+      add_error(state, :snapshot_rate_out_of_range, "rate exceeds the pricing snapshot storage range", path <> "." <> Atom.to_string(oversized_rate))
+    else
+      state
+      |> add_row(row)
+      |> increment(:importable_rows)
+      |> increment(:priced_rows)
+      |> increment_bucket(row.price_bucket)
+    end
+  end
 
   defp row(identifier, model, raw_tier, tier, bucket, availability, values) do
     output = decimal(values["output"])
@@ -531,8 +827,10 @@ defmodule CodexPooler.Catalog.OpenAIPricingFormat do
       categories: Enum.map(model["categories"], &String.trim/1),
       availability: availability,
       input: decimal(values["input"]),
-      cached_input: decimal(values["cached_input"]) || if(availability == "priced", do: Decimal.new(0)),
+      cached_input: decimal(values["cached_input"]),
       cache_write: decimal(values["cache_write"]),
+      cache_write_30m: decimal(values["cache_write_30m"]),
+      cache_write_12h: decimal(values["cache_write_12h"]),
       output: output,
       reasoning: reasoning,
       request_base: if(availability == "priced", do: Decimal.new(0)),
@@ -543,9 +841,22 @@ defmodule CodexPooler.Catalog.OpenAIPricingFormat do
               do: "default.reasoning",
               else: "output_fallback"
             )
-        )
+        ),
+      effective_at: applicability_effective_at(model, raw_tier),
+      pricing_applicability: model["pricing_applicability"]
     }
     |> Map.put(:raw_service_tier, raw_tier)
+  end
+
+  defp applicability_effective_at(model, tier) do
+    case get_in(model, ["pricing_applicability", "tiers", tier, "effective_at"]) do
+      value when is_binary(value) ->
+        {:ok, timestamp} = parse_timestamp(value)
+        timestamp
+
+      _value ->
+        nil
+    end
   end
 
   defp coalesce_alias_rows(state) do
@@ -653,17 +964,26 @@ defmodule CodexPooler.Catalog.OpenAIPricingFormat do
       :input,
       :cached_input,
       :cache_write,
+      :cache_write_30m,
+      :cache_write_12h,
       :output,
       :reasoning,
       :request_base,
-      :reasoning_price_source
+      :reasoning_price_source,
+      :effective_at,
+      :pricing_applicability,
+      :catalog_schema_version,
+      :context_pricing
     ])
     |> Map.update!(:input, &normalize_decimal/1)
     |> Map.update!(:cached_input, &normalize_decimal/1)
     |> Map.update!(:cache_write, &normalize_decimal/1)
+    |> Map.update!(:cache_write_30m, &normalize_decimal/1)
+    |> Map.update!(:cache_write_12h, &normalize_decimal/1)
     |> Map.update!(:output, &normalize_decimal/1)
     |> Map.update!(:reasoning, &normalize_decimal/1)
     |> Map.update!(:request_base, &normalize_decimal/1)
+    |> Map.update!(:context_pricing, &ContextPricing.semantics/1)
   end
 
   defp row_identity(row), do: {row.model_identifier, row.service_tier, row.price_bucket}
@@ -909,6 +1229,7 @@ defmodule CodexPooler.Catalog.OpenAIPricingFormat do
       errors: [],
       warnings: [],
       rows: [],
+      skipped_buckets: MapSet.new(),
       summary: %{
         importable_rows: 0,
         priced_rows: 0,
@@ -940,6 +1261,14 @@ defmodule CodexPooler.Catalog.OpenAIPricingFormat do
   end
 
   defp add_row(state, row), do: %{state | rows: [row | state.rows]}
+
+  defp skip_bucket(state, identifier, tier, bucket) do
+    skipped_buckets = MapSet.put(state.skipped_buckets, {identifier, tier, bucket})
+
+    %{state | skipped_buckets: skipped_buckets}
+    |> put_in([:summary, :skipped_price_buckets], MapSet.size(skipped_buckets))
+  end
+
   defp increment(state, key), do: update_in(state, [:summary, key], &(&1 + 1))
   defp increment_bucket(state, bucket), do: update_in(state, [:buckets, bucket], &(&1 + 1))
 

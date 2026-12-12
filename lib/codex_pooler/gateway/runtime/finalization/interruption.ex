@@ -10,6 +10,7 @@ defmodule CodexPooler.Gateway.Runtime.Finalization.Interruption do
   alias CodexPooler.Accounting.PreAttemptRelease
   alias CodexPooler.Accounting.RequestLifecycle.{DeadExecutionResendRecovery, TurnClaimRelease}
   alias CodexPooler.Accounting.RequestLogFacts
+  alias CodexPooler.Events
   alias CodexPooler.Gateway.Payloads.RequestOptions
   alias CodexPooler.Gateway.Persistence.{BridgeOwnerLease, CodexSession, CodexTurn}
   alias CodexPooler.Gateway.Persistence.SessionContinuity
@@ -65,6 +66,76 @@ defmodule CodexPooler.Gateway.Runtime.Finalization.Interruption do
     )
   end
 
+  @doc false
+  @spec compact_delivery_status(OwnerCleanup.t(), pos_integer()) :: :pending | :delivered | :terminal_error | :aborted | :skipped
+  def compact_delivery_status(%OwnerCleanup{} = witness, timeout_ms) when is_integer(timeout_ms) and timeout_ms > 0 do
+    query =
+      from request in Request,
+        join: turn in CodexTurn,
+        on: turn.request_id == request.id and turn.codex_session_id == ^witness.session_id,
+        join: session in CodexSession,
+        on: session.id == turn.codex_session_id,
+        join: attempt in Attempt,
+        on: attempt.id == ^witness.attempt_id and attempt.request_id == request.id,
+        left_join: entitlement in RequestReplayEntitlement,
+        on: entitlement.request_id == request.id,
+        where: request.id == ^witness.request_id,
+        select: {session, request, attempt, turn, entitlement}
+
+    case Repo.one(query, timeout: timeout_ms, queue: false) do
+      {%CodexSession{} = session, %Request{} = request, %Attempt{} = attempt, %CodexTurn{} = turn, entitlement} ->
+        if compact_delivery_rows_match?(session, request, attempt, turn, witness, entitlement) do
+          compact_receipt_status((attempt.response_metadata || %{})["downstream_delivery"], request, attempt, turn)
+        else
+          :pending
+        end
+
+      _missing ->
+        :pending
+    end
+  rescue
+    _exception -> :pending
+  catch
+    :exit, _reason -> :pending
+  end
+
+  defp compact_delivery_rows_match?(session, request, attempt, turn, witness, entitlement) do
+    session.owner_instance_id == witness.owner_instance_id and session.owner_lease_token == witness.owner_lease_token and
+      compact_delivery_authority?(request, witness, entitlement) and
+      request.status in ["succeeded", "failed"] and attempt.status in ["succeeded", "failed"] and turn.status in [@turn_succeeded, @turn_failed, @turn_interrupted]
+  end
+
+  defp compact_delivery_authority?(request, %OwnerCleanup{replay_generation: 0} = witness, _entitlement), do: request_owner_matches?(request, witness)
+
+  defp compact_delivery_authority?(request, %OwnerCleanup{replay_generation: 1, native_replay_binding: %Binding{}} = witness, %RequestReplayEntitlement{} = entitlement),
+    do: replay_request_owner_matches?(request, witness, entitlement)
+
+  defp compact_delivery_authority?(_request, _witness, _entitlement), do: false
+
+  defp compact_receipt_status(%{"transport" => "websocket", "outcome" => outcome, "frames_after_visible" => frames, "terminal_class" => terminal, "highest_frame_class" => highest} = receipt, request, attempt, turn)
+       when is_integer(frames) and frames >= 0 and terminal in ["response.completed", "response.failed", "response.incomplete", "error", "none", "unknown"] and highest in ["none", "lifecycle", "item_added", "part_added", "delta", "other", "item_done", "terminal"] do
+    compact_receipt_outcome(outcome, receipt, request, attempt, turn)
+  end
+
+  defp compact_receipt_status(_receipt, _request, _attempt, _turn), do: :pending
+
+  defp compact_receipt_outcome(outcome, receipt, request, attempt, turn) do
+    case {outcome, receipt["terminal_class"], receipt["highest_frame_class"], receipt["write_failure"], receipt["write_failed_at"]} do
+      {"delivered", "response.completed", "terminal", nil, nil} -> completed_compact_receipt_status(request, attempt, turn)
+      {"delivered", "response.incomplete", "terminal", nil, nil} -> :terminal_error
+      {"delivered", terminal, "terminal", nil, nil} when terminal in ["response.failed", "error"] and request.status == "failed" and attempt.status == "failed" -> :terminal_error
+      {"aborted", _, _, _, _} -> :aborted
+      {"skipped", _, _, _, _} -> :skipped
+      _unproven -> :pending
+    end
+  end
+
+  defp completed_compact_receipt_status(request, attempt, turn) do
+    if request.status == "succeeded" and attempt.status == "succeeded" and turn.status == @turn_succeeded,
+      do: :delivered,
+      else: :pending
+  end
+
   @spec interrupt_direct_request(
           CodexPooler.Gateway.Websocket.DirectCleanup.receipt(),
           String.t()
@@ -90,8 +161,8 @@ defmodule CodexPooler.Gateway.Runtime.Finalization.Interruption do
           request = mark_pre_attempt_owner_drain(request, receipt, reason)
           interrupt_direct_locked(:session, session, request, reason, held_request_id)
 
-        :matched_superseded ->
-          log_direct_interrupt_superseded(receipt, reason)
+        {:matched_superseded, scope_reason} ->
+          log_direct_interrupt_superseded(receipt, reason, scope_reason)
           request = mark_pre_attempt_owner_drain(request, receipt, reason)
           interrupt_direct_locked(:request, session, request, reason, held_request_id)
 
@@ -102,6 +173,45 @@ defmodule CodexPooler.Gateway.Runtime.Finalization.Interruption do
     end)
     |> finalize_marker_transaction()
   end
+
+  @doc "Completes an exact timeout receipt after the existing cleanup settled its own generation."
+  @spec record_settled_downstream_idle_timeout(OwnerCleanup.t() | map(), String.t()) :: {:ok, :ok | :stale} | {:error, term()}
+  def record_settled_downstream_idle_timeout(witness, client_activity) do
+    Repo.transaction(fn ->
+      session_id = Map.fetch!(witness, :session_id)
+      session = codex_session_for_update(session_id)
+      turn = Repo.one(from t in CodexTurn, where: t.request_id == ^witness.request_id, lock: "FOR UPDATE")
+      request = request_for_update(witness.request_id)
+      attempt = latest_attempt_for_update(witness.request_id)
+
+      with %CodexSession{} <- session,
+           %CodexTurn{codex_session_id: ^session_id} <- turn,
+           %Request{status: "failed", last_error_code: "client_disconnected"} <- request,
+           %Attempt{network_error_code: "client_disconnected"} <- attempt,
+           true <- admitted_attempt_matches?(attempt, witness),
+           true <- settled_idle_identity_matches?(session, request, witness) do
+        Accounting.Metadata.record_downstream_idle_timeout(request, attempt, client_activity)
+        request
+      else
+        _stale -> :stale
+      end
+    end)
+    |> case do
+      {:ok, %Request{} = request} ->
+        Events.broadcast_request_logs(request.pool_id, "request_metadata_updated", %{request_id: request.id, status: request.status})
+        Events.broadcast_usage_after_commit(request.pool_id, "usage_updated", %{request_id: request.id, status: request.status, usage_status: request.usage_status})
+        {:ok, :ok}
+
+      result ->
+        result
+    end
+  end
+
+  defp settled_idle_identity_matches?(session, request, %OwnerCleanup{} = witness),
+    do: session.owner_lease_token == witness.owner_lease_token and session.owner_instance_id == witness.owner_instance_id and request_owner_matches?(request, witness)
+
+  defp settled_idle_identity_matches?(session, request, receipt),
+    do: direct_receipt_matches?(session, request, receipt) and pre_attempt_owner_clause(session, request, receipt) == :matched
 
   # A claim-only row that gave its claim up (findings#206 rows 206-419/206-420)
   # still answers to the receipt bound at claim time, which names that claim.
@@ -148,11 +258,21 @@ defmodule CodexPooler.Gateway.Runtime.Finalization.Interruption do
   # nothing either way.
   defp admitted_direct_interrupt_scope(session, request, receipt) do
     with :matched <- pre_attempt_owner_clause(session, request, receipt) do
-      if replacement_turn_active?(receipt.session_id, receipt.request_id),
-        do: :matched_superseded,
-        else: :matched
+      cond do
+        direct_lease_replaced?(session, receipt) -> {:matched_superseded, :replacement_lease}
+        replacement_turn_active?(receipt.session_id, receipt.request_id) -> {:matched_superseded, :replacement_turn_active}
+        true -> :matched
+      end
     end
   end
+
+  # A direct socket carries the token it acquired even when another socket
+  # replaces the lease without starting a turn. Its own request still needs
+  # settlement, but the replacement session must keep its status and deadline.
+  defp direct_lease_replaced?(session, %{owner_binding: nil, session_owner_lease_token: token}) when is_binary(token),
+    do: session.owner_lease_token != token
+
+  defp direct_lease_replaced?(_session, _receipt), do: false
 
   defp pre_attempt_owner_clause(
          session,
@@ -254,13 +374,13 @@ defmodule CodexPooler.Gateway.Runtime.Finalization.Interruption do
   # so it does not belong in the gate's refusal line, and it is the only record
   # that this request settled while its session kept serving a successor. Every
   # value is a trusted internal correlator or a fixed internal token.
-  defp log_direct_interrupt_superseded(receipt, reason) do
+  defp log_direct_interrupt_superseded(receipt, reason, scope_reason) do
     Logger.debug(
       "websocket direct interrupt narrowed to the request " <>
         "codex_session_id=#{safe_log_value(Map.get(receipt, :session_id))} " <>
         "request_id=#{safe_log_value(Map.get(receipt, :request_id))} " <>
         "interrupt_reason=#{safe_log_value(reason)} " <>
-        "interrupt_scope=replacement_turn_active"
+        "interrupt_scope=#{scope_reason}"
     )
 
     :ok
@@ -698,10 +818,19 @@ defmodule CodexPooler.Gateway.Runtime.Finalization.Interruption do
     attempt = Repo.one(from a in Attempt, where: a.request_id == ^request.id, order_by: [desc: a.attempt_number], limit: 1)
     marked_attempt? = Repo.all(from a in Attempt, where: a.request_id == ^request.id, select: a.response_metadata) |> Enum.any?(&Map.has_key?(&1 || %{}, "expired_owner_stop"))
 
-    marked_attempt? or (not is_nil(attempt) and attempt.transport == "websocket" and Map.has_key?(request.request_metadata || %{}, "websocket_owner_forwarding"))
+    marked_attempt? or websocket_expiry_stop_required?(request, attempt)
   end
 
-  defp validate_sql_only_expiry!(session, %{sql_only_expiry: true}) do
+  defp websocket_expiry_stop_required?(request, %Attempt{transport: "websocket"} = attempt) do
+    # Lease expiry does not prove that a direct executor stopped streaming.
+    # Reuse durable execution authority, including the locked revalidation.
+    Map.has_key?(request.request_metadata || %{}, "websocket_owner_forwarding") or
+      Accounting.RequestLifecycle.execution_recovery_authority(attempt) not in [:terminal, :absent]
+  end
+
+  defp websocket_expiry_stop_required?(_request, _attempt), do: false
+
+  defp validate_sql_only_expiry!(session, %{sql_only_expiry: mode}) when mode in [true, :direct_execution] do
     Access.lock_api_key_for_read(session.api_key_id)
 
     active_expiry_requests(session.id)
@@ -709,7 +838,8 @@ defmodule CodexPooler.Gateway.Runtime.Finalization.Interruption do
       request = Repo.one!(from r in Request, where: r.id == ^request.id, lock: "FOR UPDATE")
       Repo.all(from t in CodexTurn, where: t.request_id == ^request.id and t.codex_session_id == ^session.id, order_by: [asc: t.id], lock: "FOR UPDATE")
       Repo.all(from a in Attempt, where: a.request_id == ^request.id, order_by: [asc: a.attempt_number], lock: "FOR UPDATE")
-      if request_needs_physical_expiry_stop?(request), do: Repo.rollback(:owner_unavailable)
+      forwarded? = Map.has_key?(request.request_metadata || %{}, "websocket_owner_forwarding")
+      if (mode == true or not forwarded?) and request_needs_physical_expiry_stop?(request), do: Repo.rollback(:owner_unavailable)
     end)
   end
 
@@ -934,7 +1064,7 @@ defmodule CodexPooler.Gateway.Runtime.Finalization.Interruption do
 
   defp request_owner_matches?(
          request,
-         %OwnerCleanup{replay_generation: 1, native_replay_binding: %Binding{} = binding} =
+         %OwnerCleanup{replay_generation: 1, native_replay_binding: %Binding{}} =
            witness
        ) do
     entitlement =
@@ -944,19 +1074,7 @@ defmodule CodexPooler.Gateway.Runtime.Finalization.Interruption do
           lock: "FOR UPDATE"
       )
 
-    match?(%RequestReplayEntitlement{status: "consumed"}, entitlement) and
-      entitlement.replay_attempt_id == witness.attempt_id and
-      {binding.request_id, binding.replay_attempt_id} == {witness.request_id, witness.attempt_id} and
-      replay_binding_identity_matches?(binding, entitlement) and
-      binding.downstream_epoch == witness.downstream_epoch and
-      binding.replay_generation == witness.replay_generation and
-      binding.provisional_binding_digest == entitlement.provisional_binding_digest and
-      binding.owner_lease_digest == entitlement.owner_lease_digest and
-      RequestReplayEntitlement.verify_owner_lease_digest(
-        witness.owner_lease_token,
-        entitlement.owner_lease_key_version,
-        entitlement.owner_lease_digest
-      )
+    replay_request_owner_matches?(request, witness, entitlement)
   end
 
   defp request_owner_matches?(_request, %OwnerCleanup{replay_generation: 1}), do: false
@@ -979,6 +1097,18 @@ defmodule CodexPooler.Gateway.Runtime.Finalization.Interruption do
   defp replay_binding_identity_matches?(binding, entitlement) do
     fields = [:codex_turn_id, :eligible_attempt_id, :semantic_turn_digest, :replay_claim_digest]
     Map.take(binding, fields) == Map.take(entitlement, fields)
+  end
+
+  defp replay_request_owner_matches?(_request, %OwnerCleanup{native_replay_binding: binding} = witness, entitlement) do
+    match?(%RequestReplayEntitlement{status: "consumed"}, entitlement) and
+      entitlement.replay_attempt_id == witness.attempt_id and
+      {binding.request_id, binding.replay_attempt_id} == {witness.request_id, witness.attempt_id} and
+      replay_binding_identity_matches?(binding, entitlement) and
+      binding.downstream_epoch == witness.downstream_epoch and
+      binding.replay_generation == witness.replay_generation and
+      binding.provisional_binding_digest == entitlement.provisional_binding_digest and
+      binding.owner_lease_digest == entitlement.owner_lease_digest and
+      RequestReplayEntitlement.verify_owner_lease_digest(witness.owner_lease_token, entitlement.owner_lease_key_version, entitlement.owner_lease_digest)
   end
 
   defp interrupt_session_transaction(session_id, opts, reason, caller_owned_transaction?) do
@@ -1025,17 +1155,21 @@ defmodule CodexPooler.Gateway.Runtime.Finalization.Interruption do
         in_progress_turns
         |> Enum.flat_map(&interrupt_turn!(&1, opts, reason, now, caller_owned_transaction?))
 
-      session
-      |> Ecto.Changeset.change(%{
-        status: next_status,
-        disconnected_at: now,
-        closed_at: if(next_status == @session_closed, do: now, else: nil),
-        close_reason: nil,
-        owner_lease_expires_at: lease_expires_at,
-        last_heartbeat_at: now,
-        updated_at: now
-      })
-      |> Repo.update!()
+      # Same-key replacement already retired this row under its ownership
+      # locks. Finalize its turns without reopening it beside the successor.
+      if session.status != @session_closed do
+        session
+        |> Ecto.Changeset.change(%{
+          status: next_status,
+          disconnected_at: now,
+          closed_at: if(next_status == @session_closed, do: now, else: nil),
+          close_reason: nil,
+          owner_lease_expires_at: lease_expires_at,
+          last_heartbeat_at: now,
+          updated_at: now
+        })
+        |> Repo.update!()
+      end
 
       interruption_result(length(in_progress_turns), interrupted_outcomes)
     else

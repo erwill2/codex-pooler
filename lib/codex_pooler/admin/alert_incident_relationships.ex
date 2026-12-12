@@ -5,12 +5,17 @@ defmodule CodexPooler.Admin.AlertIncidentRelationships do
   This module owns the cross-domain joins from visible incidents to their
   linked alert rules, visible delivery channels, and recent delivery attempts.
   Returned projections are metadata-only and scoped by `CodexPooler.Accounts.Scope`.
+
+  A delivery attempt's `channel_label` is nil when neither a live channel nor
+  its retained name snapshot exists. Presentation callers supply their own
+  missing-channel label rather than interpreting a stored channel name.
   """
 
   import Ecto.Query
 
   alias CodexPooler.Accounts.Scope
   alias CodexPooler.Alerts
+  alias CodexPooler.Alerts.Delivery.PendingRecovery
 
   alias CodexPooler.Alerts.Schemas.{
     AlertChannel,
@@ -40,6 +45,7 @@ defmodule CodexPooler.Admin.AlertIncidentRelationships do
   ]
 
   @type incident_filters :: %{
+          optional(:incident_id) => Ecto.UUID.t() | nil,
           optional(:channel_id) => Ecto.UUID.t() | nil,
           optional(:pool_id) => Ecto.UUID.t() | nil,
           optional(:rule_id) => Ecto.UUID.t() | nil,
@@ -59,8 +65,8 @@ defmodule CodexPooler.Admin.AlertIncidentRelationships do
   @type delivery_attempt :: %{
           required(:id) => Ecto.UUID.t(),
           required(:incident_id) => Ecto.UUID.t(),
-          required(:channel_id) => Ecto.UUID.t(),
-          required(:channel_label) => String.t(),
+          required(:channel_id) => Ecto.UUID.t() | nil,
+          required(:channel_label) => String.t() | nil,
           required(:status) => String.t(),
           required(:attempt_number) => pos_integer(),
           required(:max_attempts) => pos_integer(),
@@ -92,43 +98,49 @@ defmodule CodexPooler.Admin.AlertIncidentRelationships do
   @spec list_incidents(Scope.t(), incident_filters()) ::
           {:ok, [Alerts.incident_projection()]} | {:error, Alerts.access_error()}
   def list_incidents(%Scope{} = scope, filters) when is_map(filters) do
-    opts =
-      []
-      |> maybe_put_opt(:pool_id, Map.get(filters, :pool_id))
-      |> maybe_put_opt(:state, Map.get(filters, :state))
+    Alerts.list_incidents(scope, incident_options(filters))
+  end
 
-    Alerts.list_incidents(scope, opts)
+  @spec list_incident_page(Scope.t(), incident_filters(), keyword()) :: {:ok, Alerts.incident_page()} | {:error, Alerts.access_error()}
+  def list_incident_page(%Scope{} = scope, filters, window) when is_map(filters) and is_list(window) do
+    Alerts.list_incident_page(scope, Keyword.merge(incident_options(filters), Keyword.take(window, [:limit, :offset])))
+  end
+
+  defp incident_options(filters) do
+    Enum.reduce([:incident_id, :pool_id, :state, :severity, :rule_id, :channel_id], [], fn key, opts -> maybe_put_opt(opts, key, Map.get(filters, key)) end)
   end
 
   @spec incident_relationship_projections(Scope.t(), [Alerts.incident_projection()]) ::
           incident_relationship_projections()
-  def incident_relationship_projections(%Scope{} = scope, incidents) when is_list(incidents) do
+  def incident_relationship_projections(scope, incidents), do: incident_relationship_projections(scope, incidents, nil)
+
+  @spec incident_relationship_projections(Scope.t(), [Alerts.incident_projection()], [Ecto.UUID.t()] | nil) :: incident_relationship_projections()
+  def incident_relationship_projections(%Scope{} = scope, incidents, relationship_pool_ids) when is_list(incidents) do
     incident_ids = incident_ids(incidents)
 
     with [_ | _] <- incident_ids,
          {:ok, channels} <- Alerts.list_channels(scope),
-         {:ok, visible_pool_ids} <- visible_pool_ids(scope, incidents) do
+         {:ok, visible_pool_ids} <- visible_pool_ids(scope, incidents, relationship_pool_ids) do
       visible_channel_ids = Enum.map(channels, & &1.id)
 
       %{
         linked_rules_by_incident: linked_rules_by_incident(incident_ids, visible_pool_ids, visible_channel_ids),
-        delivery_summaries_by_incident: delivery_summaries(incident_ids, channels)
+        delivery_summaries_by_incident: delivery_summaries(scope, incident_ids, channels)
       }
     else
       _reason -> empty_relationship_projections()
     end
   end
 
-  def incident_relationship_projections(_scope, _incidents), do: empty_relationship_projections()
+  def incident_relationship_projections(_scope, _incidents, _relationship_pool_ids), do: empty_relationship_projections()
 
-  defp visible_pool_ids(scope, incidents) do
+  defp visible_pool_ids(scope, incidents, relationship_pool_ids) do
     case Alerts.list_manageable_pools(scope) do
       {:ok, pools} ->
         manageable_pool_ids = pools |> Enum.map(& &1.id) |> MapSet.new()
 
         visible_pool_ids =
-          incidents
-          |> Enum.flat_map(&incident_visible_pool_ids/1)
+          (relationship_pool_ids || Enum.flat_map(incidents, &incident_visible_pool_ids/1))
           |> Enum.uniq()
           |> Enum.filter(&MapSet.member?(manageable_pool_ids, &1))
 
@@ -204,26 +216,37 @@ defmodule CodexPooler.Admin.AlertIncidentRelationships do
     end)
   end
 
-  defp delivery_summaries(_incident_ids, []), do: %{}
-
-  defp delivery_summaries(incident_ids, channels) do
+  defp delivery_summaries(scope, incident_ids, channels) do
     visible_channel_ids = Enum.map(channels, & &1.id)
     channel_lookup = Map.new(channels, &{&1.id, &1})
+    deleted_owner_ids = if CodexPooler.Pools.owner?(scope), do: nil, else: [scope.user.id]
 
     incident_ids
-    |> delivery_attempt_rows(visible_channel_ids)
+    |> delivery_attempt_rows(visible_channel_ids, deleted_owner_ids)
     |> Enum.group_by(& &1.incident_id)
     |> Map.new(fn {incident_id, attempts} ->
       {incident_id, delivery_summary(attempts, channel_lookup)}
     end)
   end
 
-  defp delivery_attempt_rows(_incident_ids, []), do: []
+  defp delivery_attempt_rows(incident_ids, visible_channel_ids, deleted_owner_ids) do
+    deleted_condition =
+      if is_nil(deleted_owner_ids) do
+        dynamic([attempt], is_nil(attempt.channel_id))
+      else
+        dynamic([attempt], is_nil(attempt.channel_id) and attempt.channel_created_by_user_id in ^deleted_owner_ids)
+      end
 
-  defp delivery_attempt_rows(incident_ids, visible_channel_ids) do
+    visibility_condition =
+      dynamic(
+        [attempt],
+        attempt.incident_id in ^incident_ids and
+          (attempt.channel_id in ^visible_channel_ids or ^deleted_condition)
+      )
+
     ranked_query =
       from attempt in AlertDeliveryAttempt,
-        where: attempt.incident_id in ^incident_ids and attempt.channel_id in ^visible_channel_ids,
+        where: ^visibility_condition,
         windows: [
           incident_attempts: [
             partition_by: attempt.incident_id,
@@ -237,6 +260,9 @@ defmodule CodexPooler.Admin.AlertIncidentRelationships do
           id: attempt.id,
           incident_id: attempt.incident_id,
           channel_id: attempt.channel_id,
+          channel_created_by_user_id: attempt.channel_created_by_user_id,
+          channel_display_name: attempt.channel_display_name,
+          channel_type: attempt.channel_type,
           status: attempt.status,
           attempt_number: attempt.attempt_number,
           max_attempts: attempt.max_attempts,
@@ -265,7 +291,7 @@ defmodule CodexPooler.Admin.AlertIncidentRelationships do
 
   defp delivery_summary(attempts, channel_lookup) do
     sent_count = Enum.count(attempts, &(&1.status == AlertDeliveryAttempt.sent_status()))
-    attention_count = Enum.count(attempts, &(&1.status in ["retryable", "failed"]))
+    attention_count = Enum.count(attempts, &(&1.status in ["retryable", "failed"] or PendingRecovery.unresolved?(&1)))
     latest_status = attempts |> List.first() |> then(&(&1 && &1.status))
 
     %{
@@ -282,7 +308,7 @@ defmodule CodexPooler.Admin.AlertIncidentRelationships do
       id: attempt.id,
       incident_id: attempt.incident_id,
       channel_id: attempt.channel_id,
-      channel_label: delivery_channel_label(Map.get(channel_lookup, attempt.channel_id)),
+      channel_label: delivery_channel_label(Map.get(channel_lookup, attempt.channel_id), attempt),
       status: attempt.status,
       attempt_number: attempt.attempt_number,
       max_attempts: attempt.max_attempts,
@@ -290,17 +316,20 @@ defmodule CodexPooler.Admin.AlertIncidentRelationships do
       completed_at: attempt.completed_at,
       response_status_code: attempt.response_status_code,
       retryable: attempt.retryable,
-      failure_code: safe_optional_text(attempt.failure_code),
-      failure_message: safe_optional_text(attempt.failure_message),
+      failure_code: safe_optional_text(attempt.failure_code || if(PendingRecovery.unresolved?(attempt), do: "alert_delivery_unresolved")),
+      failure_message: safe_optional_text(attempt.failure_message || if(PendingRecovery.unresolved?(attempt), do: "delivery outcome unresolved; execution evidence unavailable")),
       response_metadata: safe_attempt_metadata(attempt.response_metadata),
       failure_metadata: safe_attempt_metadata(attempt.failure_metadata)
     }
   end
 
-  defp delivery_channel_label(%{display_name: label}) when is_binary(label) and label != "",
+  defp delivery_channel_label(%{display_name: label}, _attempt) when is_binary(label) and label != "",
     do: label
 
-  defp delivery_channel_label(_channel), do: "Visible channel"
+  defp delivery_channel_label(_channel, %{channel_display_name: label}) when is_binary(label) and label != "",
+    do: label
+
+  defp delivery_channel_label(_channel, _attempt), do: nil
 
   defp safe_attempt_metadata(%{} = metadata) do
     metadata

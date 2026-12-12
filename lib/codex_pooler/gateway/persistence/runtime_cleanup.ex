@@ -19,6 +19,7 @@ defmodule CodexPooler.Gateway.Persistence.RuntimeCleanup do
   }
 
   alias CodexPooler.Gateway.OperationalSettings
+  alias CodexPooler.Gateway.Persistence.SessionContinuity.ExpiredSessions
   alias CodexPooler.Gateway.Persistence.StatusVocabulary.OwnerLease, as: OwnerLeaseStatus
   alias CodexPooler.Gateway.Persistence.StatusVocabulary.Session, as: SessionStatus
   alias CodexPooler.Gateway.Runtime.Finalization.ExpiredOwnerGenerationCleanup
@@ -28,6 +29,7 @@ defmodule CodexPooler.Gateway.Persistence.RuntimeCleanup do
   alias CodexPooler.Repo
 
   @owner_lease_active OwnerLeaseStatus.active_status()
+  @failure_sample_limit 10
   # Generic prepared plans must see the fixed predicate of the retirement partial index.
   @reconnectable_statuses SessionStatus.reconnectable_statuses()
 
@@ -47,17 +49,64 @@ defmodule CodexPooler.Gateway.Persistence.RuntimeCleanup do
           required(:owner_lease_expires_at) => DateTime.t()
         }
 
-  @spec cleanup_expired_runtime_state(DateTime.t()) :: {:ok, map()} | {:error, term()}
+  @type cleanup_summary :: %{optional(atom()) => non_neg_integer()}
+  @type cleanup_failure :: atom() | {atom(), atom()} | {:raised, {module(), atom()}}
+  @type cleanup_phase_failure :: {:owner_recovery, [{Ecto.UUID.t(), cleanup_failure()}] | cleanup_failure()} | {:expired_records, cleanup_failure()}
+  @type cleanup_result :: {:ok, cleanup_summary()} | {:error, :caller_transaction} | {:error, {:runtime_cleanup_failed, [cleanup_phase_failure()]}, cleanup_summary()}
+
+  @spec cleanup_expired_runtime_state(DateTime.t()) :: cleanup_result()
   def cleanup_expired_runtime_state(now \\ now()) do
     cleanup_expired_outside_transaction(now)
   end
 
   defp cleanup_expired_outside_transaction(now) do
-    with {:ok, recovered_summary} <- recover_expired_owner_runtime_state(now),
-         {:ok, cleanup_summary} <- cleanup_expired(now) do
-      {:ok, Map.merge(cleanup_summary, recovered_summary)}
+    case run_cleanup_phase(fn -> recover_expired_owner_runtime_state(now) end) do
+      {:error, :caller_transaction} = error ->
+        error
+
+      owner_result ->
+        # Pending owner turns retain their exact lease in cleanup_expired/1.
+        # One unresolved owner must not prevent unrelated records from expiring.
+        expiry_result = run_cleanup_phase(fn -> cleanup_expired(now) end)
+        summarize_cleanup(owner_recovery: owner_result, expired_records: expiry_result)
     end
   end
+
+  defp summarize_cleanup(results) do
+    {summary, failures} =
+      Enum.reduce(results, {%{}, []}, fn
+        {_phase, {:ok, counts}}, {summary, failures} -> {Map.merge(summary, counts), failures}
+        {phase, {:error, reason, counts}}, {summary, failures} -> {Map.merge(summary, counts), [{phase, reason} | failures]}
+        {phase, {:error, reason}}, {summary, failures} -> {summary, [{phase, reason} | failures]}
+      end)
+
+    case failures do
+      [] -> {:ok, summary}
+      failures -> {:error, {:runtime_cleanup_failed, Enum.reverse(failures)}, summary}
+    end
+  end
+
+  defp run_cleanup_phase(operation) do
+    case operation.() do
+      {:error, reason} -> {:error, cleanup_failure(reason)}
+      result -> result
+    end
+  rescue
+    exception -> {:error, {:raised, cleanup_exception(exception)}}
+  catch
+    :exit, _reason -> {:error, :process_exit}
+  end
+
+  defp cleanup_exception(%Postgrex.Error{postgres: %{code: code}}) when is_atom(code), do: {Postgrex.Error, code}
+  defp cleanup_exception(exception), do: exception.__struct__
+
+  # Only fixed diagnostic classes leave cleanup. Driver messages, changesets,
+  # ownership tokens and arbitrary rollback payloads never become job errors.
+  defp cleanup_failure(reason) when is_atom(reason), do: reason
+  defp cleanup_failure({kind, detail}) when is_atom(kind) and is_atom(detail), do: {kind, detail}
+  defp cleanup_failure(reason) when is_tuple(reason) and tuple_size(reason) > 0 and is_atom(elem(reason, 0)), do: elem(reason, 0)
+  defp cleanup_failure(%{code: code}) when is_atom(code), do: code
+  defp cleanup_failure(_reason), do: :cleanup_failed
 
   @doc """
   Whether this request still has an in-progress turn held by a live owner.
@@ -245,7 +294,7 @@ defmodule CodexPooler.Gateway.Persistence.RuntimeCleanup do
 
       {expired_leases, _} =
         BridgeOwnerLease
-        |> where([lease], lease.status == ^active_lease_status and lease.expires_at <= ^now)
+        |> where([lease], lease.status == ^active_lease_status and lease.expires_at <= ^now and lease.codex_session_id not in subquery(ExpiredSessions.sessions_with_pending_owner_turns()))
         |> Repo.update_all(set: [status: expired_lease_status, released_at: now, updated_at: now])
 
       {expired_idempotency_keys, _} =
@@ -321,11 +370,34 @@ defmodule CodexPooler.Gateway.Persistence.RuntimeCleanup do
 
     maybe_wait_after_expired_owner_candidates(candidates)
 
-    candidates
-    |> Enum.reduce_while({:ok, 0}, &recover_expired_owner_session/2)
-    |> case do
-      {:ok, recovered_count} -> {:ok, %{expired_owner_sessions_recovered: recovered_count}}
-      {:error, reason} -> {:error, reason}
+    if Repo.in_transaction?() and Enum.any?(candidates, &Interruption.physical_expiry_stop_required?(&1.session_id)) do
+      {:error, :caller_transaction}
+    else
+      {recovered, failed, failures} = Enum.reduce(candidates, {0, 0, []}, &collect_owner_recovery/2)
+      summary = %{expired_owner_sessions_recovered: recovered, expired_owner_sessions_failed: failed}
+
+      case failures do
+        [] -> {:ok, summary}
+        failures -> {:error, Enum.reverse(failures), summary}
+      end
+    end
+  end
+
+  defp collect_owner_recovery(candidate, {recovered, failed, failures}) do
+    case run_cleanup_phase(fn -> owner_recovery_result(candidate, recovered) end) do
+      {:ok, recovered} ->
+        {recovered, failed, failures}
+
+      {:error, reason} ->
+        examples = if failed < @failure_sample_limit, do: [{candidate.session_id, reason} | failures], else: failures
+        {recovered, failed + 1, examples}
+    end
+  end
+
+  defp owner_recovery_result(candidate, recovered) do
+    case recover_expired_owner_session(candidate, {:ok, recovered}) do
+      {:cont, result} -> result
+      {:halt, result} -> result
     end
   end
 
@@ -362,6 +434,7 @@ defmodule CodexPooler.Gateway.Persistence.RuntimeCleanup do
   defp recover_expired_owner_session(candidate, {:ok, recovered_count}) do
     result =
       cond do
+        not expired_owner_candidate_current?(candidate) -> {:ok, {0, %{interrupted_outcomes: []}}}
         not Interruption.physical_expiry_stop_required?(candidate.session_id) -> recover_expired_persistence(Map.put(candidate, :sql_only_expiry, true))
         Repo.in_transaction?() -> {:error, :caller_transaction}
         expired_owner_proven_gone?(candidate) -> recover_proven_gone_owner(candidate)
@@ -372,6 +445,10 @@ defmodule CodexPooler.Gateway.Persistence.RuntimeCleanup do
   end
 
   defp recover_expired_persistence(candidate), do: Repo.transaction(fn -> recover_expired_owner_session_locked(candidate) end)
+
+  defp expired_owner_candidate_current?(candidate) do
+    Repo.exists?(from s in CodexSession, where: s.id == ^candidate.session_id and s.owner_instance_id == ^candidate.owner_instance_id and fragment("? IS NOT DISTINCT FROM ?", s.owner_instance_boot_id, ^candidate.owner_instance_boot_id) and s.owner_lease_token == ^candidate.owner_lease_token and s.owner_lease_expires_at == ^candidate.owner_lease_expires_at)
+  end
 
   defp recover_proven_gone_owner(candidate) do
     attempt = Repo.one(from t in CodexTurn, join: a in CodexPooler.Accounting.Attempt, on: a.request_id == t.request_id, where: t.codex_session_id == ^candidate.session_id and t.status == "in_progress", order_by: [desc: t.turn_sequence, desc: a.attempt_number], limit: 1, select: a)
@@ -390,7 +467,8 @@ defmodule CodexPooler.Gateway.Persistence.RuntimeCleanup do
         end
 
       :none ->
-        recover_expired_persistence(candidate)
+        # A dead lease owner does not prove a separate direct executor died.
+        recover_expired_persistence(Map.put(candidate, :sql_only_expiry, :direct_execution))
 
       _unconfirmed ->
         {:error, :owner_unavailable}
@@ -474,7 +552,9 @@ defmodule CodexPooler.Gateway.Persistence.RuntimeCleanup do
           lease.codex_session_id == session.id and
             lease.status == ^BridgeOwnerLease.active_status() and
             lease.expires_at <= ^now and lease.lease_token == session.owner_lease_token and
-            lease.owner_instance_id == session.owner_instance_id,
+            lease.owner_instance_id == session.owner_instance_id and
+            fragment("? IS NOT DISTINCT FROM ?", lease.owner_instance_boot_id, session.owner_instance_boot_id) and
+            lease.pool_id == session.pool_id and lease.api_key_id == session.api_key_id,
         join: turn in CodexTurn,
         on:
           turn.codex_session_id == session.id and

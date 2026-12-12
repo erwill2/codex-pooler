@@ -1,6 +1,7 @@
 defmodule CodexPooler.Gateway.Transports.Streaming.StreamProtocol.PublicResponsesWebsocket do
   @moduledoc false
 
+  alias CodexPooler.Gateway.OpenAICompatibility.DeploymentPolicyDenial
   alias CodexPooler.Gateway.OpenAICompatibility.Error
   alias CodexPooler.Gateway.OpenAICompatibility.PublicResponse
   alias CodexPooler.Gateway.OpenAICompatibility.Responses
@@ -20,7 +21,7 @@ defmodule CodexPooler.Gateway.Transports.Streaming.StreamProtocol.PublicResponse
           required(:tool_completion) => PublicResponsesToolCompletion.state(),
           optional(:terminal_output) => PublicResponsesTerminalOutput.state(),
           optional(:stream_id) => String.t(),
-          optional(:custom_tool_namespaces) => map()
+          optional(:tool_namespaces) => map()
         }
   @type result ::
           {:push, binary(), state()}
@@ -70,7 +71,7 @@ defmodule CodexPooler.Gateway.Transports.Streaming.StreamProtocol.PublicResponse
     {data, source_decoded, rejected?} = guard_success(data, source_decoded, tracker)
 
     {_data, decoded} =
-      if rejected? or pending_source_error?(source_decoded, tracker),
+      if rejected? or pending_source_error?(source_decoded, tracker) or DeploymentPolicyDenial.frame?(source_decoded),
         do: {data, source_decoded},
         else: PublicResponses.normalize_json_message(data, source_decoded)
 
@@ -82,7 +83,7 @@ defmodule CodexPooler.Gateway.Transports.Streaming.StreamProtocol.PublicResponse
         normalized =
           type
           |> PublicResponses.normalize_terminal_errors(normalized)
-          |> Responses.restore_custom_tool_call_namespaces(Map.get(state, :custom_tool_namespaces, %{}))
+          |> Responses.restore_tool_call_namespaces(Map.get(state, :tool_namespaces, %{}))
           |> then(&PublicResponsesTerminalOutput.fill(type, &1, terminal_output(state)))
           |> maybe_put_stream_id(stream_id)
 

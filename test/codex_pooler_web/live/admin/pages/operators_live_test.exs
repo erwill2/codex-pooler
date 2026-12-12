@@ -7,7 +7,8 @@ defmodule CodexPoolerWeb.Admin.OperatorsLiveTest do
   import CodexPooler.PoolerFixtures, only: [pool_fixture: 1]
 
   alias CodexPooler.Accounts
-  alias CodexPooler.Accounts.User
+  alias CodexPooler.Accounts.{Session, User}
+  alias CodexPooler.Audit.AuditEvent
   alias CodexPooler.Pools
   alias CodexPooler.Pools.OperatorPoolAssignment
   alias CodexPooler.Repo
@@ -488,6 +489,89 @@ defmodule CodexPoolerWeb.Admin.OperatorsLiveTest do
     assert owner.status == "active"
   end
 
+  for operation <- ["reset", "reactivate"] do
+    @tag :self_password_guard
+    test "rejects a forged self #{operation} submit without an open dialog", %{conn: conn, user: owner} do
+      {:ok, view, _html} = live(conn, ~p"/admin/operators")
+      before_rows = operator_password_rows()
+      password = Accounts.generate_temporary_password()
+
+      html = render_submit(view, "save_temporary_password", %{"operator_reset" => %{"id" => owner.id, "operation" => unquote(operation), "password_mode" => "manual", "password" => password, "password_change_required" => "false", "send_email" => "true"}})
+
+      unchanged? = before_rows == operator_password_rows()
+      assert unchanged?
+      assert Process.alive?(view.pid)
+      refute has_element?(view, "#operator-temporary-password-dialog-receipt")
+      refute html =~ password
+      refute Accounts.get_user_by_email_and_password(owner.email, password)
+      assert_no_email_sent()
+    end
+  end
+
+  @tag :self_password_guard
+  test "rejects opening self reactivation", %{conn: conn, user: owner} do
+    {:ok, view, _html} = live(conn, ~p"/admin/operators")
+    assert render_click(view, "reactivate_operator", %{"id" => owner.id}) =~ "Use account settings to change your own password."
+    refute has_element?(view, "#operator-password-dialog[open]")
+  end
+
+  @tag :self_password_guard
+  test "password submit requires the current dialog target and operation", %{conn: conn, scope: scope, user: owner} do
+    %{user: target} = operator_fixture(scope, %{"send_email" => "false"})
+    %{user: other} = operator_fixture(scope, %{"send_email" => "false"})
+    {:ok, view, _html} = live(conn, ~p"/admin/operators")
+    before_rows = operator_password_rows()
+    password = Accounts.generate_temporary_password()
+    params = %{"id" => target.id, "operation" => "reset", "password_mode" => "manual", "password" => password, "password_change_required" => "false", "send_email" => "true"}
+
+    assert render_submit(view, "save_temporary_password", %{"operator_reset" => params}) =~ "Operator was not found"
+    view |> element("#reset-operator-password-#{target.id}") |> render_click()
+
+    for altered <- [Map.put(params, "id", other.id), Map.put(params, "id", owner.id), Map.put(params, "id", "invalid"), Map.delete(params, "id"), Map.put(params, "operation", "reactivate"), Map.put(params, "operation", "invalid"), Map.delete(params, "operation")] do
+      html = render_submit(view, "save_temporary_password", %{"operator_reset" => altered})
+      unchanged? = before_rows == operator_password_rows()
+      assert unchanged?
+      refute html =~ password
+      assert has_element?(view, "#operator-password-dialog[open]")
+    end
+
+    view |> element("#operator-reset-password-cancel") |> render_click()
+    assert render_submit(view, "save_temporary_password", %{"operator_reset" => params}) =~ "Operator was not found"
+    unchanged? = before_rows == operator_password_rows()
+    assert unchanged?
+    assert_no_email_sent()
+  end
+
+  for operation <- ["reset", "reactivate"] do
+    @tag :self_password_guard
+    test "#{operation} keeps the selected operator and manual password through validation", %{conn: conn, scope: scope} do
+      %{user: target, temporary_password: original_password} = operator_fixture(scope, %{"password_change_required" => "false", "send_email" => "false"})
+      {:ok, %{token: token}} = Accounts.login_user(%{"email" => target.email, "password" => original_password})
+      operation = unquote(operation)
+      if operation == "reactivate", do: Accounts.deactivate_operator(scope, target, %{})
+      {:ok, view, _html} = live(conn, ~p"/admin/operators")
+      opener = if operation == "reset", do: "reset_operator_password", else: "reactivate_operator"
+      render_click(view, opener, %{"id" => target.id})
+      view |> element("#operator-reset-password-form") |> render_submit(%{"operator_reset" => %{"password_mode" => "manual", "password" => "short", "send_email" => "false"}})
+      assert has_element?(view, "#flash-error", "password should be at least 8 character(s)")
+      refute has_element?(view, "#flash-error", "%{count}")
+      assert has_element?(view, "#operator-reset-password-form input[name='operator_reset[id]'][value='#{target.id}']")
+      assert has_element?(view, "#operator-reset-password-form input[name='operator_reset[operation]'][value='#{operation}']")
+      password = Accounts.generate_temporary_password()
+      view |> element("#operator-reset-password-form") |> render_submit(%{"operator_reset" => %{"password_mode" => "manual", "password" => password, "password_change_required" => "false", "send_email" => "false"}})
+      assert has_element?(view, "#operator-temporary-password-dialog-receipt")
+      assert Accounts.get_user_by_email_and_password(target.email, password)
+      refute Accounts.get_user_by_email_and_password(target.email, original_password)
+      refute Accounts.get_user_by_session_token(token)
+      assert Repo.reload!(target).status == "active"
+      refute Repo.reload!(target).password_change_required
+      assert Process.alive?(view.pid)
+      assert_no_email_sent()
+    end
+  end
+
+  defp operator_password_rows, do: {Repo.all(User), Repo.all(Session), Repo.all(AuditEvent)}
+
   test "edits operator role and selected Pool assignments", %{conn: conn, scope: scope} do
     original_pool = pool_fixture(%{slug: "live-edit-original", name: "Live Edit Original"})
     new_pool = pool_fixture(%{slug: "live-edit-new", name: "Live Edit New"})
@@ -537,6 +621,79 @@ defmodule CodexPoolerWeb.Admin.OperatorsLiveTest do
            )
 
     assert has_element?(view, "#operator-row-#{operator.id}", "Role Edited Operator")
+  end
+
+  describe "an operator editor opened before another owner changed the operator" do
+    test "a rename does not restore a revoked Pool assignment", %{conn: conn, scope: scope} do
+      pool = pool_fixture(%{slug: "stale-edit-revoked", name: "Stale Edit Revoked"})
+      %{user: operator} = operator_fixture(scope, %{"role" => "instance_admin", "pool_ids" => [pool.id], "password_change_required" => "false"})
+      {:ok, stale, _html} = live(conn, ~p"/admin/operators")
+      stale |> element("#edit-operator-#{operator.id}") |> render_click()
+      assert has_element?(stale, "#operator_edit_pool_id_#{pool.id}[checked]")
+
+      assert {:ok, _operator} = Accounts.update_operator(scope, operator, %{"pool_ids" => [], "password_change_required" => "true"})
+      assert Accounts.operator_lifecycle(operator).assigned_pool_ids == []
+      _ = :sys.get_state(stale.pid)
+      assert has_element?(stale, "#operator_edit_pool_id_#{pool.id}[checked]")
+
+      html = stale |> form("#operator-edit-form", operator_edit: %{display_name: "Renamed After Revoke"}) |> render_submit()
+
+      assert html =~ "Operator updated"
+      edited = Repo.get!(User, operator.id)
+      assert edited.display_name == "Renamed After Revoke"
+      assert edited.password_change_required
+      assert Accounts.operator_lifecycle(operator) == %{role: "instance_admin", assigned_pool_ids: []}
+      refute Repo.get_by(OperatorPoolAssignment, user_id: operator.id, pool_id: pool.id, status: "active")
+    end
+
+    test "a rename does not restore the owner role of a demoted operator", %{conn: conn, scope: scope} do
+      %{user: operator} = operator_fixture(scope, %{"role" => "instance_owner"})
+      {:ok, stale, _html} = live(conn, ~p"/admin/operators")
+      stale |> element("#edit-operator-#{operator.id}") |> render_click()
+
+      assert {:ok, _operator} = Accounts.update_operator(scope, operator, %{"role" => "instance_admin", "pool_ids" => []})
+      _ = :sys.get_state(stale.pid)
+
+      stale |> form("#operator-edit-form", operator_edit: %{display_name: "Renamed After Demotion"}) |> render_submit()
+
+      assert Repo.get!(User, operator.id).display_name == "Renamed After Demotion"
+      assert Accounts.operator_lifecycle(operator).role == "instance_admin"
+    end
+
+    test "a Pool list edited there applies its ticks and unticks to the current assignments", %{conn: conn, scope: scope} do
+      revoked_since = pool_fixture(%{slug: "stale-delta-revoked", name: "Stale Delta Revoked"})
+      removed_here = pool_fixture(%{slug: "stale-delta-removed", name: "Stale Delta Removed"})
+      added_here = pool_fixture(%{slug: "stale-delta-added", name: "Stale Delta Added"})
+      granted_since = pool_fixture(%{slug: "stale-delta-granted", name: "Stale Delta Granted"})
+      %{user: operator} = operator_fixture(scope, %{"role" => "instance_admin", "pool_ids" => [revoked_since.id, removed_here.id]})
+      {:ok, stale, _html} = live(conn, ~p"/admin/operators")
+      stale |> element("#edit-operator-#{operator.id}") |> render_click()
+
+      assert {:ok, _operator} = Accounts.update_operator(scope, operator, %{"pool_ids" => [removed_here.id, granted_since.id]})
+      _ = :sys.get_state(stale.pid)
+      assert has_element?(stale, "#operator_edit_pool_id_#{revoked_since.id}[checked]")
+
+      stale |> form("#operator-edit-form", operator_edit: %{pool_ids: [revoked_since.id, added_here.id]}) |> render_submit()
+
+      assert Enum.sort(Accounts.operator_lifecycle(operator).assigned_pool_ids) == Enum.sort([added_here.id, granted_since.id])
+      refute Repo.get_by(OperatorPoolAssignment, user_id: operator.id, pool_id: revoked_since.id, status: "active")
+      refute Repo.get_by(OperatorPoolAssignment, user_id: operator.id, pool_id: removed_here.id, status: "active")
+    end
+
+    test "control: a deliberate change in that editor is still written", %{conn: conn, scope: scope} do
+      kept = pool_fixture(%{slug: "stale-edit-kept", name: "Stale Edit Kept"})
+      added = pool_fixture(%{slug: "stale-edit-added", name: "Stale Edit Added"})
+      %{user: operator} = operator_fixture(scope, %{"role" => "instance_admin", "pool_ids" => [kept.id]})
+      {:ok, view, _html} = live(conn, ~p"/admin/operators")
+      view |> element("#edit-operator-#{operator.id}") |> render_click()
+
+      view |> form("#operator-edit-form", operator_edit: %{pool_ids: [kept.id, added.id]}) |> render_submit()
+      assert Enum.sort(Accounts.operator_lifecycle(operator).assigned_pool_ids) == Enum.sort([kept.id, added.id])
+
+      view |> element("#edit-operator-#{operator.id}") |> render_click()
+      view |> form("#operator-edit-form", operator_edit: %{role: "instance_owner"}) |> render_submit()
+      assert Accounts.operator_lifecycle(operator) == %{role: "instance_owner", assigned_pool_ids: []}
+    end
   end
 
   test "edits operator email, display name, and password-change requirement", %{

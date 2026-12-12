@@ -5,9 +5,9 @@ defmodule CodexPooler.Gateway.Transports.UpstreamDispatch do
 
   require Logger
 
-  alias CodexPooler.Accounting.ClientRetry
+  alias CodexPooler.Accounting.{ClientRetry, ModelObservation}
   alias CodexPooler.Gateway.OperationalSettings
-  alias CodexPooler.Gateway.Runtime.Finalization.ExpiredOwnerGenerationCleanup
+  alias CodexPooler.Gateway.Runtime.Finalization.{ExpiredOwnerGenerationCleanup, ResponseUsage, SettlementRetry}
 
   alias CodexPooler.Gateway.Payloads.{
     CompactionTrigger,
@@ -509,7 +509,9 @@ defmodule CodexPooler.Gateway.Transports.UpstreamDispatch do
       |> ProviderCreditsAdmission.attach_http_receipt(receipt)
     end
   rescue
+    # Finch.async_request/3 raises Finch.Error when the pool lookup times out before SSE headers.
     exception in [
+      Finch.Error,
       Req.TransportError,
       Req.HTTPError,
       Finch.TransportError,
@@ -889,10 +891,26 @@ defmodule CodexPooler.Gateway.Transports.UpstreamDispatch do
             request_data.identity,
             request_data.observation
           ),
-        submission_observer: request_options.transport.websocket_owner_submission_observer
+        submission_observer: request_options.transport.websocket_owner_submission_observer,
+        compaction_pending_observer: direct_compaction_pending_observer(request_data, request_options)
       })
     )
   end
+
+  defp direct_compaction_pending_observer(request_data, %RequestOptions{runtime: %{direct_cleanup: %DirectCleanup{parent: parent, task: task, ref: ref}}, transport: %{upstream_websocket_session: upstream}}) do
+    request_id = request_data.request_id
+    attempt_id = request_data.attempt_id
+
+    fn
+      %{request_id: ^request_id, attempt_id: ^attempt_id, upstream_pid: pid} = event when is_pid(pid) ->
+        if is_nil(upstream) or upstream == pid, do: send(parent, {:native_compaction_pending, task, ref, :direct, event})
+
+      _other ->
+        :ok
+    end
+  end
+
+  defp direct_compaction_pending_observer(_request_data, _options), do: nil
 
   @spec owner_websocket_request(websocket_request_data(), RequestOptions.t()) ::
           {:ok, WebsocketOwnerContract.upstream_request()}
@@ -1399,7 +1417,7 @@ defmodule CodexPooler.Gateway.Transports.UpstreamDispatch do
         do: response,
         else: ExpiredOwnerGenerationCleanup.strip(response)
 
-    {:error, Map.put_new(response, :headers, [])}
+    {:error, response |> Map.put_new(:headers, []) |> normalize_owner_failure_usage()}
   end
 
   defp owner_request_result({:error, reason}, _identity, _request, _attempt, _request_options) do
@@ -1408,6 +1426,24 @@ defmodule CodexPooler.Gateway.Transports.UpstreamDispatch do
 
   defp owner_request_result(:ok, _identity, _request, _attempt, _request_options),
     do: {:error, %{body: "", reason: :owner_unavailable, headers: [], started: false}}
+
+  # Failure receipts cross the same node boundary as successful results. Only
+  # validated measured counters and bounded attribution may enter accounting.
+  defp normalize_owner_failure_usage(%{response_usage: usage} = response) when is_map(usage) do
+    counters = Map.take(usage, [:input_tokens, :cached_input_tokens, :cache_write_tokens, :output_tokens, :reasoning_tokens, :total_tokens])
+    required? = Enum.all?([:input_tokens, :output_tokens, :total_tokens], &Map.has_key?(counters, &1))
+    integers? = Enum.all?(counters, fn {_key, value} -> is_integer(value) and value >= 0 and value <= 9_223_372_036_854_775_807 end)
+    measured? = usage[:status] == "usage_known" and required? and integers?
+    envelope = %{"usage" => if(measured?, do: Map.new(counters, fn {key, value} -> {Atom.to_string(key), value} end)), "model" => usage[:served_model], "service_tier" => usage[:service_tier]}
+    normalized = ResponseUsage.from_stream_event(if(measured?, do: envelope, else: Map.delete(envelope, "usage")))
+    observation = ModelObservation.normalize(usage[:model_observation], normalized[:served_model])
+    Map.put(response, :response_usage, Map.put(normalized, :model_observation, observation))
+  end
+
+  defp normalize_owner_failure_usage(%{response_usage: _invalid} = response),
+    do: Map.put(response, :response_usage, %{status: "usage_unknown", source: "invalid_usage_tokens"})
+
+  defp normalize_owner_failure_usage(response), do: response
 
   # The observer tells the socket that the owner's `:complete` will follow the
   # result, and the socket waits for it before it releases the response task.
@@ -1841,7 +1877,15 @@ defmodule CodexPooler.Gateway.Transports.UpstreamDispatch do
   end
 
   defp upstream_transport_error(reason) do
-    TransportFailureReason.upstream_transport_error(reason, %{phase: :request})
+    error = TransportFailureReason.upstream_transport_error(reason, %{phase: :request})
+
+    # Finch can fail before it acquires a connection. Preserve that local origin
+    # for route health while we still have the typed exception.
+    case reason do
+      %Req.TransportError{reason: :pool_checkout_timeout} -> Map.put(error, :failure_origin, :local_http_pool)
+      %module{reason: :pool_not_available} when module in [Req.HTTPError, Finch.Error] -> Map.put(error, :failure_origin, :local_http_pool)
+      _other -> error
+    end
   end
 
   defp log_upstream_transport_exception(exception, identity, opts) do
@@ -1889,7 +1933,11 @@ defmodule CodexPooler.Gateway.Transports.UpstreamDispatch do
   defp mark_visible_output(request, attempt, {status, %{body: body} = result})
        when status in [:ok, :error] and is_binary(body) and body != "" do
     if downstream_output_visible?(status, result, body) do
-      PersistenceSessionContinuity.mark_codex_turn_visible(request, attempt)
+      stage = if status == :ok and Map.get(result, :terminal) in ["response.completed", "response.done"], do: :completed_response_visibility, else: :received_response_visibility
+      # Retain the original provider outcome and usage while retrying this
+      # post-reply generation fence. Exhaustion keeps exception finalization;
+      # a collected response must never escape without its visibility check.
+      SettlementRetry.run(stage, request, attempt, fn -> PersistenceSessionContinuity.mark_codex_turn_visible(request, attempt) end, subject: "visible output mark", exhaustion: :raise)
     end
   end
 

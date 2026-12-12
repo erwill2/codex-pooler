@@ -17,7 +17,7 @@ defmodule CodexPoolerWeb.Admin.OperatorsLive do
     {:ok,
      socket
      |> assign(
-       page_title: "Operators",
+       page_title: gettext("Operators"),
        operator_filters: OperatorForm.filter(),
        operator_filter_form: OperatorForm.filter_form(),
        operator_panel_views: %{},
@@ -26,6 +26,7 @@ defmodule CodexPoolerWeb.Admin.OperatorsLive do
        create_form: OperatorForm.create_form(),
        editing_operator: nil,
        edit_form: nil,
+       edit_lifecycle_base: nil,
        pool_options: [],
        pool_options_stale?: false,
        resetting_operator: nil,
@@ -48,14 +49,14 @@ defmodule CodexPoolerWeb.Admin.OperatorsLive do
       {:ok, result} ->
         {:noreply,
          socket
-         |> put_flash(:info, "Operator created")
+         |> put_flash(:info, gettext("Operator created"))
          |> assign(:creating_operator, true)
          |> assign(:create_form, OperatorForm.create_form())
          |> clear_editing()
          |> clear_resetting()
          |> assign(
            :temporary_password_receipt,
-           OperatorForm.temporary_password_receipt(result, "Operator created")
+           OperatorForm.temporary_password_receipt(result, gettext("Operator created"))
          )
          |> reload_operators()}
 
@@ -139,12 +140,12 @@ defmodule CodexPoolerWeb.Admin.OperatorsLive do
          socket
          |> close_create_dialog()
          |> assign(:editing_operator, operator)
-         |> assign(:edit_form, OperatorForm.edit_form(operator))
+         |> assign_stored_edit_form(operator)
          |> clear_resetting()
          |> assign(:temporary_password_receipt, nil)}
 
       nil ->
-        {:noreply, put_flash(socket, :error, "Operator was not found")}
+        {:noreply, put_flash(socket, :error, gettext("Operator was not found"))}
     end
   end
 
@@ -158,13 +159,13 @@ defmodule CodexPoolerWeb.Admin.OperatorsLive do
     case Accounts.update_operator(
            socket.assigns.current_scope,
            operator_id,
-           OperatorForm.edit_attrs(operator_params),
+           OperatorForm.edit_attrs(operator_params, editor_lifecycle_base(socket, operator_id)),
            operator_metadata()
          ) do
       {:ok, _operator} ->
         {:noreply,
          socket
-         |> put_flash(:info, "Operator updated")
+         |> put_flash(:info, gettext("Operator updated"))
          |> clear_editing()
          |> assign(:temporary_password_receipt, nil)
          |> reload_operators()}
@@ -188,7 +189,10 @@ defmodule CodexPoolerWeb.Admin.OperatorsLive do
   end
 
   def handle_event("reactivate_operator", %{"id" => operator_id}, socket) do
-    prepare_temporary_password_form(socket, operator_id, :reactivate)
+    case reject_self_operator_action(socket, operator_id) do
+      :ok -> prepare_temporary_password_form(socket, operator_id, :reactivate)
+      {:error, message} -> {:noreply, put_flash(socket, :error, message)}
+    end
   end
 
   def handle_event("reset_operator_password", %{"id" => operator_id}, socket) do
@@ -203,9 +207,27 @@ defmodule CodexPoolerWeb.Admin.OperatorsLive do
   end
 
   def handle_event("save_temporary_password", %{"operator_reset" => operator_params}, socket) do
-    operator_id = operator_params["id"]
-    operation = OperatorForm.reset_operation(operator_params["operation"])
+    with {:ok, _decision} <- Pools.require_capability(socket.assigns.current_scope, Pools.capability(:pool_manage)),
+         {:ok, operator, operation} <- password_dialog_target(socket, operator_params) do
+      save_temporary_password(socket, operator, operation, operator_params)
+    else
+      {:error, :invalid_operator} -> {:noreply, put_flash(socket, :error, error_message(:invalid_operator))}
+      {:error, _reason} -> {:noreply, put_flash(socket, :error, error_message(:operator_management_denied))}
+    end
+  end
 
+  defp password_dialog_target(%{assigns: %{resetting_operator: %User{} = operator, reset_operation: operation}}, params)
+       when operation in [:reset, :reactivate] and is_map(params) do
+    if params["id"] == operator.id and params["operation"] == Atom.to_string(operation) do
+      {:ok, operator, operation}
+    else
+      {:error, :invalid_operator}
+    end
+  end
+
+  defp password_dialog_target(_socket, _params), do: {:error, :invalid_operator}
+
+  defp save_temporary_password(socket, operator, operation, operator_params) do
     operation_fun =
       case operation do
         :reactivate -> &Accounts.reactivate_operator/4
@@ -214,7 +236,7 @@ defmodule CodexPoolerWeb.Admin.OperatorsLive do
 
     case operation_fun.(
            socket.assigns.current_scope,
-           operator_id,
+           operator.id,
            OperatorForm.password_attrs(operator_params),
            operator_metadata()
          ) do
@@ -237,10 +259,7 @@ defmodule CodexPoolerWeb.Admin.OperatorsLive do
          |> reload_operators()}
 
       {:error, %Ecto.Changeset{} = changeset} ->
-        {:noreply,
-         socket
-         |> put_flash(:error, error_message(changeset))
-         |> assign(:reset_form, OperatorForm.reset_form_for_changeset(changeset))}
+        {:noreply, put_flash(socket, :error, error_message(changeset))}
 
       {:error, reason} ->
         {:noreply, put_flash(socket, :error, error_message(reason))}
@@ -257,7 +276,7 @@ defmodule CodexPoolerWeb.Admin.OperatorsLive do
       {:ok, _operator} ->
         {:noreply,
          socket
-         |> put_flash(:info, "Operator deactivated")
+         |> put_flash(:info, gettext("Operator deactivated"))
          |> clear_editing()
          |> clear_resetting()
          |> assign(:temporary_password_receipt, nil)
@@ -320,6 +339,8 @@ defmodule CodexPoolerWeb.Admin.OperatorsLive do
     <AdminComponents.admin_shell
       flash={@flash}
       current_scope={@current_scope}
+      locale={@locale}
+      locale_preference={@locale_preference}
       active_nav={:operators}
       alert_notification_center={@alert_notification_center}
       openai_status_aggregate={@openai_status_aggregate}
@@ -327,15 +348,15 @@ defmodule CodexPoolerWeb.Admin.OperatorsLive do
       <section id="admin-operators-live" class="grid min-w-0 gap-6">
         <AdminComponents.page_header
           id="operators-page-header"
-          title="Operators"
-          description="The accounts that can sign in to this admin area, with their roles and assigned Pools."
+          title={gettext("Operators")}
+          description={gettext("The accounts that can sign in to this admin area, with their roles and assigned Pools.")}
         >
           <:actions>
             <AdminComponents.action_button
               :if={!@operator_management_denied?}
               id="operator-page-create-action"
               icon="hero-user-plus"
-              label="Create operator"
+              label={gettext("Create operator")}
               phx-click="open_create_operator"
               size={:md}
               variant={:primary}
@@ -350,9 +371,9 @@ defmodule CodexPoolerWeb.Admin.OperatorsLive do
         >
           <.icon name="hero-lock-closed" class="size-5" />
           <div class="grid gap-1">
-            <p class="font-semibold">Only instance owners can manage operators.</p>
+            <p class="font-semibold">{gettext("Only instance owners can manage operators.")}</p>
             <p class="text-sm">
-              Ask an instance owner to create, update, deactivate, or reset local operator accounts.
+              {gettext("Ask an instance owner to create, update, deactivate, or reset local operator accounts.")}
             </p>
           </div>
         </div>
@@ -429,13 +450,13 @@ defmodule CodexPoolerWeb.Admin.OperatorsLive do
          |> assign(:temporary_password_receipt, nil)}
 
       nil ->
-        {:noreply, put_flash(socket, :error, "Operator was not found")}
+        {:noreply, put_flash(socket, :error, gettext("Operator was not found"))}
     end
   end
 
   defp reject_self_operator_action(socket, operator_id) do
     if self_operator_id?(operator_id, socket.assigns.current_scope) do
-      {:error, "Use account settings to change your own password."}
+      {:error, gettext("Use account settings to change your own password.")}
     else
       :ok
     end
@@ -443,9 +464,19 @@ defmodule CodexPoolerWeb.Admin.OperatorsLive do
 
   defp clear_editing(socket) do
     socket
-    |> assign(editing_operator: nil, edit_form: nil)
+    |> assign(editing_operator: nil, edit_form: nil, edit_lifecycle_base: nil)
     |> flush_stale_pool_options()
   end
+
+  # The form as stored, and with it the role, Pools and password requirement the editor works
+  # from. A form rebuilt from a rejected submission never replaces that snapshot.
+  defp assign_stored_edit_form(socket, operator) do
+    form = OperatorForm.edit_form(operator)
+    assign(socket, edit_form: form, edit_lifecycle_base: OperatorForm.lifecycle_base(form))
+  end
+
+  defp editor_lifecycle_base(%{assigns: %{editing_operator: %{id: operator_id}, edit_lifecycle_base: base}}, operator_id), do: base
+  defp editor_lifecycle_base(_socket, _operator_id), do: nil
 
   defp close_create_dialog(socket) do
     socket
@@ -572,29 +603,36 @@ defmodule CodexPoolerWeb.Admin.OperatorsLive do
   defp self_operator_id?(operator_id, %{user: %{id: operator_id}}), do: true
   defp self_operator_id?(_operator_id, _current_scope), do: false
 
-  defp error_message(:last_active_owner), do: "At least one active instance owner must remain."
-  defp error_message(:last_active_admin), do: "At least one active instance owner must remain."
-  defp error_message(:invalid_operator_role), do: "Role must be instance owner or instance admin."
-  defp error_message(:invalid_pool_assignment), do: "Assigned Pools were not valid."
-  defp error_message(:invalid_operator), do: "Operator was not found"
+  defp error_message(:last_active_owner), do: gettext("At least one active instance owner must remain.")
+  defp error_message(:last_active_admin), do: gettext("At least one active instance owner must remain.")
+  defp error_message(:invalid_operator_role), do: gettext("Role must be instance owner or instance admin.")
+  defp error_message(:invalid_pool_assignment), do: gettext("Assigned Pools were not valid.")
+  defp error_message(:invalid_operator), do: gettext("Operator was not found")
+  defp error_message(:self_operator_password_change), do: gettext("Use account settings to change your own password.")
 
   defp error_message(:operator_management_denied),
-    do: "Only instance owners can manage operators."
-
-  defp error_message(%{message: message}) when is_binary(message), do: message
+    do: gettext("Only instance owners can manage operators.")
 
   defp error_message(%Ecto.Changeset{} = changeset) do
     changeset
-    |> Ecto.Changeset.traverse_errors(fn {message, _opts} -> message end)
-    |> Enum.flat_map(fn {field, messages} -> Enum.map(messages, &"#{field} #{&1}") end)
+    |> Ecto.Changeset.traverse_errors(&translate_error/1)
+    |> Enum.flat_map(fn {field, messages} -> Enum.map(messages, &gettext("%{field} %{message}", field: operator_field_label(field), message: &1)) end)
     |> List.first()
     |> case do
-      nil -> "Operator was not saved"
+      nil -> gettext("Operator was not saved")
       message -> message
     end
   end
 
-  defp error_message(_reason), do: "Operator action failed"
+  defp error_message(_reason), do: gettext("Operator action failed")
+
+  defp operator_field_label(:email), do: gettext("email")
+  defp operator_field_label(:display_name), do: gettext("display_name")
+  defp operator_field_label(:password), do: gettext("password")
+  defp operator_field_label(:password_change_required), do: gettext("password_change_required")
+  defp operator_field_label(:role), do: gettext("role")
+  defp operator_field_label(:pool_ids), do: gettext("pool_ids")
+  defp operator_field_label(field), do: to_string(field)
 
   defp operator_metadata, do: %{}
 end

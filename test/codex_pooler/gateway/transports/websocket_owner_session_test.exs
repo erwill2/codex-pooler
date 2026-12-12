@@ -12,6 +12,7 @@ defmodule CodexPooler.Gateway.Transports.Websocket.WebsocketOwnerSessionTest do
   alias CodexPooler.Gateway.Payloads.NativeCodexTurnMetadata
   alias CodexPooler.Gateway.Payloads.RequestOptions
   alias CodexPooler.Gateway.Persistence.{BridgeOwnerLease, CodexSession}
+  alias CodexPooler.Gateway.Runtime.Finalization.ResponseUsage
   alias CodexPooler.Gateway.Runtime.Service
   alias CodexPooler.Gateway.Transports.OrdinarySuccessTestSeed
   alias CodexPooler.Gateway.Transports.ProviderCreditsAdmission
@@ -19,6 +20,7 @@ defmodule CodexPooler.Gateway.Transports.Websocket.WebsocketOwnerSessionTest do
   alias CodexPooler.Gateway.Transports.Streaming.StreamProtocol
   alias CodexPooler.Gateway.Transports.Streaming.StreamProtocol.PublicResponsesSequence
   alias CodexPooler.Gateway.Transports.Streaming.WebsocketCodec
+  alias CodexPooler.Gateway.Transports.Websocket.ActivityRegistry
   alias CodexPooler.Gateway.Transports.Websocket.ForwardedSendWitnessV1
   alias CodexPooler.Gateway.Transports.Websocket.NativeCompactionAdmission
   alias CodexPooler.Gateway.Transports.Websocket.NativeReplayAdmission
@@ -621,6 +623,171 @@ defmodule CodexPooler.Gateway.Transports.Websocket.WebsocketOwnerSessionTest do
 
     assert NativeCompactionAdmission.phase(:sys.get_state(owner).native_compaction_admission) ==
              :collected_unconfirmed
+  end
+
+  for order <- [:cancel_before_result, :result_before_cancel, :cancel_first_before_result, :first_before_cancel, :drain_controls, :revoked_before_result, :mismatched_before_result] do
+    @tag compaction_drain_cancel: true, order: order
+    test "a real collected compaction preserves the causal winner: #{order}", context do
+      assert_collected_compaction_cancel_order(context)
+    end
+  end
+
+  defp assert_collected_compaction_cancel_order(%{order: order} = context) do
+    parent = self()
+    gate = make_ref()
+    first? = order in [:cancel_first_before_result, :first_before_cancel]
+    real = WebsocketOwnerSession.default_upstream_boundary()
+
+    boundary = %{
+      real
+      | send: fn upstream, request, writer ->
+          result = real.send.(upstream, request, writer)
+
+          if request.websocket_delivery_mode in [:collect_compaction, :collect_full_history] do
+            assert match?({:ok, %{terminal: "response.completed"}}, result), "real collection did not produce response.completed"
+            send(parent, {:compact_result_produced, gate, self()})
+
+            receive do
+              {:release_compact_result, ^gate} -> :ok
+            after
+              @detection_timeout_ms -> flunk("the completed collection was never released")
+            end
+          end
+
+          result
+        end
+    }
+
+    terminal = terminal_frame("response.completed", "resp_cancel_collection")
+    frames = if first?, do: [CodexPooler.JSON.encode!(%{"type" => "response.output_item.done", "item" => %{"type" => "compaction", "encrypted_content" => "synthetic-compact"}}), terminal], else: [terminal]
+    {:ok, upstream} = FakeUpstream.start_link(FakeUpstream.websocket_text_frames(frames))
+    on_exit(fn -> FakeUpstream.stop(upstream) end)
+    assert {:ok, owner} = start_owner(context, upstream: boundary)
+    assert {:ok, downstream} = WebsocketOwnerSession.attach_downstream(owner, downstream_target("cancel-collection"))
+    {binding, receipt} = if first?, do: {forwarded_binding(context, downstream), nil}, else: OrdinarySuccessTestSeed.request(owner, downstream, forwarded_binding(context, downstream), FakeUpstream.url(upstream))
+    capability = if not first?, do: reserve_accounted_capability(owner, downstream, binding, receipt, System.system_time(:millisecond))
+
+    request = %UpstreamWebsocketSession.Request{
+      websocket_request()
+      | native_compaction_capability: capability,
+        expected_connection_lifecycle: %{lifecycle_id: binding.lifecycle_id, generation: binding.generation},
+        effective_serving_mode: "full",
+        websocket_delivery_mode: :collect_compaction,
+        url: FakeUpstream.url(upstream) <> "/backend-api/codex/responses",
+        payload: CodexPooler.JSON.encode!(%{"model" => "ordinary-authority-seed", "input" => []}),
+        timeouts: %{connect_timeout_ms: 5_000, receive_timeout_ms: 5_000},
+        writer: nil
+    }
+
+    request =
+      if first? do
+        %{request | expected_connection_lifecycle: nil, websocket_delivery_mode: :collect_full_history, request_id: Ecto.UUID.generate(), attempt_id: Ecto.UUID.generate(), payload: CodexPooler.JSON.encode!(%{"model" => "sample-model", "input" => [%{"role" => "user", "content" => "sample"}, %{"type" => "compaction_trigger"}]}), native_compaction_metadata: %NativeCodexTurnMetadata{request_kind: :compaction, semantic_turn_key: <<1::256>>, window_id_digest: <<2::256>>, context_window_id_digest: <<3::256>>, window_number: 1}, message_mapper: &StreamProtocol.canonicalize_native_codex_responses_json_message/1}
+      else
+        request
+      end
+
+    request = ProviderCreditsDispatchSupport.wire_request!(request)
+    submitter = Task.async(fn -> WebsocketOwnerSession.submit_request(owner, Map.put(downstream, :owner_turn_id, self()), request) end)
+    assert_receive {:compact_result_produced, ^gate, producer}, @detection_timeout_ms
+    producer_monitor = Process.monitor(producer)
+
+    on_exit(fn ->
+      send(producer, {:release_compact_result, gate})
+
+      try do
+        :sys.resume(owner)
+      catch
+        :exit, _gone -> :ok
+      end
+    end)
+
+    state = :sys.get_state(owner)
+    assert state.active_turn.task_pid == producer
+    if not first?, do: assert(state.native_compaction_admission.phase == :consumed_compact)
+    bound = state.active_turn.downstream
+    assert bound.owner_turn_id == submitter.pid
+    cancellation = {:cancel_downstream, bound.pid, bound.epoch, bound.correlation_id, bound.owner_turn_id, :owner_drained}
+
+    scenario = %{owner: owner, downstream: downstream, bound: bound, binding: binding, receipt: receipt, capability: capability, request: request, producer: producer, producer_monitor: producer_monitor, gate: gate, submitter: submitter, cancellation: cancellation, first?: first?}
+    assert_collection_order(order, scenario)
+
+    provider_requests = if first?, do: 1, else: 2
+    assert FakeUpstream.count(upstream) == provider_requests
+    CodexPooler.TestDiagnostics.puts(fn -> "compaction_cancel_causality " <> CodexPooler.JSON.encode!(%{order: order, produced_terminal: "response.completed", original_producer_exited: true, provider_requests: provider_requests}) end)
+  end
+
+  defp assert_collection_order(:drain_controls, s) do
+    admission = :sys.get_state(s.owner).native_compaction_admission
+    :ok = WebsocketOwnerSession.begin_drain(s.owner)
+    assert %{draining?: true, native_compaction_admission: ^admission} = :sys.get_state(s.owner)
+    :ok = WebsocketOwnerSession.begin_drain(s.owner)
+    assert %{draining?: true, native_compaction_admission: ^admission} = :sys.get_state(s.owner)
+    assert {:error, :owner_unavailable} = GenServer.call(s.owner, {:admission_control_v1, %{action: :unknown_action}})
+
+    for control <- [
+          admission_control(:snapshot, s.downstream, []),
+          admission_control(:reserve, s.downstream, binding: s.binding, phase: :compact, control_ref: make_ref(), now_ms: System.system_time(:millisecond)),
+          admission_control(:reserve, s.downstream, binding: s.binding, phase: :final, control_ref: make_ref(), now_ms: System.system_time(:millisecond)),
+          admission_control(:mark_accounting_started, s.downstream, capability: s.capability, now_ms: System.system_time(:millisecond)),
+          admission_control(:record_ordinary_success, s.downstream, binding: s.binding, first_compact_collection: s.receipt, expires_at_ms: System.system_time(:millisecond) + 30_000)
+        ] do
+      assert {:error, :owner_drained} = WebsocketOwnerSession.admission_control(s.owner, control)
+      assert :sys.get_state(s.owner).native_compaction_admission == admission
+    end
+
+    assert {:error, :owner_drained} = WebsocketOwnerSession.submit_request(s.owner, s.downstream, s.request)
+    release_collection_result!(s)
+    assert {:ok, %{terminal: "response.completed"}} = Task.await(s.submitter, @detection_timeout_ms)
+    assert :sys.get_state(s.owner).native_compaction_admission.phase == :collected_unconfirmed
+  end
+
+  defp assert_collection_order(order, s) when order in [:revoked_before_result, :mismatched_before_result] do
+    if order == :revoked_before_result do
+      assert {:ok, nil} = WebsocketOwnerSession.admission_control(s.owner, admission_control(:clear, s.downstream, []))
+    else
+      :sys.replace_state(s.owner, fn current -> put_in(current.native_compaction_admission.binding.generation, s.binding.generation + 1) end)
+    end
+
+    release_collection_result!(s)
+    assert {:error, :native_compaction_capability_rejected} = Task.await(s.submitter, @detection_timeout_ms)
+    assert :sys.get_state(s.owner).native_compaction_admission == nil
+  end
+
+  defp assert_collection_order(order, s) when order in [:cancel_before_result, :cancel_first_before_result] do
+    :ok = :sys.suspend(s.owner)
+    # The cancellation request precedes release of the real result producer.
+    # Its normal DOWN proves its Task reply was sent while the owner remained
+    # suspended; sensitive mailbox payloads are never inspected.
+    cancellation_request = :gen_server.send_request(s.owner, s.cancellation)
+    # A system call still runs during suspension. From this same sender it
+    # fences arrival of the earlier cancellation before the producer is released.
+    assert :sys.get_state(s.owner).active_turn.task_pid == s.producer
+    release_collection_result!(s)
+    assert :sys.get_state(s.owner).active_turn.task_pid == s.producer
+    :ok = :sys.resume(s.owner)
+    assert {:reply, :ok} = :gen_server.wait_response(cancellation_request, @detection_timeout_ms)
+    assert {:error, :owner_drained} = Task.await(s.submitter, @detection_timeout_ms)
+    state = :sys.get_state(s.owner)
+    assert state.active_turn == nil
+    assert state.native_compaction_admission == nil
+    assert state.first_compact_result == nil
+    assert state.ordinary_success_result == nil
+  end
+
+  defp assert_collection_order(order, s) when order in [:result_before_cancel, :first_before_cancel] do
+    release_collection_result!(s)
+    assert {:ok, %{terminal: "response.completed"}} = Task.await(s.submitter, @detection_timeout_ms)
+    assert_retained_collection!(s)
+    assert {:error, :stale_downstream} = WebsocketOwnerSession.cancel_downstream(s.owner, s.bound, :owner_drained)
+    assert_retained_collection!(s)
+  end
+
+  defp assert_retained_collection!(%{first?: true, owner: owner}), do: assert(:sys.get_state(owner).first_compact_result != nil)
+  defp assert_retained_collection!(%{owner: owner}), do: assert(:sys.get_state(owner).native_compaction_admission.phase == :collected_unconfirmed)
+
+  defp release_collection_result!(%{producer: producer, producer_monitor: monitor, gate: gate}) do
+    send(producer, {:release_compact_result, gate})
+    assert_receive {:DOWN, ^monitor, :process, ^producer, :normal}, @detection_timeout_ms
   end
 
   test "soft reconnect handoff timeout cannot restore admission cleared by detach", context do
@@ -1479,6 +1646,7 @@ defmodule CodexPooler.Gateway.Transports.Websocket.WebsocketOwnerSessionTest do
              )
 
     submitter = owner_exit_submitter(self(), owner, downstream, :pre_visible)
+    submitter_ref = Process.monitor(submitter)
     assert_receive {:exit_controlled_upstream_send, :pre_visible, ^upstream_pid, 1}
     owner_ref = monitor_owner(owner)
 
@@ -1497,7 +1665,7 @@ defmodule CodexPooler.Gateway.Transports.Websocket.WebsocketOwnerSessionTest do
     assert await_owner_unavailable(context.codex_session_id) == {:error, :owner_unavailable}
     refute_received {:exit_controlled_upstream_send, :pre_visible, _upstream_pid, 2}
     refute_received {:websocket_owner_frame, "upstream-exit-pre", 1, _duplicate}
-    refute Process.alive?(submitter)
+    assert_receive {:DOWN, ^submitter_ref, :process, ^submitter, :normal}, @detection_timeout_ms
   end
 
   test "post-visible active owner preserves the commit barrier before retiring", context do
@@ -1517,6 +1685,7 @@ defmodule CodexPooler.Gateway.Transports.Websocket.WebsocketOwnerSessionTest do
              )
 
     submitter = owner_exit_submitter(self(), owner, stable_downstream, :post_visible, true)
+    submitter_ref = Process.monitor(submitter)
 
     assert_receive {:websocket_owner_frame, "upstream-exit-post", 1, ^submitter, {:data, "visible-before-upstream-exit"}}
 
@@ -1548,7 +1717,7 @@ defmodule CodexPooler.Gateway.Transports.Websocket.WebsocketOwnerSessionTest do
     assert await_owner_unavailable(context.codex_session_id) == {:error, :owner_unavailable}
     refute_received {:exit_controlled_upstream_send, :post_visible, _upstream_pid, 2}
     refute_received {:websocket_owner_frame, "upstream-exit-post", 1, ^submitter, _duplicate}
-    refute Process.alive?(submitter)
+    assert_receive {:DOWN, ^submitter_ref, :process, ^submitter, :normal}, @detection_timeout_ms
   end
 
   @tag :owner_exit_settlement_fix
@@ -3247,6 +3416,252 @@ defmodule CodexPooler.Gateway.Transports.Websocket.WebsocketOwnerSessionTest do
     assert %{active_turn: nil} = :sys.get_state(owner)
   end
 
+  for interruption <- [:detach, :submitter_down, :timeout, :invalidation_failure, :retirement, :worker_failure, :owner_death, :drain, :replacement] do
+    @tag retained_interruption: interruption
+    test "known pending usage survives #{interruption} through an independent receipt worker", %{retained_interruption: interruption} = context do
+      parent = self()
+      context = %{context | codex_session_id: Ecto.UUID.generate(), owner_lease_token: Ecto.UUID.generate()}
+      on_exit(fn -> cleanup_owner_session(context.codex_session_id) end)
+      registry = start_supervised!({ActivityRegistry, name: :owner_retained_receipt_registry})
+      terminal = terminal_frame("response.completed", "resp_retained_pending")
+      usage = ResponseUsage.from_stream_event(%{"usage" => %{"input_tokens" => 100, "output_tokens" => 20, "total_tokens" => 120}})
+      {:ok, result} = terminal_result(terminal, "response.completed")
+      controls = WebsocketOwnerNodeHarness.two_sender_controls()
+      upstream = WebsocketOwnerNodeHarness.two_sender_upstream_boundary(parent, controls, terminal_frames: [terminal], task_result: {:ok, Map.put(result, :response_usage, usage)})
+
+      upstream = Map.put(upstream, :invalidate, fn _ -> if interruption == :invalidation_failure, do: {:error, :upstream_websocket_not_connected}, else: :ok end)
+
+      persistence = %{
+        renew_owner_token: fn _, _, _ ->
+          send(parent, :receipt_owner_renewed)
+          {:ok, %{owner_lease_token: context.owner_lease_token, owner_instance_id: context.owner_instance_id}}
+        end,
+        release_owner_lease: fn _, _, _ -> :ok end,
+        interrupt_codex_session: fn _, _ -> :ok end,
+        retained_usage: fn snapshot ->
+          send(parent, {:receipt_worker_waiting, self(), snapshot})
+          receive do: (:release_receipt -> {:ok, %{finalization_disposition: :inserted}})
+        end
+      }
+
+      {:ok, owner} = start_owner(context, upstream: upstream, persistence: persistence, pool_id: Ecto.UUID.generate(), api_key_id: Ecto.UUID.generate(), receipt_registry: registry, terminal_delivery_timeout_ms: @terminal_delivery_scenario_timeout_ms)
+      {:ok, downstream} = WebsocketOwnerSession.attach_downstream(owner, downstream_target("retained-pending"))
+      request = %{websocket_request() | request_id: Ecto.UUID.generate(), attempt_id: Ecto.UUID.generate()}
+      submitter = Task.async(fn -> WebsocketOwnerSession.submit_request(owner, downstream, request) end)
+      barriers = await_two_sender_barriers(controls)
+      release_controlled(barriers, controls, :task_result)
+      %{active_turn: active} = await_pending_terminal_result(owner)
+      {:ok, producer_owner} = WebsocketOwnerSession.owner_status(owner)
+      assert producer_owner.active_turn?
+      registry_module = ActivityRegistry
+      assert %{pending_producers: 1} = registry_module.receipt_cohort(name: registry)
+
+      if interruption != :replacement do
+        {_epoch, []} = registry_module.begin_drain(name: registry)
+        assert %{closed?: false, entries: []} = registry_module.receipt_cohort(name: registry)
+      end
+
+      owner_monitor = Process.monitor(owner)
+
+      drain_task = if interruption == :drain, do: Task.async(fn -> WebsocketOwnerSession.drain_owner(owner) end)
+
+      case interruption do
+        :submitter_down ->
+          Process.unlink(submitter.pid)
+          Process.exit(submitter.pid, :kill)
+
+        kind when kind in [:timeout, :invalidation_failure] ->
+          {turn_ref, token} = active.terminal_delivery_timeout
+          send(owner, {:websocket_owner_terminal_delivery_timeout, turn_ref, token})
+
+        :retirement ->
+          Process.exit(:sys.get_state(owner).upstream_pid, :kill)
+
+        :drain ->
+          :ok
+
+        _ ->
+          assert :ok = WebsocketOwnerSession.detach_downstream(owner, downstream)
+      end
+
+      assert_receive {:receipt_worker_waiting, worker, snapshot}, @detection_timeout_ms
+      assert snapshot.usage.total_tokens == 120
+
+      expected_code =
+        case interruption do
+          kind when kind in [:timeout, :invalidation_failure] -> "upstream_stream_error"
+          :retirement -> "owner_crashed"
+          :drain -> "owner_drained"
+          _ -> "client_disconnected"
+        end
+
+      assert snapshot.failure.error_code == expected_code
+      assert snapshot.failure.status == "failed"
+      assert snapshot.failure.response_status_code == if(interruption in [:timeout, :invalidation_failure], do: 502, else: 499)
+      assert worker != owner and worker != active.task_pid
+      on_exit(fn -> send(worker, :release_receipt) end)
+      if interruption not in [:submitter_down, :retirement, :drain], do: assert({:error, %{body: "", response_usage: %{total_tokens: 120}}} = Task.await(submitter, @detection_timeout_ms))
+      assert %{pending_producers: 0} = registry_module.receipt_cohort(name: registry)
+      assert [%{pid: ^worker, kind: :receipt_settlement}] = registry_module.activities(name: registry)
+
+      if interruption != :drain do
+        assert %{active_turn: %{receipt_settlement: %{pid: ^worker} = receipt}} = :sys.get_state(owner)
+        send(owner, :renew_owner_lease)
+        assert_receive :receipt_owner_renewed, @detection_timeout_ms
+
+        if interruption == :detach do
+          WebsocketOwnerSession.detach_downstream(owner, downstream)
+          send(owner, {:DOWN, active.submitter_monitor, :process, submitter.pid, :normal})
+          {turn_ref, token} = active.terminal_delivery_timeout
+          send(owner, {:websocket_owner_terminal_delivery_timeout, turn_ref, token})
+          send(owner, {:websocket_owner_receipt_settled, make_ref(), receipt.ref, receipt.token, :inserted})
+          assert %{active_turn: %{receipt_settlement: ^receipt}} = :sys.get_state(owner)
+        end
+      end
+
+      monitor = Process.monitor(worker)
+
+      if interruption == :owner_death do
+        Process.exit(owner, :kill)
+        assert_receive {:DOWN, ^owner_monitor, :process, ^owner, :killed}, @detection_timeout_ms
+        assert Process.alive?(worker)
+      end
+
+      if interruption == :worker_failure, do: Process.exit(worker, :kill), else: send(worker, :release_receipt)
+      assert_receive {:DOWN, ^monitor, :process, ^worker, worker_reason}, @detection_timeout_ms
+      assert worker_reason == if(interruption == :worker_failure, do: :killed, else: :normal)
+      if interruption in [:retirement, :drain], do: assert({:error, %{body: "", response_usage: %{total_tokens: 120}}} = Task.await(submitter, @detection_timeout_ms))
+      if drain_task, do: assert(:ok = Task.await(drain_task, @detection_timeout_ms))
+      if interruption not in [:owner_death, :drain, :retirement], do: assert(%{active_turn: nil} = await_active_turn_cleared(owner))
+      if interruption in [:drain, :retirement], do: assert_receive({:DOWN, ^owner_monitor, :process, ^owner, _}, @detection_timeout_ms)
+      expected_outcome = if interruption == :worker_failure, do: :failed, else: :completed
+
+      if interruption != :replacement do
+        cohort = await_receipt_cohort(registry)
+        assert %{closed?: true, entries: [%{status: {:finished, ^expected_outcome}}]} = cohort
+      end
+
+      CodexPooler.TestDiagnostics.puts("retained owner scenario=#{interruption} tokens=120 worker_outcome=#{expected_outcome} producer_closed=true")
+      release_controlled(barriers, controls, :nonterminal_frames)
+      terminal_barrier = await_controlled_barrier(:terminal_frames, controls)
+      release_controlled(terminal_barrier, controls, :terminal_frames)
+
+      if interruption == :replacement do
+        {:ok, next_downstream} = WebsocketOwnerSession.attach_downstream(owner, downstream_target("replacement-receipt"))
+        next_submitter = Task.async(fn -> WebsocketOwnerSession.submit_request(owner, next_downstream, %{request | request_id: Ecto.UUID.generate(), attempt_id: Ecto.UUID.generate()}) end)
+        next_barriers = await_two_sender_barriers(controls)
+        %{active_turn: next_active} = :sys.get_state(owner)
+        assert next_active.ref != active.ref
+        {old_turn, old_timer} = active.terminal_delivery_timeout
+        send(owner, {:websocket_owner_terminal_delivery_timeout, old_turn, old_timer})
+        send(owner, {:websocket_owner_receipt_settled, active.ref, make_ref(), make_ref(), :inserted})
+        send(owner, {active.task_ref, active.pending_result})
+        assert %{active_turn: %{ref: next_ref, pending_result: nil, receipt_settlement: nil}} = :sys.get_state(owner)
+        assert next_ref == next_active.ref
+        release_controlled(next_barriers, controls, :nonterminal_frames)
+        next_terminal = await_controlled_barrier(:terminal_frames, controls)
+        release_controlled(next_terminal, controls, :terminal_frames)
+        release_controlled(next_barriers, controls, :task_result)
+        assert {:ok, %{response_usage: %{total_tokens: 120}}} = Task.await(next_submitter, @detection_timeout_ms)
+        assert %{active_turn: nil} = :sys.get_state(owner)
+        assert %{pending_producers: 0} = registry_module.receipt_cohort(name: registry)
+      end
+    end
+  end
+
+  test "receipt admission refuses drained registry before the upstream task starts", context do
+    registry_module = ActivityRegistry
+    registry = start_supervised!({registry_module, name: :owner_rejected_receipt_registry})
+    upstream = WebsocketOwnerNodeHarness.fake_upstream_boundary(self())
+    {:ok, owner} = start_owner(context, upstream: upstream, receipt_registry: registry)
+    assert_receive {:websocket_owner_harness_upstream_started, upstream_pid}
+    {:ok, downstream} = WebsocketOwnerSession.attach_downstream(owner, downstream_target("drained-receipt"))
+    registry_module.begin_drain(name: registry)
+    request = %{websocket_request() | request_id: Ecto.UUID.generate(), attempt_id: Ecto.UUID.generate()}
+    assert {:error, :owner_drained} = WebsocketOwnerSession.submit_request(owner, downstream, request)
+    assert %{active_turn: nil} = :sys.get_state(owner)
+    assert %{frames: []} = Agent.get(upstream_pid, & &1)
+    assert %{pending_producers: 0} = registry_module.receipt_cohort(name: registry)
+  end
+
+  for receipt_kind <- [:missing, :malformed, :legacy_principal, :already_finalized, :delivered] do
+    @tag retained_receipt_kind: receipt_kind
+    test "owner receipt control #{receipt_kind} never starts replacement accounting", %{retained_receipt_kind: kind} = context do
+      parent = self()
+      context = %{context | codex_session_id: Ecto.UUID.generate(), owner_lease_token: Ecto.UUID.generate()}
+      on_exit(fn -> cleanup_owner_session(context.codex_session_id) end)
+      registry = start_supervised!({ActivityRegistry, name: :owner_receipt_control_registry})
+      frame = terminal_frame("response.completed", "resp_receipt_control")
+      {:ok, result} = terminal_result(frame, "response.completed")
+      usage = %{status: "usage_known", input_tokens: 100, output_tokens: 20, total_tokens: 120}
+
+      result =
+        case kind do
+          :missing -> result
+          :malformed -> Map.put(result, :response_usage, %{usage | total_tokens: -1})
+          :already_finalized -> result |> Map.put(:response_usage, usage) |> Map.put(:native_response_steering_finalized, {:ok, %{stale_generation?: true}})
+          _ -> Map.put(result, :response_usage, usage)
+        end
+
+      controls = WebsocketOwnerNodeHarness.two_sender_controls()
+      upstream = WebsocketOwnerNodeHarness.two_sender_upstream_boundary(parent, controls, terminal_frames: [frame], task_result: {:ok, result})
+      principal = if kind == :legacy_principal, do: [], else: [pool_id: Ecto.UUID.generate(), api_key_id: Ecto.UUID.generate()]
+
+      persistence = %{
+        renew_owner_token: fn _, token, _ -> {:ok, %{owner_lease_token: token, owner_instance_id: context.owner_instance_id}} end,
+        release_owner_lease: fn _, _, _ -> :ok end,
+        interrupt_codex_session: fn _, _ -> :ok end,
+        retained_usage: fn _ ->
+          send(parent, :unexpected_receipt_worker)
+          {:ok, %{finalization_disposition: :inserted}}
+        end
+      }
+
+      {:ok, owner} = start_owner(context, [upstream: upstream, persistence: persistence, receipt_registry: registry, terminal_delivery_timeout_ms: @terminal_delivery_scenario_timeout_ms] ++ principal)
+      {:ok, downstream} = WebsocketOwnerSession.attach_downstream(owner, downstream_target("receipt-control"))
+      request = %{websocket_request() | request_id: Ecto.UUID.generate(), attempt_id: Ecto.UUID.generate()}
+      task = Task.async(fn -> WebsocketOwnerSession.submit_request(owner, downstream, request) end)
+      barriers = await_two_sender_barriers(controls)
+      release_controlled(barriers, controls, :task_result)
+      await_pending_terminal_result(owner)
+
+      if kind == :delivered do
+        release_controlled(barriers, controls, :nonterminal_frames)
+        terminal_barrier = await_controlled_barrier(:terminal_frames, controls)
+        release_controlled(terminal_barrier, controls, :terminal_frames)
+        assert {:ok, %{response_usage: %{total_tokens: 120}}} = Task.await(task, @detection_timeout_ms)
+        assert :ok = WebsocketOwnerSession.detach_downstream(owner, downstream)
+      else
+        log =
+          capture_log(fn ->
+            assert :ok = WebsocketOwnerSession.detach_downstream(owner, downstream)
+            reply = Task.await(task, @detection_timeout_ms)
+
+            if kind == :already_finalized do
+              assert {:error, %{native_response_steering_finalized: {:ok, %{stale_generation?: true}}}} = reply
+            else
+              assert reply == {:error, :client_disconnected}
+            end
+          end)
+
+        if kind == :legacy_principal, do: assert(log =~ "legacy_principal_unavailable")
+        release_controlled(barriers, controls, :nonterminal_frames)
+        terminal_barrier = await_controlled_barrier(:terminal_frames, controls)
+        release_controlled(terminal_barrier, controls, :terminal_frames)
+      end
+
+      assert %{active_turn: nil} = :sys.get_state(owner)
+      assert %{pending_producers: 0} = ActivityRegistry.receipt_cohort(name: registry)
+      assert ActivityRegistry.activities(name: registry) == []
+      refute_received :unexpected_receipt_worker
+    end
+  end
+
+  defp await_receipt_cohort(registry, deadline \\ detection_deadline()) do
+    cohort = ActivityRegistry.receipt_cohort(name: registry)
+    if Enum.any?(cohort.entries, &(&1.status == :active)) and poll_again?(deadline), do: await_receipt_cohort(registry, deadline), else: cohort
+  end
+
   test "detach while a terminal result is pending keeps client disconnect precedence", context do
     terminal_frame = terminal_frame("response.completed", "resp_detach_pending")
     controls = WebsocketOwnerNodeHarness.two_sender_controls()
@@ -3494,6 +3909,7 @@ defmodule CodexPooler.Gateway.Transports.Websocket.WebsocketOwnerSessionTest do
     pending =
       start_pending_terminal_turn(context, "pending-lease-loss", persistence: persistence)
 
+    submitter_ref = Process.monitor(pending.submitter)
     owner = pending.owner
     cancel_owner_timer(pending.active_turn.terminal_delivery_timer_ref)
     owner_ref = Process.monitor(owner)
@@ -3514,7 +3930,7 @@ defmodule CodexPooler.Gateway.Transports.Websocket.WebsocketOwnerSessionTest do
     assert_receive {:pending_submitter_outcome, "pending-lease-loss", {:exit, _reason}}
     assert Process.read_timer(pending.active_turn.terminal_delivery_timer_ref) == false
 
-    release_abandoned_terminal_sender(pending)
+    release_abandoned_terminal_sender(pending, submitter_ref)
 
     refute_received {:websocket_owner_frame, "pending-lease-loss", 1, _payload}
     refute_received {:pending_submitter_outcome, "pending-lease-loss", _outcome}
@@ -7189,9 +7605,10 @@ defmodule CodexPooler.Gateway.Transports.Websocket.WebsocketOwnerSessionTest do
     release_controlled(terminal_barrier, pending.controls, :terminal_frames)
   end
 
-  defp release_abandoned_terminal_sender(pending) do
+  defp release_abandoned_terminal_sender(pending, submitter_ref) do
     release_pending_terminal_sender(pending)
-    refute Process.alive?(pending.submitter)
+    submitter = pending.submitter
+    assert_receive {:DOWN, ^submitter_ref, :process, ^submitter, :normal}, @detection_timeout_ms
   end
 
   defp assert_stale_messages_do_not_settle_fresh_turn(context, stale, label) do

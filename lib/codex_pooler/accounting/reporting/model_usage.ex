@@ -1,6 +1,7 @@
 defmodule CodexPooler.Accounting.Reporting.ModelUsage do
   @moduledoc false
 
+  alias CodexPooler.Accounting.Reporting.Amount
   alias CodexPooler.Repo
 
   @unknown_model_code "Unknown model"
@@ -10,7 +11,7 @@ defmodule CodexPooler.Accounting.Reporting.ModelUsage do
   @query """
   WITH rollup_source AS (
     SELECT
-      rollup.bucket_started_at AS bucket,
+      rollup.bucket_started_at AT TIME ZONE 'UTC' AS bucket,
       COALESCE(NULLIF(BTRIM(rollup.model_code), ''), $7::text) AS model_code,
       rollup.request_count,
       rollup.success_count,
@@ -26,8 +27,8 @@ defmodule CodexPooler.Accounting.Reporting.ModelUsage do
     FROM public.hourly_model_usage_rollups AS rollup
     WHERE $6::text = 'hour'
       AND rollup.pool_id = ANY($1::uuid[])
-      AND rollup.bucket_started_at >= $4
-      AND rollup.bucket_started_at < $5
+      AND rollup.bucket_started_at >= ($4::timestamptz AT TIME ZONE 'UTC')
+      AND rollup.bucket_started_at < ($5::timestamptz AT TIME ZONE 'UTC')
 
     UNION ALL
 
@@ -53,14 +54,15 @@ defmodule CodexPooler.Accounting.Reporting.ModelUsage do
       AND rollup.pool_id = ANY($1::uuid[])
       AND rollup.dimension_kind = 'model'
       AND rollup.model_id IS NOT NULL
-      AND rollup.rollup_date >= ($4 AT TIME ZONE 'UTC')::date
-      AND rollup.rollup_date < ($5 AT TIME ZONE 'UTC')::date
+      AND rollup.rollup_date >= ($4::timestamptz AT TIME ZONE 'UTC')::date
+      AND rollup.rollup_date < ($5::timestamptz AT TIME ZONE 'UTC')::date
   ),
   raw_edge_source AS (
     SELECT
       CASE
-        WHEN $6::text = 'day' THEN date_trunc('day', entry.occurred_at)
-        ELSE date_trunc('hour', entry.occurred_at)
+        WHEN $6::text = 'five_minutes' THEN date_bin('5 minutes', entry.occurred_at, timestamptz '1970-01-01 00:00:00+00')
+        WHEN $6::text = 'day' THEN date_trunc('day', entry.occurred_at, 'UTC')
+        ELSE date_trunc('hour', entry.occurred_at, 'UTC')
       END AS bucket,
       COALESCE(NULLIF(BTRIM(model.exposed_model_id), ''), $7::text) AS model_code,
       1::bigint AS request_count,
@@ -160,7 +162,7 @@ defmodule CodexPooler.Accounting.Reporting.ModelUsage do
   ORDER BY series_rank ASC, model_code ASC, bucket ASC
   """
 
-  @type granularity :: :hour | :day
+  @type granularity :: :five_minutes | :hour | :day
 
   @spec query([Ecto.UUID.t()], granularity(), DateTime.t(), DateTime.t()) :: [map()]
   def query(pool_ids, granularity, started_at, ended_at) do
@@ -191,6 +193,8 @@ defmodule CodexPooler.Accounting.Reporting.ModelUsage do
       ]
     }
   end
+
+  defp complete_bounds(:five_minutes, started_at, _ended_at), do: {started_at, started_at}
 
   defp complete_bounds(:hour, started_at, ended_at),
     do: {ceil_hour(started_at), floor_hour(ended_at)}
@@ -264,9 +268,9 @@ defmodule CodexPooler.Accounting.Reporting.ModelUsage do
     }
   end
 
-  defp bucket(%DateTime{} = bucket, :hour), do: bucket
+  defp bucket(%DateTime{} = bucket, granularity) when granularity in [:five_minutes, :hour], do: bucket
   defp bucket(%DateTime{} = bucket, :day), do: DateTime.to_date(bucket)
 
-  defp integer(%Decimal{} = value), do: value |> Decimal.round(0) |> Decimal.to_integer()
+  defp integer(%Decimal{} = value), do: Amount.integer(value)
   defp integer(value) when is_integer(value), do: max(value, 0)
 end

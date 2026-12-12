@@ -26,8 +26,11 @@ defmodule CodexPooler.Upstreams.Lifecycle.CredentialFencing do
   @secret_active "active"
   @active IdentityStatus.active_status()
   @pending IdentityStatus.pending_status()
+  @refreshing IdentityStatus.refreshing_status()
   @refresh_failed IdentityStatus.refresh_failed_status()
   @reauth_required IdentityStatus.reauth_required_status()
+  @deleted IdentityStatus.deleted_status()
+  @paused IdentityStatus.paused_status()
 
   @type fence :: %{
           required(:credential_epoch) => pos_integer(),
@@ -35,6 +38,22 @@ defmodule CodexPooler.Upstreams.Lifecycle.CredentialFencing do
         }
   @type guarded_result :: :applied | :superseded
   @type probe_completion_mode :: :active_only | :auth_failure
+
+  @spec active_token_refresh?(UpstreamIdentity.t(), DateTime.t()) :: boolean()
+  def active_token_refresh?(%UpstreamIdentity{} = identity, %DateTime{} = timestamp) do
+    with %{} = metadata <- (identity.metadata || %{})["token_refresh"],
+         "refreshing" <- metadata["status"],
+         attempt_id when is_binary(attempt_id) <- metadata["attempt_id"],
+         generation when is_integer(generation) and generation >= 0 <- metadata["generation"],
+         started_at when is_binary(started_at) <- metadata["started_at"],
+         stale_after_ms when is_integer(stale_after_ms) and stale_after_ms > 0 <- metadata["stale_after_ms"],
+         {:ok, started_at, _offset} <- DateTime.from_iso8601(started_at),
+         true <- DateTime.diff(timestamp, started_at, :millisecond) < stale_after_ms do
+      true
+    else
+      _value -> false
+    end
+  end
 
   @spec initialize_metadata(map() | nil) :: map()
   def initialize_metadata(metadata) do
@@ -63,6 +82,13 @@ defmodule CodexPooler.Upstreams.Lifecycle.CredentialFencing do
     |> Map.put(@credential_epoch_key, epoch)
     |> put_credential_lineage(epoch, epoch)
     |> preserve_terminal_provider_auth_rejection()
+  end
+
+  @spec invalidate_provider_auth_recovery(map() | nil) :: map()
+  def invalidate_provider_auth_recovery(metadata) do
+    metadata
+    |> normalize_metadata()
+    |> Map.delete(@provider_auth_recovery_key)
   end
 
   @doc """
@@ -289,43 +315,59 @@ defmodule CodexPooler.Upstreams.Lifecycle.CredentialFencing do
   @spec mark_definitive_rejection(UpstreamIdentity.t() | Ecto.UUID.t(), fence()) ::
           {:ok, guarded_result(), UpstreamIdentity.t()} | {:error, term()}
   def mark_definitive_rejection(identity_or_id, fence) do
+    identity_or_id
+    |> definitive_rejection_transaction(fence)
+    |> finalize_definitive_rejection()
+  end
+
+  defp definitive_rejection_transaction(identity_or_id, fence) do
     Repo.transaction(fn ->
-      identity = lock_credential_replacement(identity_or_id)
-
-      cond do
-        is_nil(identity) ->
-          Repo.rollback(:upstream_identity_not_found)
-
-        not current_fence?(identity, fence) ->
-          {:superseded, identity}
-
-        true ->
-          timestamp = now()
-          assignments = provider_auth_rejection_assignments(identity.id)
-
-          metadata =
-            identity.metadata
-            |> applied_metadata(fence)
-            |> provider_rejection_metadata(timestamp)
-            |> put_provider_auth_recovery("terminal", timestamp)
-            |> put_provider_auth_recovery_assignment_ids(assignments)
-
-          identity =
-            identity
-            |> UpstreamIdentity.changeset(%{
-              status: @reauth_required,
-              disabled_at: timestamp,
-              updated_at: timestamp,
-              metadata: metadata
-            })
-            |> Repo.update!()
-
-          demote_assignments_for_provider_auth_rejection!(assignments, timestamp)
-
-          {:applied, identity}
-      end
+      identity_or_id
+      |> lock_credential_replacement()
+      |> apply_definitive_rejection(fence)
     end)
-    |> case do
+  end
+
+  defp apply_definitive_rejection(nil, _fence), do: Repo.rollback(:upstream_identity_not_found)
+
+  defp apply_definitive_rejection(identity, fence) do
+    if definitive_rejection_superseded?(identity, fence) do
+      {:superseded, identity}
+    else
+      timestamp = now()
+      assignments = provider_auth_rejection_assignments(identity.id)
+
+      metadata =
+        identity.metadata
+        |> applied_metadata(fence)
+        |> provider_rejection_metadata(timestamp)
+        |> put_provider_auth_recovery_probe_ceiling()
+        |> put_provider_auth_recovery("terminal", timestamp)
+        |> put_provider_auth_recovery_assignment_ids(assignments)
+
+      identity =
+        identity
+        |> UpstreamIdentity.changeset(%{
+          status: @reauth_required,
+          disabled_at: timestamp,
+          updated_at: timestamp,
+          metadata: metadata
+        })
+        |> Repo.update!()
+
+      demote_assignments_for_provider_auth_rejection!(assignments, timestamp)
+
+      {:applied, identity}
+    end
+  end
+
+  defp definitive_rejection_superseded?(identity, fence) do
+    Map.has_key?(identity.metadata || %{}, "permanent_deletion_requested_at") or
+      not current_fence?(identity, fence) or not definitive_rejection_applicable?(identity)
+  end
+
+  defp finalize_definitive_rejection(transaction_result) do
+    case transaction_result do
       {:ok, {:applied, identity}} ->
         identity = Repo.reload!(identity)
         broadcast_upstream_change(identity, "upstream_account_reauth_required")
@@ -352,7 +394,7 @@ defmodule CodexPooler.Upstreams.Lifecycle.CredentialFencing do
         is_nil(identity) ->
           Repo.rollback(:upstream_identity_not_found)
 
-        Map.has_key?(identity.metadata || %{}, "permanent_deletion_requested_at") or not current_fence?(identity, fence) ->
+        not usage_success_applicable?(identity, fence) ->
           {:superseded, identity, nil}
 
         true ->
@@ -618,8 +660,8 @@ defmodule CodexPooler.Upstreams.Lifecycle.CredentialFencing do
 
     identity
     |> UpstreamIdentity.changeset(%{
-      status: @active,
-      disabled_at: nil,
+      status: usage_success_status(identity, timestamp),
+      disabled_at: usage_success_disabled_at(identity),
       metadata:
         identity.metadata
         |> applied_metadata(fence)
@@ -628,6 +670,50 @@ defmodule CodexPooler.Upstreams.Lifecycle.CredentialFencing do
     })
     |> Repo.update!()
   end
+
+  defp usage_success_status_allowed?(%UpstreamIdentity{status: @deleted}, _fence), do: false
+
+  defp usage_success_status_allowed?(%UpstreamIdentity{status: @reauth_required} = identity, fence) do
+    metadata = initialize_metadata(identity.metadata)
+    recovery = Map.get(metadata, @provider_auth_recovery_key, %{})
+
+    metadata[@credential_epoch_key] == fence.credential_epoch and
+      (provider_auth_recovery_status(metadata) in ["awaiting_fresh_quota", "recovered"] or
+         (provider_auth_recovery_status(metadata) == "terminal" and
+            recovery["max_pre_rejection_credential_epoch"] == fence.credential_epoch and
+            is_integer(recovery["max_pre_rejection_probe_sequence"]) and
+            fence.usage_probe_sequence <= recovery["max_pre_rejection_probe_sequence"]))
+  end
+
+  defp usage_success_status_allowed?(_identity, _fence), do: true
+
+  defp definitive_rejection_applicable?(%UpstreamIdentity{status: @reauth_required} = identity) do
+    provider_auth_recovery_status(initialize_metadata(identity.metadata)) in [
+      "terminal",
+      "awaiting_fresh_quota",
+      "recovered"
+    ]
+  end
+
+  defp definitive_rejection_applicable?(_identity), do: true
+
+  defp usage_success_applicable?(identity, fence) do
+    not Map.has_key?(identity.metadata || %{}, "permanent_deletion_requested_at") and
+      current_fence?(identity, fence) and usage_success_status_allowed?(identity, fence)
+  end
+
+  defp usage_success_status(%UpstreamIdentity{status: @paused}, _timestamp), do: @paused
+  defp usage_success_status(%UpstreamIdentity{status: @refresh_failed}, _timestamp), do: @refresh_failed
+
+  defp usage_success_status(identity, timestamp) do
+    if active_token_refresh?(identity, timestamp), do: @refreshing, else: @active
+  end
+
+  defp usage_success_disabled_at(%UpstreamIdentity{status: status, disabled_at: disabled_at})
+       when status in [@paused, @refresh_failed],
+       do: disabled_at
+
+  defp usage_success_disabled_at(_identity), do: nil
 
   defp provider_auth_rejection_assignments(identity_id) do
     Repo.all(
@@ -764,6 +850,27 @@ defmodule CodexPooler.Upstreams.Lifecycle.CredentialFencing do
     Map.update!(metadata, @provider_auth_recovery_key, fn recovery ->
       Map.put(recovery, "demoted_assignment_ids", assignment_ids)
     end)
+  end
+
+  defp put_provider_auth_recovery_probe_ceiling(metadata) do
+    recovery = Map.get(metadata, @provider_auth_recovery_key, %{})
+    current_sequence = initialize_metadata(metadata)[@probe_sequence_key]
+    current_epoch = initialize_metadata(metadata)[@credential_epoch_key]
+    previous_ceiling = recovery["max_pre_rejection_probe_sequence"]
+    previous_epoch = recovery["max_pre_rejection_credential_epoch"]
+    previous_status = recovery["status"]
+
+    ceiling =
+      if previous_status == "terminal" and previous_epoch == current_epoch and is_integer(previous_ceiling),
+        do: min(previous_ceiling, current_sequence),
+        else: current_sequence
+
+    recovery =
+      recovery
+      |> Map.put("max_pre_rejection_credential_epoch", current_epoch)
+      |> Map.put("max_pre_rejection_probe_sequence", ceiling)
+
+    Map.put(metadata, @provider_auth_recovery_key, recovery)
   end
 
   defp maybe_put_terminal_provider_auth_rejection(recovery, metadata) do

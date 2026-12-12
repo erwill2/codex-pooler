@@ -11,6 +11,77 @@ defmodule CodexPooler.Accounts.OperatorLifecycleTest do
   import CodexPooler.AccountsFixtures
   import CodexPooler.PoolerFixtures, only: [pool_fixture: 1]
 
+  test "operator mutations treat malformed ids like missing ids without writes" do
+    %{user: owner} = bootstrap_owner_fixture()
+    %{user: admin} = operator_fixture(owner, %{"password_change_required" => "false"})
+    attrs = %{"password_mode" => "generated", "send_email" => "false"}
+    operations = [:update_operator, :deactivate_operator, :reactivate_operator, :reset_operator_password, :resend_operator_temporary_password]
+    before_rows = {Repo.all(User), Repo.all(Session), Repo.all(AuditEvent)}
+
+    for operation <- operations do
+      expected = apply(Accounts, operation, [owner, Ecto.UUID.generate(), attrs, %{}])
+      assert expected == {:error, :invalid_operator}
+
+      for id <- ["not-a-uuid", "", String.duplicate("z", 36)] do
+        result =
+          try do
+            apply(Accounts, operation, [owner, id, attrs, %{}])
+          rescue
+            Ecto.Query.CastError -> :cast_error
+          end
+
+        assert result == expected
+
+        for actor <- [nil, Scope.for_user(admin)] do
+          assert apply(Accounts, operation, [actor, id, attrs, %{}]) == {:error, :operator_management_denied}
+          assert apply(Accounts, operation, [actor, owner.id, attrs, %{}]) == {:error, :operator_management_denied}
+        end
+      end
+    end
+
+    unchanged? = before_rows == {Repo.all(User), Repo.all(Session), Repo.all(AuditEvent)}
+    assert unchanged?
+  end
+
+  for operation <- [:reset_operator_password, :resend_operator_temporary_password, :reactivate_operator],
+      actor_kind <- [:user, :scope] do
+    @tag :self_password_guard
+    test "#{operation} rejects self-targeting through a #{actor_kind} without side effects" do
+      %{user: owner} = bootstrap_owner_fixture()
+      actor = if unquote(actor_kind) == :scope, do: Scope.for_user(owner), else: owner
+      before_rows = {Repo.all(User), Repo.all(Session), Repo.all(AuditEvent)}
+      password = Accounts.generate_temporary_password()
+
+      for target <- [owner, owner.id, String.upcase(owner.id)] do
+        result = apply(Accounts, unquote(operation), [actor, target, %{"password" => password, "password_change_required" => "false", "send_email" => "true"}, %{}])
+        denied? = result == {:error, :self_operator_password_change}
+        assert denied?
+        unchanged? = before_rows == {Repo.all(User), Repo.all(Session), Repo.all(AuditEvent)}
+        assert unchanged?
+      end
+
+      refute Accounts.get_user_by_email_and_password(owner.email, password)
+      Swoosh.TestAssertions.assert_no_email_sent()
+    end
+  end
+
+  test "a Pool list sent with the list it was edited from changes only the Pools it ticked or unticked" do
+    %{user: owner} = bootstrap_owner_fixture()
+    [kept, removed, added, granted_since] = for name <- ~w(kept removed added granted), do: pool_fixture(%{slug: "rebase-#{name}", name: "Rebase #{name}"})
+    %{user: admin} = operator_fixture(owner, %{"role" => "instance_admin", "pool_ids" => [kept.id, removed.id, granted_since.id]})
+    base = [kept.id, removed.id]
+
+    assert {:ok, _admin} = Accounts.update_operator(owner, admin, %{"pool_ids" => [kept.id, added.id], "pool_ids_base" => base})
+    assert Enum.sort(Accounts.operator_lifecycle(admin).assigned_pool_ids) == Enum.sort([kept.id, added.id, granted_since.id])
+
+    assert {:error, _reason} = Accounts.update_operator(owner, admin, %{"pool_ids" => [kept.id], "pool_ids_base" => ["not-a-uuid"]})
+    assert Enum.sort(Accounts.operator_lifecycle(admin).assigned_pool_ids) == Enum.sort([kept.id, added.id, granted_since.id])
+
+    # Control: without a base the posted list replaces the assignments.
+    assert {:ok, _admin} = Accounts.update_operator(owner, admin, %{"pool_ids" => [kept.id]})
+    assert Accounts.operator_lifecycle(admin).assigned_pool_ids == [kept.id]
+  end
+
   describe "operator lifecycle contract" do
     @tag :operator_lifecycle
     test "exports the expected public operator lifecycle APIs" do

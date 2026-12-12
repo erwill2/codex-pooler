@@ -14,6 +14,7 @@ defmodule CodexPoolerWeb.Admin.PoolsLiveTest do
   alias CodexPooler.Accounting.{Attempt, Request}
   alias CodexPooler.Accounts
   alias CodexPooler.Accounts.Scope
+  alias CodexPooler.Admin.Stats
   alias CodexPooler.Audit.AuditEvent
   alias CodexPooler.Catalog
   alias CodexPooler.Catalog.Model, as: CatalogModel
@@ -25,10 +26,13 @@ defmodule CodexPoolerWeb.Admin.PoolsLiveTest do
   alias CodexPooler.Pools.Routing, as: PoolRouting
   alias CodexPooler.Repo
   alias CodexPooler.Upstreams
+  alias CodexPooler.Upstreams.Assignments.PoolAssignments
   alias CodexPooler.Upstreams.Lifecycle.IdentityLifecycle
   alias CodexPooler.Upstreams.Quota.Windows, as: QuotaWindows
   alias CodexPooler.Upstreams.Schemas.PoolUpstreamAssignment
   alias CodexPoolerWeb.Admin.PoolForm
+  alias CodexPoolerWeb.Admin.PoolListComponents
+  alias CodexPoolerWeb.Admin.PoolsReadModel
   alias CodexPoolerWeb.Admin.UpstreamAccountsReadModel
   alias Ecto.Adapters.SQL.Sandbox
 
@@ -37,6 +41,132 @@ defmodule CodexPoolerWeb.Admin.PoolsLiveTest do
   @detection_timeout_ms 15_000
 
   setup :register_and_log_in_user
+
+  test "Chinese Pool inventory, wizard, and deletion dialog retain translated labels", %{conn: conn, scope: scope} do
+    {:ok, pool} = Pools.create_pool(scope, %{slug: "locale-pool", name: "Locale Pool"})
+    {:ok, pool} = Pools.change_pool_status(scope, pool, "archived")
+    {:ok, view, _html} = live(put_locale(conn, "zh-CN"), ~p"/admin/pools")
+    _ = await_pool_traffic(view)
+
+    assert has_element?(view, "#pool-page-header", "创建 Pool")
+    assert has_element?(view, "#pool-status-filter", "状态：全部")
+    assert has_element?(view, "#pool-row-#{pool.id}-status", "已归档")
+    assert has_element?(view, "#pool-row-#{pool.id}-traffic-histogram", "过去 24h 内没有流量")
+
+    open_create_dialog(view)
+    assert has_element?(view, "#pool-create-dialog", "Pool 详情")
+    assert has_element?(view, "#pool-create-dialog-tab-routing", "路由")
+    assert has_element?(view, "#pool-create-form label", "名称")
+    assert has_element?(view, "#pool-create-submit", "创建 Pool")
+
+    view |> element("#pool-create-cancel") |> render_click()
+    view |> element("#delete-pool-#{pool.id}") |> render_click()
+    assert has_element?(view, "#pool-delete-dialog h2", "删除 Locale Pool？")
+    assert has_element?(view, "#pool-delete-form", "输入 locale-pool 以确认")
+    assert has_element?(view, "#pool-delete-submit", "删除")
+    view |> element("#pool-delete-cancel") |> render_click()
+    _ = await_pool_traffic(view)
+  end
+
+  test "Chinese Pool empty state offers creation", %{conn: conn} do
+    {:ok, view, _html} = live(put_locale(conn, "zh-CN"), ~p"/admin/pools")
+    _ = await_pool_traffic(view)
+
+    assert has_element?(view, "#pool-empty-state", "未找到 Pool")
+    assert has_element?(view, "#pool-empty-create-action", "创建 Pool")
+  end
+
+  test "routing profiles replace legacy controls and associate native radios with explanations", %{conn: conn} do
+    {:ok, view, _html} = live(conn, ~p"/admin/pools")
+    _ = await_pool_traffic(view)
+    open_create_dialog(view)
+    view |> form("#pool-create-form") |> put_submitter("#pool-create-dialog-tab-routing") |> render_submit()
+
+    for {strategy, label} <- [{"bridge_ring", "Cache locality"}, {"deterministic_rotation", "Rotation"}, {"least_recent_success", "Least recent success"}, {"quota_first", "Quota first"}] do
+      radio = "pool_routing_strategy_#{strategy}"
+      panel = "#{radio}_description"
+      assert has_element?(view, "##{radio}[type='radio'][aria-describedby='#{panel}']")
+      assert has_element?(view, "##{panel}[aria-labelledby='#{radio}']", label)
+      assert has_element?(view, "##{panel} li", "Keep sessions together")
+      assert has_element?(view, "##{panel} li", "Respect routing safeguards")
+      assert has_element?(view, "##{panel} li:nth-child(4)", if(strategy == "bridge_ring", do: "It does not guarantee a cache hit.", else: "Provider caching remains available."))
+      refute has_element?(view, "##{panel} li:nth-child(5)")
+    end
+
+    for field <- ~w(sticky_websocket_sessions sticky_http_sessions prompt_cache_affinity_enabled) do
+      refute has_element?(view, "[name='pool[#{field}]']")
+    end
+
+    refute has_element?(view, "#pool-create-form[phx-change]")
+    assert has_element?(view, "#pool_bridge_ring_size[aria-describedby='pool_bridge_ring_size_help']")
+    assert has_element?(view, "#pool_bridge_ring_size_help", "shortlist")
+  end
+
+  test "invalid routing profiles cannot create or update Pools and keep unrelated submitted fields", %{conn: conn, scope: scope} do
+    {:ok, pool} = Pools.create_pool(scope, %{slug: "profile-validation", name: "Profile validation"})
+    {:ok, _settings} = Pools.update_routing_settings(scope, pool, %{routing_strategy: "quota_first", bridge_ring_size: 5})
+    {:ok, view, _html} = live(conn, ~p"/admin/pools")
+    _ = await_pool_traffic(view)
+    open_create_dialog(view)
+    attrs = %{"name" => "Invalid profile", "routing_strategy" => "unsupported", "bridge_ring_size" => "7", "v1_compatibility_enabled" => "false", "sticky_http_sessions" => "true"}
+    render_submit(view, "create_pool", %{"pool" => attrs})
+    assert has_element?(view, "#pool-create-dialog[open]")
+    assert has_element?(view, "#pool_name[value='Invalid profile']")
+    assert has_element?(view, "#pool_bridge_ring_size[value='7']")
+    refute has_element?(view, "#pool_v1_compatibility_enabled[checked]")
+    refute Repo.get_by(Pool, slug: "invalid-profile")
+    view |> element("#pool-create-cancel") |> render_click()
+    view |> element("#edit-pool-#{pool.id}") |> render_click()
+    render_submit(view, "save_pool", %{"pool_edit" => Map.merge(attrs, %{"id" => pool.id, "status" => "active"})})
+    assert has_element?(view, "#pool-edit-dialog[open]")
+    assert has_element?(view, "#pool_edit_name[value='Invalid profile']")
+    assert has_element?(view, "#pool_edit_bridge_ring_size[value='7']")
+    refute has_element?(view, "#pool_edit_v1_compatibility_enabled[checked]")
+    assert Repo.get!(Pool, pool.id).name == "Profile validation"
+    assert Pools.get_routing_settings(pool).routing_strategy == "quota_first"
+    assert Pools.get_routing_settings(pool).bridge_ring_size == 5
+  end
+
+  @tag :routing_step_state
+  test "wizard step submitters retain unsaved create and edit fields without mutations", %{conn: conn, scope: scope} do
+    {:ok, pool} = Pools.create_pool(scope, %{slug: "step-state", name: "Step state"})
+    %{assignment: assignment} = upstream_assignment_fixture(pool)
+    %{api_key: api_key} = api_key_fixture(pool)
+    {:ok, view, _html} = live(conn, ~p"/admin/pools")
+    _ = await_pool_traffic(view)
+    before = {Repo.aggregate(Pool, :count), Repo.aggregate(AuditEvent, :count), Repo.get!(PoolUpstreamAssignment, assignment.id), Repo.get!(APIKey, api_key.id)}
+
+    for mode <- ["create", "edit"] do
+      if mode == "create", do: open_create_dialog(view), else: view |> element("#edit-pool-#{pool.id}") |> render_click()
+      prefix = if mode == "create", do: "pool", else: "pool_edit"
+      attrs = %{"name" => "   ", "routing_strategy" => "quota_first", "bridge_ring_size" => "0", "v1_compatibility_enabled" => "false", "allow_image_generation" => "false", "allow_audio_transcription" => "false", "upstream_identity_ids" => [assignment.upstream_identity_id], "api_key_ids" => [api_key.id]}
+
+      view |> form("#pool-#{mode}-form", %{prefix => attrs}) |> put_submitter("#pool-#{mode}-dialog-tab-upstreams") |> render_submit()
+      assert has_element?(view, "#pool-#{mode}-dialog-tab-upstreams[aria-selected='true'][formnovalidate]")
+
+      for step <- ["api-keys", "routing", "details"] do
+        view |> form("#pool-#{mode}-form") |> put_submitter("#pool-#{mode}-dialog-tab-#{step}") |> render_submit()
+        assert has_element?(view, "#pool-#{mode}-dialog-tab-#{step}[aria-selected='true']")
+        assert has_element?(view, "##{prefix}_name[value='   ']")
+        assert has_element?(view, "##{prefix}_bridge_ring_size[value='0']")
+        assert has_element?(view, "##{prefix}_routing_strategy_quota_first[checked]")
+        refute has_element?(view, "##{prefix}_v1_compatibility_enabled[checked]")
+        assert has_element?(view, "input[name='#{prefix}[upstream_identity_ids][]'][value='#{assignment.upstream_identity_id}'][checked]")
+        assert has_element?(view, "input[name='#{prefix}[api_key_ids][]'][value='#{api_key.id}'][checked]")
+      end
+
+      for malformed <- [nil, [], 7] do
+        event = if mode == "create", do: "create_pool", else: "save_pool"
+        render_submit(view, event, %{"wizard_step" => "upstreams", prefix => malformed})
+        assert has_element?(view, "#pool-#{mode}-dialog-tab-details[aria-selected='true']")
+      end
+
+      refute has_element?(view, "#flash-error")
+      assert {Repo.aggregate(Pool, :count), Repo.aggregate(AuditEvent, :count), Repo.get!(PoolUpstreamAssignment, assignment.id), Repo.get!(APIKey, api_key.id)} == before
+      assert Repo.get!(Pool, pool.id).name == "Step state"
+      view |> element("#pool-#{mode}-cancel") |> render_click()
+    end
+  end
 
   @tag :admin_pool_url_filters
   test "plain Pool route loads the default projection once per LiveView phase", %{
@@ -329,7 +459,7 @@ defmodule CodexPoolerWeb.Admin.PoolsLiveTest do
       "step" => "details"
     })
 
-    view |> element("#pool-edit-dialog-tab-upstreams") |> render_click()
+    view |> form("#pool-edit-form") |> put_submitter("#pool-edit-dialog-tab-upstreams") |> render_submit()
 
     assert_pool_patch_params(view, %{
       "edit_pool_id" => pool.id,
@@ -544,7 +674,7 @@ defmodule CodexPoolerWeb.Admin.PoolsLiveTest do
     assert_patch(view, ~p"/admin/pools?edit_pool_id=#{pool.id}&step=details")
     assert has_element?(view, "#pool-edit-dialog-tab-details[aria-selected='true']")
 
-    view |> element("#pool-edit-dialog-tab-upstreams") |> render_click()
+    view |> form("#pool-edit-form") |> put_submitter("#pool-edit-dialog-tab-upstreams") |> render_submit()
 
     assert_patch(view, ~p"/admin/pools?edit_pool_id=#{pool.id}&step=upstreams")
     assert has_element?(view, "#pool-edit-dialog-tab-upstreams[aria-selected='true']")
@@ -856,6 +986,100 @@ defmodule CodexPoolerWeb.Admin.PoolsLiveTest do
     _ = await_pool_traffic(view)
   end
 
+  test "a rename from an editor opened earlier keeps a media permission switched off since", %{conn: conn, scope: scope} do
+    {:ok, pool} = Pools.create_pool(scope, %{slug: "stale-editor-media", name: "Stale Editor Media"})
+    {:ok, editor, _html} = live(conn, ~p"/admin/pools")
+    {:ok, list, _html} = live(conn, ~p"/admin/pools")
+    _ = await_pool_traffic(editor)
+    _ = await_pool_traffic(list)
+
+    editor |> element("#edit-pool-#{pool.id}") |> render_click()
+    assert has_element?(editor, "#pool-edit-form #pool_edit_allow_image_generation[checked]")
+
+    list |> element("#pool-row-#{pool.id}-compat-image-generation") |> render_click()
+    list |> element("#pool-row-#{pool.id}-compat-image-generation-toggle") |> render_click()
+    refute PoolRouting.get_routing_settings(pool.id).allow_image_generation
+    _ = :sys.get_state(editor.pid)
+    assert has_element?(editor, "#pool-edit-form #pool_edit_allow_image_generation[checked]")
+
+    html = editor |> form("#pool-edit-form", pool_edit: %{name: "Renamed Only"}) |> render_submit()
+
+    assert html =~ "Pool updated"
+    assert Pools.get_pool(pool.id).name == "Renamed Only"
+    settings = PoolRouting.get_routing_settings(pool.id)
+    refute settings.allow_image_generation
+    assert settings.allow_audio_transcription
+    refute has_element?(editor, "#pool-edit-form #pool_edit_allow_image_generation[checked]")
+
+    # Control: the reopened state is the new snapshot, so a deliberate change in the editor is written.
+    editor |> form("#pool-edit-form", pool_edit: %{allow_image_generation: "true", allow_audio_transcription: "false"}) |> render_submit()
+    settings = PoolRouting.get_routing_settings(pool.id)
+    assert settings.allow_image_generation
+    refute settings.allow_audio_transcription
+    _ = await_pool_traffic(editor)
+    _ = await_pool_traffic(list)
+  end
+
+  test "a rename from an editor opened earlier keeps upstream accounts attached or removed since", %{conn: conn, scope: scope} do
+    {:ok, pool} = Pools.create_pool(scope, %{slug: "stale-editor-upstreams", name: "Stale Editor Upstreams"})
+    {:ok, other} = Pools.create_pool(scope, %{slug: "stale-editor-upstreams-other", name: "Stale Editor Upstreams Other"})
+    %{identity: removed_since, assignment: removed_assignment} = active_upstream_assignment_fixture(pool)
+    %{identity: kept} = active_upstream_assignment_fixture(pool)
+    %{identity: attached_since} = active_upstream_assignment_fixture(other)
+    %{identity: added_in_editor} = active_upstream_assignment_fixture(other)
+    {:ok, editor, _html} = live(conn, ~p"/admin/pools")
+    _ = await_pool_traffic(editor)
+
+    editor |> element("#edit-pool-#{pool.id}") |> render_click()
+    assert has_element?(editor, "input[name='pool_edit[upstream_identity_ids][]'][value='#{removed_since.id}'][checked]")
+    refute has_element?(editor, "input[name='pool_edit[upstream_identity_ids][]'][value='#{attached_since.id}'][checked]")
+
+    assert {:ok, _removed} = PoolAssignments.delete_pool_assignment(pool.id, removed_assignment.id)
+    assert {:ok, attached} = PoolAssignments.create_pool_assignment(pool, attached_since)
+    assert {:ok, _active} = PoolAssignments.activate_pool_assignment(attached)
+    assert live_identity_ids(pool) == Enum.sort([kept.id, attached_since.id])
+
+    html = editor |> form("#pool-edit-form", pool_edit: %{name: "Renamed Upstreams Only"}) |> render_submit()
+    assert html =~ "Pool updated"
+    assert Pools.get_pool(pool.id).name == "Renamed Upstreams Only"
+    assert live_identity_ids(pool) == Enum.sort([kept.id, attached_since.id])
+
+    # Control: what is changed in the editor is written, on top of the current assignments.
+    editor |> form("#pool-edit-form", pool_edit: %{upstream_identity_ids: [attached_since.id, added_in_editor.id]}) |> render_submit()
+    assert live_identity_ids(pool) == Enum.sort([attached_since.id, added_in_editor.id])
+    _ = await_pool_traffic(editor)
+  end
+
+  test "a rename from an editor opened earlier does not take back an API key moved to another Pool since", %{conn: conn, scope: scope} do
+    {:ok, pool} = Pools.create_pool(scope, %{slug: "stale-editor-keys", name: "Stale Editor Keys"})
+    {:ok, other} = Pools.create_pool(scope, %{slug: "stale-editor-keys-other", name: "Stale Editor Keys Other"})
+    %{api_key: moved_since} = active_api_key_fixture(pool)
+    %{api_key: added_in_editor} = active_api_key_fixture(other)
+    {:ok, editor, _html} = live(conn, ~p"/admin/pools")
+    _ = await_pool_traffic(editor)
+
+    editor |> element("#edit-pool-#{pool.id}") |> render_click()
+    assert has_element?(editor, "input[name='pool_edit[api_key_ids][]'][value='#{moved_since.id}'][checked]")
+
+    assert :ok = Access.assign_api_keys_to_pool(scope, other, [moved_since.id])
+    assert Access.api_key_ids_for_pool(pool) == []
+
+    html = editor |> form("#pool-edit-form", pool_edit: %{name: "Renamed Keys Only"}) |> render_submit()
+    assert html =~ "Pool updated"
+    assert Access.api_key_ids_for_pool(pool) == []
+    assert moved_since.id in Access.api_key_ids_for_pool(other)
+
+    # Control: a key ticked in the editor is still moved into the Pool.
+    editor |> form("#pool-edit-form", pool_edit: %{api_key_ids: [added_in_editor.id]}) |> render_submit()
+    assert Access.api_key_ids_for_pool(pool) == [added_in_editor.id]
+    assert moved_since.id in Access.api_key_ids_for_pool(other)
+    _ = await_pool_traffic(editor)
+  end
+
+  defp live_identity_ids(pool) do
+    pool |> PoolAssignments.list_pool_assignments() |> Enum.reject(&(&1.status == "deleted")) |> Enum.map(& &1.upstream_identity_id) |> Enum.sort()
+  end
+
   test "ignores compat toggles outside the whitelist", %{conn: conn, scope: scope} do
     {:ok, pool} = Pools.create_pool(scope, %{slug: "compat-guard", name: "Compat Guard Pool"})
 
@@ -987,7 +1211,7 @@ defmodule CodexPoolerWeb.Admin.PoolsLiveTest do
     assert has_element?(view, "#pool-row-#{pool.id}-request-count", "0")
     assert has_element?(view, "#pool-row-#{pool.id}-tokens-per-sec", "0")
     assert has_element?(view, "#pool-row-#{pool.id}-settled-cost", "$0.00")
-    assert has_element?(view, "#pool-row-#{pool.id}-routing-strategy", "Deterministic rotation")
+    assert has_element?(view, "#pool-row-#{pool.id}-routing-strategy", "Rotation")
 
     assert has_element?(
              view,
@@ -1105,7 +1329,7 @@ defmodule CodexPoolerWeb.Admin.PoolsLiveTest do
     assert has_element?(view, "#pool-row-#{other_pool.id}-request-count", "0")
     assert has_element?(view, "#pool-row-#{other_pool.id}-tokens-per-sec", "0")
     assert has_element?(view, "#pool-row-#{other_pool.id}-settled-cost", "$0.00")
-    assert has_element?(view, "#pool-row-#{other_pool.id}-routing-strategy", "Bridge ring")
+    assert has_element?(view, "#pool-row-#{other_pool.id}-routing-strategy", "Cache locality")
     assert has_element?(view, "#pool-row-#{other_pool.id}-status", "disabled")
     assert has_element?(view, "#pool-row-#{other_pool.id}-activity")
     refute has_element?(view, "#pool-row-#{other_pool.id}-quota-remaining")
@@ -1158,6 +1382,87 @@ defmodule CodexPoolerWeb.Admin.PoolsLiveTest do
     refute has_element?(view, "#pool-row-#{pool.id}", "reporting")
     refute has_element?(view, "#pool-row-#{pool.id}", "remaining")
     refute has_element?(view, "#pool-row-#{pool.id} [phx-hook='QuotaPressureChart']")
+  end
+
+  @tag :pool_chart_accessibility
+  test "pool chart accessible name tracks refreshed totals and window outside the ignored plot", %{conn: conn, scope: scope} do
+    {:ok, pool} = Pools.create_pool(scope, %{slug: "accessible-chart", name: "Accessible Chart"})
+    %{api_key: api_key} = api_key_fixture(pool)
+    %{assignment: assignment} = upstream_assignment_fixture(pool)
+    recent_at = DateTime.add(DateTime.utc_now(), -5, :minute)
+    plot_id = "pool-row-#{pool.id}-traffic-histogram-plot"
+    description_id = "pool-row-#{pool.id}-traffic-histogram-description"
+
+    {:ok, view, _html} = live(conn, ~p"/admin/pools?traffic_window=1h")
+    _ = await_pool_traffic(view)
+    refute has_element?(view, "##{plot_id}")
+    refute has_element?(view, "##{description_id}")
+
+    insert_timed_usage!(pool, api_key, assignment, recent_at, 30, 30, 100)
+    _ = expire_pool_traffic_cooldown(view)
+    send(view.pid, :fallback_refresh_pool_traffic)
+    _ = await_pool_traffic(view)
+    assert_pool_chart_name(view, pool, "Traffic in the last 1h: 30 tokens and 1 request")
+
+    insert_timed_usage!(pool, api_key, assignment, recent_at, 70, 70, 100)
+    _ = expire_pool_traffic_cooldown(view)
+    send(view.pid, :fallback_refresh_pool_traffic)
+    _ = await_pool_traffic(view)
+    assert_pool_chart_name(view, pool, "Traffic in the last 1h: 100 tokens and 2 requests")
+
+    insert_timed_usage!(pool, api_key, assignment, DateTime.add(recent_at, -2, :hour), 200, 200, 100)
+    view |> element("#pool-traffic-window-filter [data-window='5h']") |> render_click()
+    _ = await_pool_traffic(view)
+    assert_pool_chart_name(view, pool, "Traffic in the last 5h: 300 tokens and 3 requests")
+
+    render_hook(view, "set_pool_traffic_visibility", %{"pool_id" => pool.id, "visible" => false})
+    refute has_element?(view, "##{plot_id}")
+    refute has_element?(view, "##{description_id}")
+  end
+
+  @tag :pool_five_minutes
+  @tag :pool_partial_hour
+  test "renders the first partial hour in pool chart header totals and chart series", %{scope: scope} do
+    {:ok, pool} = Pools.create_pool(scope, %{slug: "partial-hour-chart", name: "Partial Hour Chart"})
+    %{api_key: api_key} = api_key_fixture(pool)
+    %{assignment: assignment} = upstream_assignment_fixture(pool)
+    as_of = ~U[2026-01-10 16:10:00.000000Z]
+
+    insert_timed_usage!(pool, api_key, assignment, ~U[2026-01-10 15:20:00.000000Z], 30, 30, 100)
+    insert_timed_usage!(pool, api_key, assignment, ~U[2026-01-10 16:05:00.000000Z], 70, 70, 100)
+
+    filters = PoolForm.filter(%{"traffic_window" => "1h"})
+    state = PoolsReadModel.load_structural(scope, filters)
+    usage = Stats.pool_usage_by_pool_ids([pool.id], as_of: as_of, traffic_window: "1h", histogram_pool_ids: [pool.id])
+    {rows, metrics} = PoolsReadModel.merge_traffic(state.pools, state.pool_metrics, usage, [pool.id])
+
+    html =
+      render_component(&PoolListComponents.pool_inventory/1,
+        pools: rows,
+        pool_filter_form: PoolForm.filter_form(filters),
+        delete_form: Phoenix.Component.to_form(%{}, as: "pool"),
+        delete_form_version: 0,
+        can_manage_pools?: state.can_manage_pools?,
+        can_operate_pools?: state.can_operate_pools?
+      )
+
+    document = LazyHTML.from_document(html)
+    total_selector = "#pool-row-#{pool.id}-traffic-histogram-total"
+    plot_selector = "#pool-row-#{pool.id}-traffic-histogram-plot"
+    totals = document |> LazyHTML.query(total_selector <> " .pool-token-histogram-value") |> Enum.map(&(LazyHTML.text(&1) |> String.trim()))
+    [series_json] = document |> LazyHTML.query(plot_selector) |> LazyHTML.attribute("data-chart-series")
+    series = CodexPooler.JSON.decode!(series_json)
+
+    assert metrics.request_count == 2
+    assert totals == ["100", "2"]
+    assert document |> LazyHTML.query("#pool-row-#{pool.id}-request-count") |> LazyHTML.text() |> String.trim() == "2"
+    [categories_json] = document |> LazyHTML.query(plot_selector) |> LazyHTML.attribute("data-chart-categories")
+    assert CodexPooler.JSON.decode!(categories_json) == ~w(15:10 15:15 15:20 15:25 15:30 15:35 15:40 15:45 15:50 15:55 16:00 16:05 16:10)
+    assert Enum.find(series, &(&1["name"] == "Tokens"))["data"] == [0, 0, 30, 0, 0, 0, 0, 0, 0, 0, 0, 70, 0]
+    assert Enum.find(series, &(&1["name"] == "Requests"))["data"] == [0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0]
+    assert document |> LazyHTML.query(plot_selector) |> LazyHTML.attribute("aria-label") == []
+    assert document |> LazyHTML.query(plot_selector) |> LazyHTML.attribute("aria-labelledby") == ["pool-row-#{pool.id}-traffic-histogram-description"]
+    assert document |> LazyHTML.query("#pool-row-#{pool.id}-traffic-histogram-description") |> LazyHTML.text() |> String.trim() == "Traffic in the last 1h: 100 tokens and 2 requests"
   end
 
   test "renders default-window pool usage KPIs from settled usage", %{
@@ -1915,6 +2220,8 @@ defmodule CodexPoolerWeb.Admin.PoolsLiveTest do
     handler_id = {__MODULE__, :stale_pool_window, projection_ref}
     first_seven_day_projection = :atomics.new(1, signed: false)
 
+    on_exit(fn -> :telemetry.detach(handler_id) end)
+
     :ok =
       :telemetry.attach(
         handler_id,
@@ -1926,23 +2233,17 @@ defmodule CodexPoolerWeb.Admin.PoolsLiveTest do
 
             if traffic_projection_window(metadata) == :seven_days and
                  :atomics.compare_exchange(first_seven_day_projection, 1, 0, 1) == :ok do
-              send(test_pid, {handler_id, :held, query_pid})
-
-              receive do
-                {^handler_id, :release} -> :ok
-              after
-                5_000 -> flunk("timed out waiting to release stale seven-day projection")
-              end
+              hold_pool_traffic_projection(test_pid, handler_id)
             end
           end
         end,
         nil
       )
 
-    on_exit(fn -> :telemetry.detach(handler_id) end)
-
     render_patch(view, ~p"/admin/pools?traffic_window=7d")
     assert_receive {^handler_id, :held, seven_day_query_pid}, 2_000
+    seven_day_monitor = Process.monitor(seven_day_query_pid)
+    release_pool_projection_on_exit(seven_day_query_pid, handler_id)
 
     {_proxy_ref, _proxy_topic, proxy_pid} = view.proxy
     view_pid = view.pid
@@ -1961,7 +2262,6 @@ defmodule CodexPoolerWeb.Admin.PoolsLiveTest do
                    2_000
 
     :erlang.trace(proxy_pid, false, [:send])
-    seven_day_monitor = Process.monitor(seven_day_query_pid)
     send(seven_day_query_pid, {handler_id, :release})
     _ = Task.await(patch_task, 2_000)
     assert_receive {:DOWN, ^seven_day_monitor, :process, ^seven_day_query_pid, :normal}, 2_000
@@ -1987,6 +2287,14 @@ defmodule CodexPoolerWeb.Admin.PoolsLiveTest do
 
     assert traffic_projection_windows(projection_events, view) ==
              MapSet.new([:twenty_four_hours, :seven_days])
+  end
+
+  for release <- [:explicit, :owner_down] do
+    @tag :admin_pool_url_filters
+    @tag slow: "observes the retired five-second projection-hold expiry on a real query"
+    test "traffic query hold remains owned until #{release}" do
+      assert_pool_projection_hold(unquote(release))
+    end
   end
 
   test "renders the pools shell and protected controls for authenticated admins", %{
@@ -2122,48 +2430,48 @@ defmodule CodexPoolerWeb.Admin.PoolsLiveTest do
     render_click(view, "pool_wizard_step", %{"step" => "models"})
     assert has_element?(view, "#pool-create-dialog-tab-details[aria-selected='true']")
 
-    view |> element("#pool-create-dialog-tab-routing") |> render_click()
+    view |> form("#pool-create-form") |> put_submitter("#pool-create-dialog-tab-routing") |> render_submit()
 
     assert has_element?(view, "#pool-create-dialog-tab-routing[aria-selected='true']")
     assert has_element?(view, "#pool-create-dialog-step-routing-panel")
     assert has_element?(view, "#pool-create-routing-controls")
     assert has_element?(view, "#pool-create-routing-controls #pool_routing_strategy")
     assert has_element?(view, "#pool-create-routing-controls #pool_bridge_ring_size")
-    assert has_element?(view, "#pool-create-routing-controls #pool_sticky_websocket_sessions")
-    assert has_element?(view, "#pool-create-routing-controls #pool_sticky_http_sessions")
-    assert has_element?(view, "#pool-create-routing-controls #pool_prompt_cache_affinity_enabled")
+    refute has_element?(view, "#pool-create-routing-controls #pool_sticky_websocket_sessions")
+    refute has_element?(view, "#pool-create-routing-controls #pool_sticky_http_sessions")
+    refute has_element?(view, "#pool-create-routing-controls #pool_prompt_cache_affinity_enabled")
     assert has_element?(view, "#pool-create-routing-controls #pool_v1_compatibility_enabled")
     refute has_element?(view, "#pool-create-routing-controls #pool_request_compression_enabled")
     assert has_element?(view, "#pool_routing_strategy")
     assert has_element?(view, "#pool_bridge_ring_size")
-    assert has_element?(view, "#pool_sticky_websocket_sessions")
-    assert has_element?(view, "#pool_sticky_http_sessions")
-    assert has_element?(view, "#pool_prompt_cache_affinity_enabled[checked]")
+    refute has_element?(view, "#pool_sticky_websocket_sessions")
+    refute has_element?(view, "#pool_sticky_http_sessions")
+    refute has_element?(view, "#pool_prompt_cache_affinity_enabled[checked]")
     assert has_element?(view, "#pool_v1_compatibility_enabled")
     refute has_element?(view, "#pool_request_compression_enabled[checked]")
 
     assert has_element?(
              view,
              "#pool-create-routing-controls",
-             "Strategy and fan-out size used for runtime requests"
+             "How eligible upstreams are ordered"
            )
 
     assert has_element?(
              view,
              "#pool-create-routing-controls",
-             "Identity-aware routing behavior"
+             "Keep sessions together"
            )
 
     assert has_element?(
              view,
              "#pool-create-routing-controls",
-             "Sends requests that share a prompt cache to the same upstream."
+             "Matching cache keys prefer the same eligible upstream."
            )
 
     assert has_element?(
              view,
              "#pool-create-routing-controls",
-             "Sends requests that share a prompt cache to the same upstream."
+             "Matching cache keys prefer the same eligible upstream."
            )
 
     assert has_element?(
@@ -2184,12 +2492,12 @@ defmodule CodexPoolerWeb.Admin.PoolsLiveTest do
              "Shrinks eligible Responses tool outputs before upstream dispatch."
            )
 
-    assert has_element?(view, "#pool_routing_strategy", "Bridge ring")
+    assert has_element?(view, "#pool_routing_strategy", "Cache locality")
 
     assert has_element?(
              view,
              "#pool-create-routing-controls",
-             "Stable rendezvous ordering, within continuity and quota."
+             "Stable routing with a preference for matching prompt-cache keys."
            )
 
     refute has_element?(
@@ -2224,10 +2532,10 @@ defmodule CodexPoolerWeb.Admin.PoolsLiveTest do
            )
 
     assert has_element?(view, "#pool_bridge_ring_size[type='number'][value='3']")
-    assert has_element?(view, "#pool_routing_strategy", "Deterministic rotation")
+    assert has_element?(view, "#pool_routing_strategy", "Rotation")
     assert has_element?(view, "#pool_routing_strategy", "Least recent success")
     assert has_element?(view, "#pool_routing_strategy", "Quota first")
-    view |> element("#pool-create-dialog-tab-upstreams") |> render_click()
+    view |> form("#pool-create-form") |> put_submitter("#pool-create-dialog-tab-upstreams") |> render_submit()
 
     assert has_element?(view, "#pool-create-dialog-tab-upstreams[aria-selected='true']")
 
@@ -2248,7 +2556,7 @@ defmodule CodexPoolerWeb.Admin.PoolsLiveTest do
              "Pool upstream assignments"
            )
 
-    view |> element("#pool-create-dialog-tab-api-keys") |> render_click()
+    view |> form("#pool-create-form") |> put_submitter("#pool-create-dialog-tab-api-keys") |> render_submit()
 
     assert has_element?(view, "#pool-create-dialog-tab-api-keys[aria-selected='true']")
     assert has_element?(view, "#pool-create-dialog-header", "API Keys")
@@ -2330,7 +2638,7 @@ defmodule CodexPoolerWeb.Admin.PoolsLiveTest do
     settings = Pools.get_routing_settings(created_pool)
 
     assert created_pool.name == "Generated Slug Pool"
-    assert settings.prompt_cache_affinity_enabled == true
+    refute Map.has_key?(settings, :prompt_cache_affinity_enabled)
     assert settings.v1_compatibility_enabled == true
     refute Map.has_key?(settings, :request_compression_enabled)
     assert has_element?(view, "#pool-row-#{created_pool.id}", "Generated Slug Pool")
@@ -2471,7 +2779,7 @@ defmodule CodexPoolerWeb.Admin.PoolsLiveTest do
 
     assert created_pool.name == "Routed Create Pool"
     assert settings.routing_strategy == "least_recent_success"
-    assert settings.prompt_cache_affinity_enabled == false
+    refute Map.has_key?(settings, :prompt_cache_affinity_enabled)
     assert settings.v1_compatibility_enabled == false
     refute Map.has_key?(settings, :request_compression_enabled)
     assert settings.allow_image_generation == false
@@ -2658,7 +2966,7 @@ defmodule CodexPoolerWeb.Admin.PoolsLiveTest do
     _ = await_pool_traffic(view)
 
     view |> element("#edit-pool-#{pool.id}") |> render_click()
-    view |> element("#pool-edit-dialog-tab-models") |> render_click()
+    view |> form("#pool-edit-form") |> put_submitter("#pool-edit-dialog-tab-models") |> render_submit()
 
     assert has_element?(view, "#pool-edit-dialog-tab-models[aria-selected='true']")
     assert has_element?(view, "#pool-edit-dialog-section-models[role='tabpanel']")
@@ -2759,7 +3067,7 @@ defmodule CodexPoolerWeb.Admin.PoolsLiveTest do
     _ = await_pool_traffic(view)
     view |> element("#edit-pool-#{pool.id}") |> render_click()
     _ = render_async(view)
-    view |> element("#pool-edit-dialog-tab-models") |> render_click()
+    view |> form("#pool-edit-form") |> put_submitter("#pool-edit-dialog-tab-models") |> render_submit()
 
     revision = model_serving_revision(view)
 
@@ -2824,7 +3132,7 @@ defmodule CodexPoolerWeb.Admin.PoolsLiveTest do
 
     view |> element("#edit-pool-#{pool.id}") |> render_click()
     _ = render_async(view)
-    view |> element("#pool-edit-dialog-tab-models") |> render_click()
+    view |> form("#pool-edit-form") |> put_submitter("#pool-edit-dialog-tab-models") |> render_submit()
 
     full_revision = model_serving_revision(view)
 
@@ -3053,7 +3361,7 @@ defmodule CodexPoolerWeb.Admin.PoolsLiveTest do
     _ = await_pool_traffic(view)
 
     view |> element("#edit-pool-#{pool.id}") |> render_click()
-    view |> element("#pool-edit-dialog-tab-models") |> render_click()
+    view |> form("#pool-edit-form") |> put_submitter("#pool-edit-dialog-tab-models") |> render_submit()
     _ = render_async(view)
 
     assert {:ok, committed} =
@@ -3177,7 +3485,7 @@ defmodule CodexPoolerWeb.Admin.PoolsLiveTest do
     assert loading_html =~ "admin-loading-icon"
 
     _ = render_async(view)
-    view |> element("#pool-edit-dialog-tab-models") |> render_click()
+    view |> form("#pool-edit-form") |> put_submitter("#pool-edit-dialog-tab-models") |> render_submit()
 
     assert has_element?(view, "#pool-edit-dialog-tab-models[aria-selected='true']")
 
@@ -3506,7 +3814,7 @@ defmodule CodexPoolerWeb.Admin.PoolsLiveTest do
       }
     })
 
-    view |> element("#pool-edit-dialog-tab-details") |> render_click()
+    view |> form("#pool-edit-form") |> put_submitter("#pool-edit-dialog-tab-details") |> render_submit()
 
     view
     |> element("#pool-edit-form")
@@ -3530,7 +3838,7 @@ defmodule CodexPoolerWeb.Admin.PoolsLiveTest do
     assert has_element?(view, "#pool-edit-dialog[open]")
     assert Repo.get!(Pool, pool.id).name == "Cross Form State Updated"
 
-    view |> element("#pool-edit-dialog-tab-models") |> render_click()
+    view |> form("#pool-edit-form") |> put_submitter("#pool-edit-dialog-tab-models") |> render_submit()
 
     assert has_element?(
              view,
@@ -3768,7 +4076,7 @@ defmodule CodexPoolerWeb.Admin.PoolsLiveTest do
     view |> element("#pool-edit-cancel") |> render_click()
     view |> element("#edit-pool-#{pool.id}") |> render_click()
     _ = render_async(view)
-    view |> element("#pool-edit-dialog-tab-models") |> render_click()
+    view |> form("#pool-edit-form") |> put_submitter("#pool-edit-dialog-tab-models") |> render_submit()
 
     assert has_element?(
              view,
@@ -3879,7 +4187,7 @@ defmodule CodexPoolerWeb.Admin.PoolsLiveTest do
     assert has_element?(view, "#pool-edit-dialog-header", "Edit Pool")
     refute has_element?(view, "#pool-edit-dialog-header", "Pool lifecycle")
 
-    view |> element("#pool-edit-dialog-tab-routing") |> render_click()
+    view |> form("#pool-edit-form") |> put_submitter("#pool-edit-dialog-tab-routing") |> render_submit()
 
     assert has_element?(view, "#pool-edit-dialog-tab-routing[aria-selected='true']")
     assert has_element?(view, "#pool-edit-dialog-section-routing[role='tabpanel']")
@@ -3887,10 +4195,10 @@ defmodule CodexPoolerWeb.Admin.PoolsLiveTest do
     assert has_element?(view, "#pool-edit-routing-controls")
     assert has_element?(view, "#pool-edit-routing-controls #pool_edit_routing_strategy")
     assert has_element?(view, "#pool-edit-routing-controls #pool_edit_bridge_ring_size")
-    assert has_element?(view, "#pool-edit-routing-controls #pool_edit_sticky_websocket_sessions")
-    assert has_element?(view, "#pool-edit-routing-controls #pool_edit_sticky_http_sessions")
+    refute has_element?(view, "#pool-edit-routing-controls #pool_edit_sticky_websocket_sessions")
+    refute has_element?(view, "#pool-edit-routing-controls #pool_edit_sticky_http_sessions")
 
-    assert has_element?(
+    refute has_element?(
              view,
              "#pool-edit-routing-controls #pool_edit_prompt_cache_affinity_enabled"
            )
@@ -3911,34 +4219,34 @@ defmodule CodexPoolerWeb.Admin.PoolsLiveTest do
 
     assert has_element?(view, "#pool_edit_routing_strategy")
     assert has_element?(view, "#pool_edit_bridge_ring_size")
-    assert has_element?(view, "#pool_edit_sticky_websocket_sessions")
-    assert has_element?(view, "#pool_edit_sticky_http_sessions")
-    assert has_element?(view, "#pool_edit_prompt_cache_affinity_enabled[checked]")
+    refute has_element?(view, "#pool_edit_sticky_websocket_sessions")
+    refute has_element?(view, "#pool_edit_sticky_http_sessions")
+    refute has_element?(view, "#pool_edit_prompt_cache_affinity_enabled[checked]")
     assert has_element?(view, "#pool_edit_v1_compatibility_enabled")
     refute has_element?(view, "#pool_edit_request_compression_enabled[checked]")
 
     assert has_element?(
              view,
              "#pool-edit-routing-controls",
-             "Strategy and fan-out size used for runtime requests"
+             "How eligible upstreams are ordered"
            )
 
     assert has_element?(
              view,
              "#pool-edit-routing-controls",
-             "Identity-aware routing behavior"
+             "Keep sessions together"
            )
 
     assert has_element?(
              view,
              "#pool-edit-routing-controls",
-             "Sends requests that share a prompt cache to the same upstream."
+             "Matching cache keys prefer the same eligible upstream."
            )
 
     assert has_element?(
              view,
              "#pool-edit-routing-controls",
-             "Sends requests that share a prompt cache to the same upstream."
+             "Matching cache keys prefer the same eligible upstream."
            )
 
     assert has_element?(
@@ -3962,7 +4270,7 @@ defmodule CodexPoolerWeb.Admin.PoolsLiveTest do
     assert has_element?(
              view,
              "#pool-edit-routing-controls",
-             "Stable rendezvous ordering, within continuity and quota."
+             "Stable routing with a preference for matching prompt-cache keys."
            )
 
     refute has_element?(
@@ -3971,7 +4279,7 @@ defmodule CodexPoolerWeb.Admin.PoolsLiveTest do
              "Balances upstreams by continuity, cache locality, and quota evidence."
            )
 
-    view |> element("#pool-edit-dialog-tab-upstreams") |> render_click()
+    view |> form("#pool-edit-form") |> put_submitter("#pool-edit-dialog-tab-upstreams") |> render_submit()
 
     assert has_element?(view, "#pool-edit-dialog-tab-upstreams[aria-selected='true']")
     assert has_element?(view, "#pool-edit-dialog-section-upstreams[role='tabpanel']")
@@ -4024,7 +4332,7 @@ defmodule CodexPoolerWeb.Admin.PoolsLiveTest do
              "#pool-edit-upstream-assignment-options input[value='#{kept_assignment.id}']"
            )
 
-    view |> element("#pool-edit-dialog-tab-api-keys") |> render_click()
+    view |> form("#pool-edit-form") |> put_submitter("#pool-edit-dialog-tab-api-keys") |> render_submit()
 
     assert has_element?(view, "#pool-edit-dialog-tab-api-keys[aria-selected='true']")
     assert has_element?(view, "#pool-edit-dialog-section-api-keys[role='tabpanel']")
@@ -4079,9 +4387,9 @@ defmodule CodexPoolerWeb.Admin.PoolsLiveTest do
     settings = Pools.get_routing_settings(pool)
     assert settings.routing_strategy == "quota_first"
     assert settings.bridge_ring_size == 5
-    assert settings.sticky_websocket_sessions == false
-    assert settings.sticky_http_sessions == true
-    assert settings.prompt_cache_affinity_enabled == false
+    refute Map.has_key?(settings, :sticky_websocket_sessions)
+    refute Map.has_key?(settings, :sticky_http_sessions)
+    refute Map.has_key?(settings, :prompt_cache_affinity_enabled)
     assert settings.v1_compatibility_enabled == false
     refute Map.has_key?(settings, :request_compression_enabled)
     assert Repo.get!(PoolUpstreamAssignment, removed_assignment.id).status == "deleted"
@@ -4120,7 +4428,7 @@ defmodule CodexPoolerWeb.Admin.PoolsLiveTest do
     _ = await_pool_traffic(view)
 
     view |> element("#edit-pool-#{target_pool.id}") |> render_click()
-    view |> element("#pool-edit-dialog-tab-upstreams") |> render_click()
+    view |> form("#pool-edit-form") |> put_submitter("#pool-edit-dialog-tab-upstreams") |> render_submit()
 
     assert has_element?(view, "#pool-edit-upstream-assignment-count", "2 available")
     assert has_element?(view, "#pool-edit-upstream-assignment-options", "Already target account")
@@ -4257,7 +4565,7 @@ defmodule CodexPoolerWeb.Admin.PoolsLiveTest do
     {:ok, view, _html} = live(conn, ~p"/admin/pools")
     _ = await_pool_traffic(view)
 
-    assert has_element?(view, "#pool-row-#{pool.id}-routing-strategy", "Bridge ring")
+    assert has_element?(view, "#pool-row-#{pool.id}-routing-strategy", "Cache locality")
     refute has_element?(view, "#pool-inspector")
 
     assert {:ok, _settings} =
@@ -4267,7 +4575,7 @@ defmodule CodexPoolerWeb.Admin.PoolsLiveTest do
 
     _ = :sys.get_state(view.pid)
 
-    assert has_element?(view, "#pool-row-#{pool.id}-routing-strategy", "Deterministic rotation")
+    assert has_element?(view, "#pool-row-#{pool.id}-routing-strategy", "Rotation")
     refute has_element?(view, "#pool-inspector")
     _ = await_pool_traffic(view)
   end
@@ -4492,9 +4800,7 @@ defmodule CodexPoolerWeb.Admin.PoolsLiveTest do
     view |> element("#edit-pool-#{pool.id}") |> render_click()
     _ = render_async(view)
 
-    view
-    |> element("#pool-edit-dialog-tab-routing")
-    |> render_click()
+    view |> form("#pool-edit-form") |> put_submitter("#pool-edit-dialog-tab-routing") |> render_submit()
 
     assert has_element?(view, "#pool-edit-dialog-tab-routing[aria-selected='true']")
 
@@ -4569,7 +4875,7 @@ defmodule CodexPoolerWeb.Admin.PoolsLiveTest do
         "allow_audio_transcription" => false
       })
 
-    Repo.query!("UPDATE pool_routing_settings SET request_compression_enabled = true WHERE pool_id = $1", [Ecto.UUID.dump!(pool.id)])
+    Repo.query!("UPDATE pool_routing_settings SET request_compression_enabled = true, sticky_websocket_sessions = false, sticky_http_sessions = true, prompt_cache_affinity_enabled = false WHERE pool_id = $1", [Ecto.UUID.dump!(pool.id)])
 
     {:ok, view, _html} = live(conn, ~p"/admin/pools")
     _ = await_pool_traffic(view)
@@ -4602,12 +4908,12 @@ defmodule CodexPoolerWeb.Admin.PoolsLiveTest do
 
     assert settings.routing_strategy == "quota_first"
     assert settings.bridge_ring_size == 7
-    assert settings.sticky_websocket_sessions == false
-    assert settings.sticky_http_sessions == true
-    assert settings.prompt_cache_affinity_enabled == false
+    refute Map.has_key?(settings, :sticky_websocket_sessions)
+    refute Map.has_key?(settings, :sticky_http_sessions)
+    refute Map.has_key?(settings, :prompt_cache_affinity_enabled)
     assert settings.v1_compatibility_enabled == false
     refute Map.has_key?(settings, :request_compression_enabled)
-    assert [[true]] = Repo.query!("SELECT request_compression_enabled FROM pool_routing_settings WHERE pool_id = $1", [Ecto.UUID.dump!(pool.id)]).rows
+    assert [[true, false, true, false]] = Repo.query!("SELECT request_compression_enabled, sticky_websocket_sessions, sticky_http_sessions, prompt_cache_affinity_enabled FROM pool_routing_settings WHERE pool_id = $1", [Ecto.UUID.dump!(pool.id)]).rows
     assert settings.allow_image_generation == true
     assert settings.allow_audio_transcription == true
     assert Repo.get!(Pool, pool.id).name == "Preserved Routing"
@@ -4656,8 +4962,8 @@ defmodule CodexPoolerWeb.Admin.PoolsLiveTest do
     assert Repo.get!(Pool, pool.id).name == "Rollback Routing"
     assert settings.routing_strategy == "deterministic_rotation"
     assert settings.bridge_ring_size == 5
-    assert settings.sticky_websocket_sessions == false
-    assert settings.sticky_http_sessions == true
+    refute Map.has_key?(settings, :sticky_websocket_sessions)
+    refute Map.has_key?(settings, :sticky_http_sessions)
     assert Repo.get!(PoolUpstreamAssignment, assignment.id).status == "active"
   end
 
@@ -4969,6 +5275,89 @@ defmodule CodexPoolerWeb.Admin.PoolsLiveTest do
              Pools.delete_archived_pool(nil, pool, pool.slug)
 
     assert Pools.can_manage_pools?(scope)
+  end
+
+  defp hold_pool_traffic_projection(owner, handler_id) do
+    owner_monitor = Process.monitor(owner)
+    send(owner, {handler_id, :held, self()})
+
+    try do
+      receive do
+        {^handler_id, :release} -> :ok
+        {:DOWN, ^owner_monitor, :process, ^owner, _reason} -> :ok
+      end
+    after
+      Process.demonitor(owner_monitor, [:flush])
+    end
+  end
+
+  defp release_pool_projection_on_exit(query_pid, handler_id) do
+    on_exit(fn ->
+      monitor = Process.monitor(query_pid)
+      send(query_pid, {handler_id, :release})
+      assert_receive {:DOWN, ^monitor, :process, ^query_pid, _reason}, 2_000
+    end)
+  end
+
+  defp assert_pool_projection_hold(release) do
+    parent = self()
+    handler_id = {__MODULE__, :query_hold, make_ref()}
+    supervisor = start_supervised!(Task.Supervisor)
+
+    owner =
+      Task.Supervisor.async_nolink(supervisor, fn ->
+        receive do
+          {^handler_id, :held, query_pid} -> send(parent, {handler_id, :held, query_pid})
+        end
+
+        receive do
+          :finish -> :ok
+        end
+      end)
+
+    on_exit(fn -> :telemetry.detach(handler_id) end)
+
+    :ok =
+      :telemetry.attach(
+        handler_id,
+        [:codex_pooler, :repo, :query],
+        fn _, _, metadata, _ ->
+          if metadata[:repo] == Repo and metadata[:query] == "SELECT 1", do: hold_pool_traffic_projection(owner.pid, handler_id)
+        end,
+        nil
+      )
+
+    query =
+      Task.Supervisor.async_nolink(supervisor, fn ->
+        %{rows: [[1]]} = Repo.query!("SELECT 1")
+        %{rows: [[2]]} = Repo.query!("SELECT 2")
+        :ok
+      end)
+
+    query_pid = query.pid
+    assert_receive {^handler_id, :held, ^query_pid}, 2_000
+    query_monitor = Process.monitor(query_pid)
+    release_pool_projection_on_exit(query_pid, handler_id)
+
+    case release do
+      :explicit ->
+        # This is the old barrier's actual expiry boundary, not a readiness sleep.
+        elapsed = make_ref()
+        Process.send_after(self(), {elapsed, :old_hold_expired}, 5_100)
+        assert_receive {^elapsed, :old_hold_expired}, 6_000
+        assert Process.alive?(query_pid)
+        send(query_pid, {handler_id, :release})
+
+      :owner_down ->
+        owner_monitor = Process.monitor(owner.pid)
+        send(owner.pid, :finish)
+        assert_receive {:DOWN, ^owner_monitor, :process, _, :normal}, 2_000
+    end
+
+    assert :ok = Task.await(query, 2_000)
+    assert_receive {:DOWN, ^query_monitor, :process, ^query_pid, :normal}, 2_000
+    send(owner.pid, :finish)
+    assert :ok = Task.await(owner, 2_000)
   end
 
   defp open_create_dialog(view) do
@@ -5290,7 +5679,7 @@ defmodule CodexPoolerWeb.Admin.PoolsLiveTest do
   defp open_edit_models(view, pool) do
     view |> element("#edit-pool-#{pool.id}") |> render_click()
     _ = render_async(view)
-    view |> element("#pool-edit-dialog-tab-models") |> render_click()
+    view |> form("#pool-edit-form") |> put_submitter("#pool-edit-dialog-tab-models") |> render_submit()
   end
 
   defp model_serving_revision(view) do
@@ -5333,6 +5722,17 @@ defmodule CodexPoolerWeb.Admin.PoolsLiveTest do
       quota_family: "account",
       freshness_state: "fresh"
     }
+  end
+
+  defp assert_pool_chart_name(view, pool, expected) do
+    plot_id = "pool-row-#{pool.id}-traffic-histogram-plot"
+    description_id = "pool-row-#{pool.id}-traffic-histogram-description"
+
+    assert has_element?(view, "##{plot_id}[phx-hook='ApexTimeSeriesChart'][phx-update='ignore'][role='img'][aria-labelledby='#{description_id}']")
+    refute has_element?(view, "##{plot_id}[aria-label]")
+    refute has_element?(view, "[phx-update='ignore'] ##{description_id}")
+    assert has_element?(view, "##{description_id}.sr-only", expected)
+    assert view |> element("##{description_id}") |> render() |> LazyHTML.from_fragment() |> LazyHTML.text() |> String.trim() == expected
   end
 
   defp insert_timed_usage!(pool, api_key, assignment, timestamp, tokens, cost_micros, latency_ms) do

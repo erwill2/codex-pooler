@@ -17,18 +17,11 @@ defmodule CodexPoolerWeb.Admin.StatsLive do
   @dashboard_build_telemetry_event [:codex_pooler, :admin, :stats, :dashboard, :build]
   @telemetry_windows ~w(1h 5h 24h 7d)
 
-  @window_options [
-    {"Last 1 hour", "1h"},
-    {"Last 5 hours", "5h"},
-    {"Last 24 hours", "24h"},
-    {"Last 7 days", "7d"}
-  ]
-
   @impl true
   def mount(_params, _session, socket) do
     {:ok,
      assign(socket,
-       page_title: "Stats",
+       page_title: gettext("Stats"),
        dashboard: nil,
        dashboard_loading?: true,
        filter_form: to_form(%{"pool_id" => "", "window" => "24h"}, as: :filters),
@@ -41,6 +34,8 @@ defmodule CodexPoolerWeb.Admin.StatsLive do
        stats_dashboard_generation: 0,
        stats_dashboard_running?: false,
        stats_dashboard_rerun?: false,
+       stats_dashboard_reason: :explicit,
+       stats_dashboard_pending_reason: nil,
        stats_dashboard_preparation: nil
      )
      |> NotificationCenterHooks.follow_viewer_visibility()}
@@ -130,35 +125,27 @@ defmodule CodexPoolerWeb.Admin.StatsLive do
   defp reload_stats_dashboard(socket) do
     notify_stats_reload(:executed, socket.assigns.current_params)
 
-    {:noreply, request_stats_dashboard(socket, socket.assigns.current_params)}
+    {:noreply, request_stats_dashboard(socket, socket.assigns.current_params, :automatic)}
   end
 
   @impl true
-  def handle_async({:stats_dashboard, generation}, {:ok, result}, socket) do
+  def handle_async({:stats_dashboard, generation, reason}, {:ok, result}, socket) do
     socket = assign(socket, :stats_dashboard_running?, false)
 
-    if generation == socket.assigns.stats_dashboard_generation do
-      {:noreply, apply_stats_dashboard_result(socket, result)}
-    else
-      {:noreply, maybe_start_pending_stats_dashboard(socket)}
+    cond do
+      generation != socket.assigns.stats_dashboard_generation ->
+        {:noreply, maybe_start_pending_stats_dashboard(socket)}
+
+      reason == :automatic and LiveUpdatesHooks.paused?(socket) ->
+        {:noreply, hold_stats_dashboard(socket)}
+
+      true ->
+        {:noreply, apply_stats_dashboard_result(socket, result)}
     end
   end
 
-  def handle_async({:stats_dashboard, generation}, {:exit, _reason}, socket) do
-    socket = assign(socket, :stats_dashboard_running?, false)
-
-    if generation == socket.assigns.stats_dashboard_generation do
-      {:noreply,
-       socket
-       |> assign(
-         dashboard: nil,
-         dashboard_loading?: false,
-         filter_error: %{code: :load_failed, message: "statistics could not be loaded"}
-       )
-       |> maybe_start_pending_stats_dashboard()}
-    else
-      {:noreply, maybe_start_pending_stats_dashboard(socket)}
-    end
+  def handle_async({:stats_dashboard, generation, reason}, {:exit, _reason}, socket) do
+    handle_async({:stats_dashboard, generation, reason}, {:ok, {:error, %{code: :load_failed, message: "statistics could not be loaded"}}}, socket)
   end
 
   @impl true
@@ -167,6 +154,8 @@ defmodule CodexPoolerWeb.Admin.StatsLive do
     <AdminComponents.admin_shell
       flash={@flash}
       current_scope={@current_scope}
+      locale={@locale}
+      locale_preference={@locale_preference}
       active_nav={:stats}
       alert_notification_center={@alert_notification_center}
       openai_status_aggregate={@openai_status_aggregate}
@@ -179,8 +168,8 @@ defmodule CodexPoolerWeb.Admin.StatsLive do
         <div class="grid min-w-0 gap-3 xl:grid-cols-[minmax(0,1fr)_minmax(24rem,34rem)] xl:items-end">
           <AdminComponents.page_header
             id="stats-page-header"
-            title="Usage"
-            description="Tokens, spend, latency, and cache activity for the Pools and window you pick."
+            title={gettext("Usage")}
+            description={gettext("Tokens, spend, latency, and cache activity for the Pools and window you pick.")}
           />
 
           <AdminComponents.filter_form
@@ -191,7 +180,7 @@ defmodule CodexPoolerWeb.Admin.StatsLive do
           >
             <PoolFilterComponents.pool_filter_dropdown
               id="stats-pool-filter-control"
-              label="Scope"
+              label={gettext("Scope")}
               hidden_id="stats-pool-filter"
               selected_value={@filter_form.params["pool_id"] || ""}
               selected={stats_pool_filter_selected(@pool_filter_options)}
@@ -211,7 +200,7 @@ defmodule CodexPoolerWeb.Admin.StatsLive do
               >
                 <summary
                   data-role="window-filter-trigger"
-                  aria-label="Range"
+                  aria-label={gettext("Range")}
                   class="select flex min-h-10 w-full cursor-pointer items-center gap-2 pr-8 text-left text-sm font-normal"
                 >
                   <.icon name="hero-clock" class="size-4 shrink-0 text-base-content/60" />
@@ -247,8 +236,8 @@ defmodule CodexPoolerWeb.Admin.StatsLive do
         <div :if={@filter_error} id="stats-filter-error" class="alert alert-warning items-start">
           <.icon name="hero-exclamation-triangle" class="size-5" />
           <div>
-            <p class="font-semibold">Filters were not applied</p>
-            <p class="text-sm">{@filter_error.message}</p>
+            <p class="font-semibold">{gettext("Filters were not applied")}</p>
+            <p class="text-sm">{stats_error_message(@filter_error)}</p>
           </div>
         </div>
 
@@ -277,11 +266,11 @@ defmodule CodexPoolerWeb.Admin.StatsLive do
         <% else %>
           <AdminComponents.empty_state
             id={if @dashboard_loading?, do: "stats-dashboard-loading", else: "stats-dashboard-error"}
-            title={if @dashboard_loading?, do: "Loading stats", else: "Stats are not available"}
+            title={if @dashboard_loading?, do: gettext("Loading stats"), else: gettext("Stats are not available")}
             description={
               if @dashboard_loading?,
-                do: "Building the dashboard for the Pools and window you picked.",
-                else: "Change filters or sign in with an operator account that can manage pools."
+                do: gettext("Building the dashboard for the Pools and window you picked."),
+                else: gettext("Change filters or sign in with an operator account that can manage pools.")
             }
             icon={if @dashboard_loading?, do: "hero-arrow-path", else: "hero-chart-bar"}
             loading?={@dashboard_loading?}
@@ -292,10 +281,12 @@ defmodule CodexPoolerWeb.Admin.StatsLive do
     """
   end
 
-  defp request_stats_dashboard(socket, params) do
+  defp request_stats_dashboard(socket, params, reason \\ :explicit) do
     filters = stats_filters(params)
     generation = socket.assigns.stats_dashboard_generation + 1
     reset_dashboard? = params != socket.assigns.current_params
+    running? = socket.assigns.stats_dashboard_running?
+    reason = stats_dashboard_request_reason(socket, reason)
 
     case prepare_dashboard_with_telemetry(socket.assigns.current_scope, filters) do
       {:ok, preparation} ->
@@ -303,6 +294,8 @@ defmodule CodexPoolerWeb.Admin.StatsLive do
         |> assign(
           current_params: params,
           stats_dashboard_generation: generation,
+          stats_dashboard_reason: if(running?, do: socket.assigns.stats_dashboard_reason, else: reason),
+          stats_dashboard_pending_reason: if(running?, do: reason, else: nil),
           stats_dashboard_preparation: preparation,
           dashboard: if(reset_dashboard?, do: nil, else: socket.assigns.dashboard),
           dashboard_loading?: true,
@@ -376,21 +369,39 @@ defmodule CodexPoolerWeb.Admin.StatsLive do
 
   defp start_stats_dashboard(socket, generation) do
     preparation = socket.assigns.stats_dashboard_preparation
+    locale = Gettext.get_locale()
 
     socket
     |> assign(stats_dashboard_running?: true, stats_dashboard_rerun?: false)
-    |> start_async({:stats_dashboard, generation}, fn ->
-      build_prepared_dashboard_with_telemetry(preparation)
+    |> start_async({:stats_dashboard, generation, socket.assigns.stats_dashboard_reason}, fn ->
+      Gettext.with_locale(locale, fn -> build_prepared_dashboard_with_telemetry(preparation) end)
     end)
   end
 
   defp maybe_start_pending_stats_dashboard(socket) do
     if socket.assigns.stats_dashboard_rerun? and
          not is_nil(socket.assigns.stats_dashboard_preparation) do
-      start_stats_dashboard(socket, socket.assigns.stats_dashboard_generation)
+      reason = socket.assigns.stats_dashboard_pending_reason || socket.assigns.stats_dashboard_reason
+      socket = assign(socket, stats_dashboard_reason: reason, stats_dashboard_pending_reason: nil)
+
+      if reason == :automatic and LiveUpdatesHooks.paused?(socket) do
+        hold_stats_dashboard(socket)
+      else
+        start_stats_dashboard(socket, socket.assigns.stats_dashboard_generation)
+      end
     else
       socket
     end
+  end
+
+  defp stats_dashboard_request_reason(socket, reason) do
+    if socket.assigns.stats_dashboard_pending_reason == :explicit, do: :explicit, else: reason
+  end
+
+  defp hold_stats_dashboard(socket) do
+    socket
+    |> assign(dashboard_loading?: false, stats_dashboard_rerun?: false)
+    |> LiveUpdatesHooks.hold()
   end
 
   defp apply_stats_dashboard_result(socket, {:ok, dashboard}) do
@@ -600,7 +611,7 @@ defmodule CodexPoolerWeb.Admin.StatsLive do
 
   defp stats_pool_filter_selected([]) do
     %{
-      label: "No assigned Pools",
+      label: gettext("No assigned Pools"),
       value: "",
       icon: "hero-server-stack",
       icon_class: "text-base-content/60",
@@ -615,18 +626,30 @@ defmodule CodexPoolerWeb.Admin.StatsLive do
   defp stats_scope_label(%{selected_pool: %{name: name}}) when is_binary(name) and name != "",
     do: name
 
-  defp stats_scope_label(_dashboard), do: "all visible pools"
+  defp stats_scope_label(_dashboard), do: gettext("all visible pools")
 
-  defp window_options, do: @window_options
+  defp window_options do
+    [
+      {ngettext("Last %{count} hour", "Last %{count} hours", 1), "1h"},
+      {ngettext("Last %{count} hour", "Last %{count} hours", 5), "5h"},
+      {ngettext("Last %{count} hour", "Last %{count} hours", 24), "24h"},
+      {ngettext("Last %{count} day", "Last %{count} days", 7), "7d"}
+    ]
+  end
 
   defp selected_window_filter_label(filter_form) do
     selected_window = filter_form.params["window"] || "24h"
 
     window_options()
-    |> Enum.find_value("Last 24 hours", fn {label, window} ->
+    |> Enum.find_value(ngettext("Last %{count} hour", "Last %{count} hours", 24), fn {label, window} ->
       if window == selected_window, do: label
     end)
   end
+
+  defp stats_error_message(%{code: :unauthorized}), do: gettext("admin statistics require an authenticated operator")
+  defp stats_error_message(%{code: :pool_not_found}), do: gettext("pool filter is not available")
+  defp stats_error_message(%{code: :invalid_window}), do: gettext("window must be one of 1h, 5h, 24h, or 7d")
+  defp stats_error_message(_error), do: gettext("statistics could not be loaded")
 
   defp normalize_window(window) when window in ["1h", "5h", "24h", "7d"], do: window
   defp normalize_window(_window), do: "24h"

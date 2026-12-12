@@ -14,11 +14,12 @@ defmodule CodexPooler.Accounting.DeadExecutionResendRecoveryTest do
   }
 
   alias CodexPooler.Accounting.RequestLifecycle
-  alias CodexPooler.Gateway.Payloads.RequestOptions
-  alias CodexPooler.Gateway.Persistence.{BridgeOwnerLease, CodexSession, CodexTurn}
-  alias CodexPooler.Gateway.Runtime.Finalization.Interruption
+  alias CodexPooler.Gateway.Payloads.{NativeMailboxContinuation, RequestOptions, WebsocketTurnIdentity}
+  alias CodexPooler.Gateway.Persistence.{BridgeOwnerLease, CodexSession, CodexTurn, SessionContinuity}
+  alias CodexPooler.Gateway.Runtime.Finalization.{AttemptSettlement, Interruption}
   alias CodexPooler.Gateway.Transports.Websocket.WebsocketOwnerSession.Persistence, as: OwnerPersistence
-  alias CodexPooler.Gateway.Websocket.OwnerCleanup
+  alias CodexPooler.Gateway.Websocket.{DeliveryReceipt, OwnerCleanup}
+  alias CodexPooler.Platform.ExecutionTerminalProofs
   alias CodexPooler.Platform.InstancePresence
   alias CodexPooler.Platform.InstancePresence.Identity
   alias CodexPooler.Repo
@@ -26,6 +27,64 @@ defmodule CodexPooler.Accounting.DeadExecutionResendRecoveryTest do
   @endpoint "/backend-api/codex/responses"
   @retry_prefix "codex-request-retry:"
   @detection_timeout_ms 15_000
+
+  test "a dead mailbox continuation requires the exact proof, output receipt, epoch and session" do
+    fixture = dead_mailbox_fixture!()
+    %{setup: setup, request: request, attempt: attempt, turn: turn, options: options} = fixture
+    assert {:ok, :recovered} = RequestLifecycle.recover_dead_execution(request, attempt, db_now())
+
+    attempt = Repo.reload!(attempt)
+    assert %{"outcome" => "aborted", "terminal_class" => "none", "completed_items" => 1, "completed_item_digests" => [_digest]} = attempt.response_metadata["downstream_delivery"]
+    altered = attempt |> Ecto.Changeset.change(owner_process_id: "<0.999999.0>") |> Repo.update!()
+    assert_dead_mailbox_refused!(fixture, options, :settlement)
+    altered |> Ecto.Changeset.change(owner_process_id: attempt.owner_process_id) |> Repo.update!()
+
+    for receipt <- [nil, %{}, %{"completed_items" => 1, "completed_item_digests" => []}] do
+      changed_metadata = Map.put(attempt.response_metadata, "downstream_delivery", receipt)
+      attempt |> Ecto.Changeset.change(response_metadata: changed_metadata) |> Repo.update!()
+      assert_dead_mailbox_refused!(fixture, options, :output_prefix)
+    end
+
+    restored_attempt = attempt |> Repo.reload!() |> Ecto.Changeset.change(response_metadata: attempt.response_metadata) |> Repo.update!()
+    assert restored_attempt.response_metadata == attempt.response_metadata
+    assert ClientRetry.mailbox_check(Repo.reload!(turn), Repo.reload!(request), restored_attempt, options.native_client_retry_witness, nil, :same_session).stage == :verified
+    changed_epoch = %{options.native_client_retry_witness | auth_epoch: setup.api_key.runtime_revocation_epoch + 1}
+    assert_dead_mailbox_refused!(fixture, %{options | native_client_retry_witness: changed_epoch}, :authorization)
+    assert_dead_mailbox_refused!(fixture, %{options | codex_session: insert_session!(setup)}, :session)
+
+    assert {:ok, %{request: successor, client_resend: %{predecessor_shape: :mailbox_continuation}}} = Accounting.claim_websocket_turn(setup.auth, setup.model, options)
+    assert Repo.get_by!(RequestClientRetryLink, predecessor_request_id: request.id).successor_request_id == successor.id
+    assert {:error, %{code: :duplicate_request}} = Accounting.claim_websocket_turn(setup.auth, setup.model, options)
+    assert_recovered!(request, attempt, turn)
+    assert ledger_kinds(request.id) == ["release", "reservation", "settlement"]
+  end
+
+  defp assert_dead_mailbox_refused!(fixture, options, stage) do
+    assert {:error, %{code: :duplicate_request, mailbox_check: ^stage}} = Accounting.claim_websocket_turn(fixture.setup.auth, fixture.setup.model, options)
+    assert Repo.aggregate(from(link in RequestClientRetryLink, where: link.predecessor_request_id == ^fixture.request.id), :count) == 0
+    assert Repo.aggregate(from(request in Request, where: request.pool_id == ^fixture.setup.pool.id), :count) == 1
+  end
+
+  defp dead_mailbox_fixture! do
+    fixture = active_dead_execution_fixture!()
+    semantic = fixture.turn.semantic_turn_digest
+    output = %{"type" => "reasoning", "id" => "rs_dead_mailbox", "summary" => [], "encrypted_content" => "synthetic dead mailbox reasoning"}
+    mail = %{"type" => "agent_message", "author" => "/root/worker", "recipient" => "/root", "content" => [%{"type" => "input_text", "text" => "synthetic update"}]}
+    payload = %{"model" => fixture.setup.model.exposed_model_id, "input" => [%{"type" => "message", "role" => "user", "content" => "synthetic question"}], "client_metadata" => %{"x-codex-turn-metadata" => CodexPooler.JSON.encode!(%{"request_kind" => "turn", "agent_name" => "/root"})}}
+    {:ok, digest} = WebsocketTurnIdentity.replay_claim_digest(semantic, payload)
+    request = fixture.request |> Ecto.Changeset.change(native_client_retry_digest: digest) |> Repo.update!()
+    turn = fixture.turn |> Ecto.Changeset.change(first_visible_output_at: db_now()) |> Repo.update!()
+    {:ok, output_digest} = WebsocketTurnIdentity.completed_item_digest(output)
+    receipt = DeliveryReceipt.build(%{outcome: "aborted", terminal_class: nil, highest_frame_class: "item_done", frames_after_visible: 1, completed_items: 1, completed_item_digests: [output_digest]})
+    :ok = DeliveryReceipt.persist(fixture.attempt.id, receipt)
+    CodexPooler.ExecutionProofSupport.publish_terminal!(fixture.attempt)
+    candidate = Map.update!(payload, "input", &(&1 ++ [output, mail]))
+    {:ok, current_digest} = WebsocketTurnIdentity.replay_claim_digest(semantic, candidate)
+    witness = ClientRetry.original_witness!(current_digest, fixture.setup.api_key.runtime_revocation_epoch) |> NativeMailboxContinuation.attach(semantic, candidate, RequestOptions.build(%{}, @endpoint, %{}))
+    assert witness.mailbox != []
+    options = %{endpoint: @endpoint, correlation_id: request.correlation_id, codex_session: fixture.session, semantic_turn_digest: semantic, native_client_retry_witness: witness}
+    Map.merge(fixture, %{request: request, turn: turn, options: options})
+  end
 
   test "a recovered successor can die and be retried once again after session rotation" do
     fixture = active_dead_execution_fixture!()
@@ -374,6 +433,114 @@ defmodule CodexPooler.Accounting.DeadExecutionResendRecoveryTest do
     assert successor.predecessor_request_id == fixture.request.id
     assert ClientRetry.reserved_successor_claim?(successor.correlation_id)
   end
+
+  for {code, status} <- [{"owner_crashed", 502}, {"owner_unavailable", 503}], turn_status <- ["interrupted", "failed"] do
+    @tag :proven_owner_response_task
+    test "proven #{code} response-task failure permits one successor with #{turn_status} turn" do
+      fixture = response_task_owner_loss_fixture!(unquote(code), unquote(status), unquote(turn_status))
+      input = retry_input(fixture)
+      assert {:error, :terminal_predecessor} = owner_loss_preflight(fixture, input)
+      CodexPooler.ExecutionProofSupport.publish_terminal!(fixture.attempt)
+      assert ExecutionTerminalProofs.terminal?(fixture.attempt)
+      assert {:ok, %{client_retry_predecessor_request_id: predecessor_id}} = owner_loss_preflight(fixture, input)
+      assert predecessor_id == fixture.request.id
+
+      assert {:ok, %ClientRetry.SuccessorClaim{} = successor} =
+               Accounting.claim_client_retry_successor(
+                 fixture.setup.auth,
+                 fixture.setup.model,
+                 %{"model" => fixture.setup.model.exposed_model_id, "input" => []},
+                 Map.merge(input, %{
+                   codex_session: fixture.session,
+                   owner_idle_validated?: true,
+                   owner_lease_token: fixture.session.owner_lease_token,
+                   owner_instance_id: fixture.session.owner_instance_id
+                 })
+               )
+
+      assert successor.predecessor_request_id == fixture.request.id
+      assert ClientRetry.reserved_successor_claim?(successor.correlation_id)
+      assert Repo.aggregate(Ecto.Query.from(l in RequestClientRetryLink, where: l.predecessor_request_id == ^fixture.request.id), :count) == 1
+      assert {:error, _refusal} = owner_loss_preflight(fixture, input)
+      assert Repo.reload!(fixture.request).usage_status == "usage_unknown"
+      assert Repo.reload!(fixture.turn).status == unquote(turn_status)
+    end
+  end
+
+  for {code, status} <- [{"owner_crashed", 502}, {"owner_unavailable", 503}], control <- [:wrong_boot, :wrong_generation, :wrong_epoch, :wrong_witness, :foreign_key, :foreign_pool, :known_usage] do
+    @tag :proven_owner_response_task
+    test "canonical #{code} response-task failure rejects #{control}" do
+      fixture = response_task_owner_loss_fixture!(unquote(code), unquote(status), "interrupted", unquote(control))
+      CodexPooler.ExecutionProofSupport.publish_terminal!(fixture.attempt)
+      input = retry_input(fixture)
+      {fixture, input} = owner_loss_control(fixture, input, unquote(control))
+      assert {:error, _refusal} = owner_loss_preflight(fixture, input)
+      assert Repo.aggregate(Ecto.Query.from(l in RequestClientRetryLink, where: l.predecessor_request_id == ^fixture.request.id), :count) == 0
+    end
+  end
+
+  @tag :proven_owner_response_task
+  test "a terminal execution proof does not make an arbitrary interrupted failure retryable" do
+    fixture = active_dead_execution_fixture!()
+    assert {:ok, _settled} = AttemptSettlement.finalize_partial_stream_failure(fixture.request, fixture.attempt, %{status: "usage_unknown"}, %{response_status_code: 502, last_error_code: "other_owner_failure"})
+    assert Repo.reload!(fixture.turn).status == "failed"
+    fixture.turn |> Ecto.Changeset.change(status: "interrupted") |> Repo.update!()
+    CodexPooler.ExecutionProofSupport.publish_terminal!(fixture.attempt)
+    assert {:error, :terminal_predecessor} = owner_loss_preflight(fixture, retry_input(fixture))
+  end
+
+  @tag :proven_owner_response_task
+  test "a delivered measured success keeps its distinct identical-resend authority and recorded charge" do
+    fixture = active_dead_execution_fixture!()
+    assert :ok = SessionContinuity.mark_codex_turn_visible(fixture.request, fixture.attempt)
+    receipt = DeliveryReceipt.build(%{outcome: "delivered", terminal_class: "response.completed", highest_frame_class: "terminal", frames_after_visible: 1})
+    assert :ok = DeliveryReceipt.persist(fixture.attempt.id, receipt)
+    assert {:ok, _settled} = AttemptSettlement.finalize_success(fixture.request, fixture.attempt, %{status: "usage_known", input_tokens: 2, output_tokens: 1, total_tokens: 3}, %{})
+    CodexPooler.ExecutionProofSupport.publish_terminal!(fixture.attempt)
+    refute ClientRetry.verified_owner_crash?(Repo.reload!(fixture.turn), Repo.reload!(fixture.request), Repo.reload!(fixture.attempt))
+    assert {:ok, %{client_retry_predecessor_request_id: predecessor_id}} = owner_loss_preflight(fixture, retry_input(fixture))
+    assert predecessor_id == fixture.request.id
+    assert Repo.reload!(fixture.turn).status == "succeeded"
+    assert Repo.reload!(fixture.turn).first_visible_output_at != nil
+    assert Repo.reload!(fixture.attempt).response_metadata["downstream_delivery"] == receipt
+    assert [%LedgerEntry{total_tokens: 3}] = Repo.all(Ecto.Query.from(e in LedgerEntry, where: e.request_id == ^fixture.request.id and e.entry_kind == "settlement" and e.amount_status == "recorded"))
+  end
+
+  defp response_task_owner_loss_fixture!(code, status, turn_status, control \\ :none) do
+    fixture = active_dead_execution_fixture!()
+    usage = if control == :known_usage, do: %{status: "usage_known", input_tokens: 2, output_tokens: 1, total_tokens: 3}, else: %{status: "usage_unknown"}
+    assert {:ok, _settled} = AttemptSettlement.finalize_partial_stream_failure(fixture.request, fixture.attempt, usage, %{response_status_code: status, last_error_code: code})
+    assert Repo.reload!(fixture.turn).status == "interrupted"
+    turn = if turn_status == "failed", do: fixture.turn |> Ecto.Changeset.change(status: "failed") |> Repo.update!(), else: Repo.reload!(fixture.turn)
+    %{fixture | request: Repo.reload!(fixture.request), attempt: Repo.reload!(fixture.attempt), turn: turn}
+  end
+
+  defp owner_loss_preflight(fixture, input), do: Accounting.client_retry_preflight_snapshot(fixture.session, fixture.setup.api_key, fixture.setup.model, input)
+
+  defp owner_loss_control(fixture, input, :wrong_boot) do
+    fixture.attempt |> Ecto.Changeset.change(owner_instance_boot_id: "other-test-boot") |> Repo.update!()
+    {fixture, input}
+  end
+
+  defp owner_loss_control(fixture, input, :wrong_generation) do
+    fixture.attempt |> Ecto.Changeset.change(replay_generation: 1) |> Repo.update!()
+    {fixture, input}
+  end
+
+  defp owner_loss_control(fixture, input, :wrong_epoch), do: {fixture, Map.update!(input, :runtime_revocation_epoch, &(&1 + 1))}
+  defp owner_loss_control(fixture, input, :wrong_witness), do: {fixture, %{input | replay_claim_digest: :crypto.strong_rand_bytes(32)}}
+
+  defp owner_loss_control(fixture, input, :foreign_key) do
+    %{api_key: key} = CodexPooler.PoolerFixtures.active_api_key_fixture(fixture.setup.pool)
+    {%{fixture | setup: %{fixture.setup | api_key: key}}, input}
+  end
+
+  defp owner_loss_control(fixture, input, :foreign_pool) do
+    foreign = accounting_setup()
+    {%{fixture | setup: %{fixture.setup | api_key: foreign.api_key, model: foreign.model}}, input}
+  end
+
+  defp owner_loss_control(fixture, input, _control), do: {fixture, input}
 
   defp create_dead_attempt!(setup, request) do
     parent = self()

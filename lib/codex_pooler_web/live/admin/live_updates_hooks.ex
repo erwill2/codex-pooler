@@ -16,7 +16,7 @@ defmodule CodexPoolerWeb.Admin.LiveUpdatesHooks do
   resume — a full set of mount queries per tab, which is the stampede rather
   than a way to avoid it.
 
-  Two things a caller still owns, because no hook can know them:
+  Three things a caller still owns, because no hook can know them:
 
     * a debounce already in flight when the operator pauses. Pages guard their
       own reload with `paused?/1` and call `hold/1`, or the list moves up to one
@@ -25,6 +25,10 @@ defmodule CodexPoolerWeb.Admin.LiveUpdatesHooks do
       coalesces onto a reference that will never send again.
     * a refresh that is not driven by a Pool event — a fallback timer, or
       another domain's events. Those pass this gate untouched.
+    * an asynchronous read already started before pause, including its error
+      completion and cooldown retry. Pages retain the active and pending
+      request reasons separately: automatic results wait for resume, while
+      explicit navigation, filters, viewport and permission refreshes continue.
 
   Every page that subscribes to Pool events needs a `:live_updates_resumed`
   clause. It arrives when the page held its own reload, and when the gate had to
@@ -32,6 +36,8 @@ defmodule CodexPoolerWeb.Admin.LiveUpdatesHooks do
   itself. A page that receives no Pool events holds nothing and is never sent it,
   so the clause is owed the moment such a page gains a subscription.
   """
+
+  use Gettext, backend: CodexPoolerWeb.Gettext
 
   import Phoenix.Component, only: [assign: 3]
 
@@ -203,14 +209,14 @@ defmodule CodexPoolerWeb.Admin.LiveUpdatesHooks do
              |> assign_openai_status()
              |> Phoenix.LiveView.put_flash(
                :error,
-               "Incidents changed. Review the latest updates before dismissing."
+               gettext("Incidents changed. Review the latest updates before dismissing.")
              )}
 
           {:error, _reason} ->
             {:halt,
              socket
              |> assign_openai_status()
-             |> Phoenix.LiveView.put_flash(:error, "Incidents could not be dismissed. Try again.")}
+             |> Phoenix.LiveView.put_flash(:error, gettext("Incidents could not be dismissed. Try again."))}
         end
 
       _ ->
@@ -322,12 +328,12 @@ defmodule CodexPoolerWeb.Admin.LiveUpdatesHooks do
     Phoenix.LiveView.put_flash(
       socket,
       :info,
-      "Live updates paused. Lists hold still until you resume."
+      gettext("Live updates paused. Lists hold still until you resume.")
     )
   end
 
   defp announce(socket, false) do
-    Phoenix.LiveView.put_flash(socket, :info, "Live updates resumed.")
+    Phoenix.LiveView.put_flash(socket, :info, gettext("Live updates resumed."))
   end
 
   # The event name is owned here, so every shape of it is too: a payload without

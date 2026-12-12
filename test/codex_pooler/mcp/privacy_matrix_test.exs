@@ -79,6 +79,23 @@ defmodule CodexPooler.MCP.PrivacyMatrixTest do
     :source_precision
   ]
 
+  test "operator login timestamps preserve ISO-8601 precision without widening summary values" do
+    timestamp = ~U[2026-10-01 12:00:00.123456Z]
+    expected = "2026-10-01T12:00:00.123456Z"
+
+    for value <- [timestamp, expected] do
+      assert PrivacyMatrix.project!(:operators, %{last_login_at: value, mcp_enabled: false, mcp_key_count: 0}) == %{
+               last_login_at: expected,
+               mcp_enabled: false,
+               mcp_key_count: 0
+             }
+    end
+
+    assert PrivacyMatrix.project!(:operators, %{last_login_at: nil}) == %{}
+    assert PrivacyMatrix.project!(:operators, %{last_login_at: %{count: 1, secret: "omitted"}}) == %{last_login_at: %{count: 1}}
+    assert PrivacyMatrix.project!(:operators, %{last_login_at: ~D[2026-10-01]}) == %{last_login_at: %{}}
+  end
+
   test "matrix enumerates every initial MCP entity family" do
     assert PrivacyMatrix.entity_families() == @entity_families
   end
@@ -334,7 +351,7 @@ defmodule CodexPooler.MCP.PrivacyMatrixTest do
           capacity_basis: :provider_credits,
           qualification: :unverified,
           routing_usable: false,
-          reason_codes: ["provider_credits_disabled", sentinel, "provider_credits_disabled"],
+          reason_codes: ["provider_credits_disabled", sentinel, "provider_credits_disabled", "provider_credit_window_mismatch"],
           scope: %{model: sentinel, transport: sentinel},
           raw_facts: sentinel,
           access_token: sentinel
@@ -343,7 +360,7 @@ defmodule CodexPooler.MCP.PrivacyMatrixTest do
 
       projected = PrivacyMatrix.project!(entity, source)
       assert projected.allow_provider_credits == false
-      assert projected.capacity_decision == %{capacity_basis: "provider_credits", qualification: "unverified", routing_usable: false, reason_codes: ["provider_credits_disabled"], scope: "account"}
+      assert projected.capacity_decision == %{capacity_basis: "provider_credits", qualification: "unverified", routing_usable: false, reason_codes: ["provider_credits_disabled", "provider_credit_window_mismatch"], scope: "account"}
       text_row = Map.update!(projected.capacity_decision, :reason_codes, &Enum.join(&1, ", "))
       text = ReadableText.detail("capacity", text_row, [{:capacity_basis, "basis"}, {:qualification, "qualification"}, {:scope, "scope"}, {:reason_codes, "reasons"}])
       assert text =~ "basis=provider_credits"

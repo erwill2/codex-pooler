@@ -2,10 +2,14 @@ defmodule CodexPooler.Gateway.Transports.Websocket.WebsocketOwnerSession.Persist
   @moduledoc false
 
   alias CodexPooler.Gateway.Payloads.RequestOptions
-  alias CodexPooler.Gateway.Persistence.SessionContinuity
+  alias CodexPooler.Gateway.Persistence.{BridgeOwnerLease, SessionContinuity}
   alias CodexPooler.Gateway.Runtime.Finalization.Interruption
   alias CodexPooler.Gateway.Transports.Websocket.WebsocketOwnerSession.Logger, as: OwnerLogger
   alias CodexPooler.Gateway.Websocket.OwnerCleanup
+  alias CodexPooler.Repo
+
+  @spec compact_delivery_status(OwnerCleanup.t(), pos_integer()) :: :pending | :delivered | :terminal_error | :aborted | :skipped
+  defdelegate compact_delivery_status(witness, timeout_ms), to: Interruption
 
   @spec pending_finalization?(map()) :: boolean()
   def pending_finalization?(state) do
@@ -50,6 +54,43 @@ defmodule CodexPooler.Gateway.Transports.Websocket.WebsocketOwnerSession.Persist
     end)
   end
 
+  @doc "Preserves a release failure for the exact owner drain observer instead of reporting recovery as completion."
+  @spec release_owner_lease_checked(map(), atom(), :idle_expiry | :drain_cut | nil) :: :ok | {:error, term()}
+  def release_owner_lease_checked(state, reason, cause) do
+    result = if reason == :stale_owner or not uuid?(state.codex_session_id), do: :ok, else: release_current_owner_lease(state, reason, cause)
+
+    case result do
+      :ok ->
+        :ok
+
+      {:error, stale} when stale in [:stale_owner_cleanup, :taken_over_owner_cleanup, :superseded_owner_cleanup] ->
+        checked_stale_release(state, reason, stale)
+
+      {:error, failure} ->
+        checked_release_failure(state, reason, failure)
+
+      _unexpected ->
+        checked_release_failure(state, reason, :unexpected_release_result)
+    end
+  rescue
+    exception -> checked_release_failure(state, reason, exception)
+  catch
+    _kind, failure -> checked_release_failure(state, reason, failure)
+  end
+
+  defp checked_stale_release(state, reason, stale) do
+    case Repo.get_by(BridgeOwnerLease, codex_session_id: state.codex_session_id, lease_token: state.owner_lease_token) do
+      %BridgeOwnerLease{status: "released"} -> :ok
+      _unreleased -> checked_release_failure(state, reason, stale)
+    end
+  end
+
+  defp checked_release_failure(state, reason, failure) do
+    OwnerLogger.owner_exit_persistence_failure(:release_owner_lease, state, reason, failure)
+    recover_owner_lifecycle_leftovers(state, reason)
+    {:error, failure}
+  end
+
   defp release_current_owner_lease(state, reason, cause) do
     state = OwnerCleanup.resolve_owner_state(state)
 
@@ -87,6 +128,21 @@ defmodule CodexPooler.Gateway.Transports.Websocket.WebsocketOwnerSession.Persist
     exception -> persist_interruption_failure(state, reason, exception)
   catch
     _kind, failure -> persist_interruption_failure(state, reason, failure)
+  end
+
+  @doc "Runs the original owner interruption in an independently registered receipt worker."
+  @spec interrupt_owner_receipt(OwnerCleanup.t(), atom(), function()) :: :ok | {:error, term()}
+  def interrupt_owner_receipt(%OwnerCleanup{} = witness, reason, callback) do
+    opts = owner_interrupt_options(reason, witness.owner_lease_token, witness)
+
+    case callback.(witness.session_id, opts) do
+      {:error, failure} -> {:error, failure}
+      _result -> :ok
+    end
+  rescue
+    exception -> {:error, exception}
+  catch
+    _kind, failure -> {:error, failure}
   end
 
   defp persist_session_interruption(state, reason) do
@@ -150,10 +206,14 @@ defmodule CodexPooler.Gateway.Transports.Websocket.WebsocketOwnerSession.Persist
   defp interrupt_options(reason, state) do
     witness = OwnerCleanup.from_owner_state(state)
 
+    owner_interrupt_options(reason, state.owner_lease_token, witness)
+  end
+
+  defp owner_interrupt_options(reason, lease_token, witness) do
     %{
       interrupt_reason: Atom.to_string(reason),
       reconnect_window_seconds: 300,
-      websocket_owner_lease_token: state.owner_lease_token
+      websocket_owner_lease_token: lease_token
     }
     |> RequestOptions.for_websocket()
     |> OwnerCleanup.put_options(witness)

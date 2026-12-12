@@ -2,10 +2,12 @@
    https://tailwindcss.com/docs/configuration */
 
 @import "tailwindcss" source(none);
+@import "./admin_jobs.css";
 @source "../css";
 @source "../js";
 @source "../../config";
 @source "../../lib/codex_pooler_web";
+@source "../../lib/codex_pooler/accounting/client_identity.ex";
 @source "../../dev_support/codex_pooler_web";
 
 /* Selected satin plan material. Semantic status chips keep their own styling. */
@@ -530,7 +532,7 @@
 }
 
 @theme {
-  --font-sans: "Roboto Condensed", ui-sans-serif, system-ui, sans-serif;
+  --font-sans: "Roboto Condensed", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans SC", ui-sans-serif, system-ui, sans-serif;
 }
 
 :root,
@@ -570,7 +572,7 @@
 }
 
 body {
-  font-family: "Roboto Condensed", ui-sans-serif, system-ui, sans-serif;
+  font-family: var(--font-sans);
 }
 
 /* The upstream inventory changes column count with the page frame, while each
@@ -669,49 +671,6 @@ body {
   border-left-color: var(--color-error);
 }
 
-/* Status tick. A record table opts in with .admin-status-tick and each row
-   declares its tone with data-tone; the tone is painted once, as a rounded 4px
-   bar set inside the row's leading padding, and is never the only channel —
-   the row still names its state in text. Shared by the jobs explorer and the
-   request-log table. */
-.admin-status-tick thead > tr > th:first-child,
-.admin-status-tick tbody > tr > td:first-child {
-  padding-left: 1.625rem;
-}
-
-.admin-status-tick tbody > tr > td:first-child {
-  position: relative;
-}
-
-.admin-status-tick tbody > tr > td:first-child::before {
-  content: "";
-  position: absolute;
-  top: 0.3125rem;
-  bottom: 0.3125rem;
-  left: 0.75rem;
-  width: 4px;
-  /* Pill, written the way the other pills in this file are. On a 4px bar the
-     browser clamps this to a 2px radius, so the shape is unchanged. */
-  border-radius: 999px;
-  background: var(--admin-status-tick, var(--color-base-300));
-}
-
-.admin-status-tick tbody > tr[data-tone="success"] {
-  --admin-status-tick: var(--color-success);
-}
-
-.admin-status-tick tbody > tr[data-tone="warning"] {
-  --admin-status-tick: var(--color-warning);
-}
-
-.admin-status-tick tbody > tr[data-tone="error"] {
-  --admin-status-tick: var(--color-error);
-}
-
-.admin-status-tick tbody > tr[data-tone="info"] {
-  --admin-status-tick: var(--color-info);
-}
-
 /* Ledger table. One markup tree for every width: an ordinary admin table from
    lg up, and below it the same rows reflow into two-column ledger entries with
    the column header left to assistive tech. Cell placement stays in the
@@ -739,7 +698,7 @@ body {
 
   .admin-ledger-table > tbody > tr {
     display: grid;
-    grid-template-columns: 0.625rem minmax(0, 1fr) auto;
+    grid-template-columns: minmax(0, 1fr) auto;
     align-items: start;
     column-gap: 0.625rem;
     padding: 0.5rem 0.75rem;
@@ -754,26 +713,6 @@ body {
   .admin-ledger-table.table > tbody > tr > td {
     padding: 0;
     border: 0;
-  }
-
-  .admin-status-tick.admin-ledger-table > tbody > tr::before {
-    content: "";
-    grid-column: 1;
-    grid-row: 1 / 3;
-    align-self: stretch;
-    width: 4px;
-    margin-top: 2px;
-    /* Same 4px pill as the table tick above; clamped identically. */
-    border-radius: 999px;
-    background: var(--admin-status-tick, var(--color-base-300));
-  }
-
-  .admin-status-tick.admin-ledger-table > tbody > tr > td:first-child {
-    padding-left: 0;
-  }
-
-  .admin-status-tick.admin-ledger-table > tbody > tr > td:first-child::before {
-    content: none;
   }
 }
 
@@ -811,7 +750,7 @@ body {
      figures track is therefore fixed: it is what makes a column of entries
      read as a column. */
   .admin-ledger-table[data-ledger-dense] > tbody > tr {
-    grid-template-columns: 0.625rem minmax(0, 1fr) minmax(0, 1fr) 4.5rem;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) 4.5rem;
   }
 }
 
@@ -1388,7 +1327,7 @@ body {
    sweep on top, the stripes underneath (kept static by the second position
    layer in the admin-progress-shine keyframes). */
 .admin-token-burn-active
-.admin-live-progress.progress-striped::-webkit-progress-value {
+  .admin-live-progress.progress-striped::-webkit-progress-value {
   background-image:
     linear-gradient(
       105deg,
@@ -1441,42 +1380,35 @@ body {
 }
 
 .admin-apex-bar-chart .apexcharts-tooltip {
-  border-color: color-mix(
-    in oklab,
-    var(--color-base-content) 16%,
-    transparent
-  ) !important;
-  background: var(--color-base-100) !important;
-  color: var(--color-base-content) !important;
-  padding: 0.45rem 0.55rem !important;
-  border-radius: var(--radius-field) !important;
-  box-shadow: 0 10px 30px rgb(0 0 0 / 0.18) !important;
+  border-color: color-mix(in oklab, var(--color-base-content) 16%, transparent);
+  background: var(--color-base-100);
+  color: var(--color-base-content);
+  padding: 0.45rem 0.55rem;
+  border-radius: var(--radius-field);
+  box-shadow: 0 10px 30px rgb(0 0 0 / 0.18);
 }
 
+/* ApexCharts writes native title/text typography inline; those font overrides need priority. */
 .admin-apex-bar-chart .apexcharts-tooltip-title {
-  margin: 0 0 0.35rem !important;
-  border-bottom: 0 !important;
-  background: transparent !important;
-  padding: 0 !important;
-  color: color-mix(
-    in oklab,
-    var(--color-base-content) 62%,
-    transparent
-  ) !important;
+  margin: 0 0 0.35rem;
+  border-bottom: 0;
+  background: transparent;
+  padding: 0;
+  color: color-mix(in oklab, var(--color-base-content) 62%, transparent);
   font-family: inherit !important;
   font-size: 0.7rem !important;
-  font-weight: 600 !important;
+  font-weight: 600;
 }
 
-.admin-apex-bar-chart .apexcharts-tooltip-series-group {
-  gap: 0.45rem !important;
-  padding: 0.12rem 0 !important;
+.admin-apex-bar-chart .apexcharts-tooltip .apexcharts-tooltip-series-group {
+  gap: 0.45rem;
+  padding: 0.12rem 0;
 }
 
 .admin-apex-bar-chart .apexcharts-tooltip-marker {
-  width: 0.5rem !important;
-  height: 0.5rem !important;
-  margin-right: 0 !important;
+  width: 0.5rem;
+  height: 0.5rem;
+  margin-right: 0;
 }
 
 .admin-apex-bar-chart .apexcharts-tooltip-text {
@@ -1485,20 +1417,16 @@ body {
 }
 
 .admin-apex-bar-chart .apexcharts-tooltip-y-group {
-  padding: 0 !important;
+  padding: 0;
 }
 
 .admin-apex-bar-chart .apexcharts-tooltip-text-y-label {
-  color: color-mix(
-    in oklab,
-    var(--color-base-content) 72%,
-    transparent
-  ) !important;
+  color: color-mix(in oklab, var(--color-base-content) 72%, transparent);
 }
 
 .admin-apex-bar-chart .apexcharts-tooltip-text-y-value {
-  color: var(--color-base-content) !important;
-  font-weight: 700 !important;
+  color: var(--color-base-content);
+  font-weight: 700;
 }
 
 @media (width < 48rem) {
@@ -1638,7 +1566,7 @@ body {
 @media (width < 64rem) {
   .admin-request-explorer.admin-ledger-table > tbody > tr {
     height: auto;
-    grid-template-columns: minmax(0, 1fr) 4.5rem;
+    grid-template-columns: minmax(0, 1fr) 7.5rem;
     row-gap: 0.5rem;
     padding: 0.75rem;
   }
@@ -1650,7 +1578,7 @@ body {
 
 @media (40rem <= width < 64rem) {
   .admin-request-explorer.admin-ledger-table[data-ledger-dense] > tbody > tr {
-    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) 5.5rem;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) 7.5rem;
   }
 }
 
@@ -1679,17 +1607,17 @@ body {
 }
 
 .btn.btn-primary:is(:hover, :focus-visible):not(:disabled, [disabled]) {
-  border-color: var(--codex-primary-border) !important;
-  background-color: var(--codex-primary-hover) !important;
-  color: var(--color-primary-content) !important;
+  border-color: var(--codex-primary-border);
+  background-color: var(--codex-primary-hover);
+  color: var(--color-primary-content);
   outline: 2px solid color-mix(in oklab, var(--color-primary) 35%, transparent);
   outline-offset: 2px;
 }
 
 .btn.btn-primary:active:not(:disabled, [disabled]) {
-  border-color: var(--codex-primary-active) !important;
-  background-color: var(--codex-primary-active) !important;
-  color: var(--color-primary-content) !important;
+  border-color: var(--codex-primary-active);
+  background-color: var(--codex-primary-active);
+  color: var(--color-primary-content);
 }
 
 .btn.btn-primary:disabled,
@@ -1704,13 +1632,15 @@ body {
 
 .codex-otp-groups {
   display: flex;
+  min-width: 0;
   align-items: center;
   justify-content: center;
-  gap: 0.625rem;
+  gap: clamp(0.25rem, 2vw, 0.625rem);
 }
 
 .codex-otp-group {
   display: inline-flex;
+  min-width: 0;
   align-items: center;
   filter: drop-shadow(0 1px 0 rgb(0 0 0 / 0.04));
 }
@@ -1718,6 +1648,7 @@ body {
 .codex-otp-slot {
   position: relative;
   z-index: 0;
+  min-width: 0;
   width: 2.75rem;
   height: 2.75rem;
   margin-left: -1px;
@@ -1775,6 +1706,7 @@ body {
 }
 
 .codex-otp-separator {
+  flex-shrink: 0;
   width: 0.875rem;
   height: 1px;
   border-radius: 999px;
@@ -2140,7 +2072,7 @@ body {
 }
 
 .observatory-metadata-chip {
-  font-size: var(--observatory-type-fact-label-size) !important;
+  @apply text-xs;
 }
 
 .observatory-kpi {
@@ -2192,10 +2124,9 @@ body {
 }
 
 .observatory-kpi-detail {
-  @apply leading-5;
+  @apply text-xs leading-5;
 
-  color: color-mix(in oklab, var(--color-base-content) 55%, transparent);
-  font-size: var(--observatory-type-fine-size);
+  color: color-mix(in oklab, var(--color-base-content) 70%, transparent);
 }
 
 .observatory-trend {
@@ -2221,12 +2152,83 @@ body {
   background: color-mix(in oklab, var(--color-base-200) 35%, transparent);
 }
 
+@media (width > 40rem) {
+  #observatory-outcomes-scroll {
+    overflow: visible;
+  }
+
+  #observatory-outcomes-table thead {
+    position: sticky;
+    top: var(--observatory-toolbar-height, 3rem);
+    z-index: 20;
+    background: var(--color-base-100);
+    box-shadow: 0 1px 0 var(--color-base-300);
+  }
+}
+
 #observatory-outcomes-table tbody tr:nth-child(odd) {
   background: color-mix(in oklab, var(--color-base-200) 40%, transparent);
 }
 
 .observatory-metric {
-  font-size: var(--observatory-type-fine-compact-size);
+  @apply text-xs;
+}
+
+@media (width < 64rem) {
+  #observatory-outcomes-table .observatory-outcome-client {
+    display: none;
+  }
+}
+
+@media (40rem < width < 64rem) {
+  #observatory-outcomes-table {
+    width: 100%;
+    min-width: 0;
+    table-layout: fixed;
+  }
+
+  #observatory-outcomes-table th,
+  #observatory-outcomes-table td {
+    @apply px-1;
+  }
+
+  #observatory-outcomes-table .observatory-outcome-time {
+    width: 16%;
+  }
+
+  #observatory-outcomes-table .observatory-outcome-model {
+    width: 34%;
+  }
+
+  #observatory-outcomes-table .observatory-outcome-endpoint {
+    width: 12%;
+  }
+
+  #observatory-outcomes-table .observatory-outcome-status {
+    width: 6%;
+  }
+
+  #observatory-outcomes-table .observatory-outcome-tokens-column {
+    width: 22%;
+  }
+
+  #observatory-outcomes-table .observatory-outcome-cost {
+    width: 10%;
+  }
+
+  #observatory-outcomes-table .observatory-outcome-status-chip {
+    padding: 0;
+    border: 0;
+    background: transparent;
+  }
+
+  .observatory-outcome-status-icon {
+    display: inline-block;
+  }
+
+  .observatory-outcome-status-label {
+    @apply sr-only;
+  }
 }
 
 /* Below the content-width breakpoint the outcomes ledger reflows from a wide
@@ -2264,11 +2266,14 @@ body {
 
   #observatory-outcomes-table tbody td::before,
   #observatory-outcomes-table tbody th[scope="row"]::before {
-    @apply font-semibold uppercase text-base-content/45;
+    @apply text-xs font-semibold uppercase text-base-content/70;
 
     content: attr(data-label);
-    font-size: var(--observatory-type-fact-label-size);
     letter-spacing: var(--observatory-type-fact-label-tracking);
+  }
+
+  .observatory-outcome-tokens {
+    @apply flex-wrap;
   }
 }
 
@@ -2329,8 +2334,9 @@ body {
    re-render while editing) and the saved-reset dialog behave identically
    and instantly. */
 #saved-reset-policy-form:has(
-  #saved-reset-policy-auto-redeem-enabled:not(:checked)
-) [data-role="saved-reset-policy-tunables"] {
+    #saved-reset-policy-auto-redeem-enabled:not(:checked)
+  )
+  [data-role="saved-reset-policy-tunables"] {
   opacity: 0.55;
 }
 
@@ -2421,7 +2427,7 @@ body {
    actually blocks the submit; this only stops the button from lying about it.
    `:placeholder-shown` is exactly "the operator has typed nothing". */
 #oauth-link-dialog:has(#oauth-link-callback-url:placeholder-shown)
-#oauth-link-submit-callback,
+  #oauth-link-submit-callback,
 #oauth-relink-dialog:has(#oauth-relink-callback-url:placeholder-shown)
   #oauth-relink-submit-callback {
   pointer-events: none;
@@ -2898,7 +2904,7 @@ body {
    reject. The field id carries a form version, so the selector goes through the
    form: it holds exactly one text input. */
 #api-key-delete-dialog:has(#api-key-delete-form input[type="text"]:invalid)
-#api-key-delete-submit,
+  #api-key-delete-submit,
 #pool-delete-dialog:has(#pool-delete-form input[type="text"]:invalid)
   #pool-delete-submit,
 #delete-upstream-account-dialog:has(
@@ -2966,4 +2972,24 @@ body {
       transition-duration: 0s;
     }
   }
+}
+
+/* Native routing radios select their explanation without submitting the form. */
+.pool-routing-profile {
+  display: none;
+}
+
+.pool-routing-profiles:has(.strategy-radio[value="bridge_ring"]:checked)
+  [data-routing-profile="bridge_ring"],
+.pool-routing-profiles:has(
+    .strategy-radio[value="deterministic_rotation"]:checked
+  )
+  [data-routing-profile="deterministic_rotation"],
+.pool-routing-profiles:has(
+    .strategy-radio[value="least_recent_success"]:checked
+  )
+  [data-routing-profile="least_recent_success"],
+.pool-routing-profiles:has(.strategy-radio[value="quota_first"]:checked)
+  [data-routing-profile="quota_first"] {
+  display: grid;
 }

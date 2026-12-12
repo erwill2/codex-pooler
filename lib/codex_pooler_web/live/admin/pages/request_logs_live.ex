@@ -54,7 +54,7 @@ defmodule CodexPoolerWeb.Admin.RequestLogsLive do
     {:ok,
      socket
      |> assign(
-       page_title: "Request logs",
+       page_title: gettext("Request logs"),
        pools: [],
        selected_pool: nil,
        request_logs: empty_request_logs(),
@@ -75,6 +75,8 @@ defmodule CodexPoolerWeb.Admin.RequestLogsLive do
        request_logs_running?: false,
        request_logs_rerun?: false,
        request_logs_preparation: nil,
+       request_logs_table_held?: false,
+       request_log_selection_generation: 0,
        visible_pool_ids: [],
        request_log_filters: %{},
        request_log_snapshot_at: nil,
@@ -88,16 +90,19 @@ defmodule CodexPoolerWeb.Admin.RequestLogsLive do
 
   @impl true
   def handle_params(params, _uri, socket) do
-    # Opening or closing the detail drawer only changes the selection param;
-    # the list, filter options, and counts are unaffected and must not be
-    # rebuilt (each rebuild costs several queries over large tables).
+    # Selection changes load only the detail. Closing a drawer also catches up
+    # a latest table that held automatic changes while the operator read it.
     if socket.assigns[:request_logs_loaded?] &&
          same_list_params?(params, socket.assigns[:current_params]) do
+      closed? = not is_nil(selected_request_id(socket.assigns.current_params)) and is_nil(selected_request_id(params))
+
       {:noreply,
        socket
        |> assign(:current_params, params)
+       |> assign(:request_log_selection_generation, socket.assigns.request_log_selection_generation + 1)
        |> assign_selected_request_log(params)
-       |> maybe_clear_missing_selected_request_log()}
+       |> maybe_clear_missing_selected_request_log()
+       |> maybe_resume_request_log_table(closed?)}
     else
       {:noreply, request_request_logs(socket, params, :filter_patch)}
     end
@@ -205,10 +210,15 @@ defmodule CodexPoolerWeb.Admin.RequestLogsLive do
   def handle_async({:request_logs, generation}, {:ok, result}, socket) do
     socket = assign(socket, :request_logs_running?, false)
 
-    if generation == socket.assigns.request_logs_generation do
-      {:noreply, apply_request_logs_result(socket, result)}
-    else
-      {:noreply, maybe_start_pending_request_logs(socket)}
+    cond do
+      generation != socket.assigns.request_logs_generation ->
+        {:noreply, maybe_start_pending_request_logs(socket)}
+
+      result.preparation.stage == :event_refresh and LiveUpdatesHooks.paused?(socket) ->
+        {:noreply, hold_request_logs_result(socket)}
+
+      true ->
+        {:noreply, apply_request_logs_result(socket, result)}
     end
   end
 
@@ -219,7 +229,7 @@ defmodule CodexPoolerWeb.Admin.RequestLogsLive do
       {:noreply,
        socket
        |> assign(request_logs_loading?: false, request_logs_rerun?: false)
-       |> put_flash(:error, "request logs could not be loaded")}
+       |> put_flash(:error, gettext("request logs could not be loaded"))}
     else
       {:noreply, maybe_start_pending_request_logs(socket)}
     end
@@ -231,6 +241,8 @@ defmodule CodexPoolerWeb.Admin.RequestLogsLive do
     <AdminComponents.admin_shell
       flash={@flash}
       current_scope={@current_scope}
+      locale={@locale}
+      locale_preference={@locale_preference}
       active_nav={:request_logs}
       alert_notification_center={@alert_notification_center}
       openai_status_aggregate={@openai_status_aggregate}
@@ -251,11 +263,11 @@ defmodule CodexPoolerWeb.Admin.RequestLogsLive do
           >
             <AdminComponents.page_header
               id="request-log-page-header"
-              title="Request logs"
-              description="Every request through the gateway: where it routed, how it ended, and what it cost."
+              title={gettext("Request logs")}
+              description={gettext("Every request through the gateway: where it routed, how it ended, and what it cost.")}
             >
               <:actions>
-                <.link id="request-log-model-guide-link" href="https://www.codex-pooler.com/docs/operators/lens/#read-the-request-log-warnings" target="_blank" rel="noopener noreferrer" class="btn btn-ghost btn-sm gap-1.5"><.icon name="hero-question-mark-circle" class="size-4" /><span class="admin-control-label">Model warnings explained</span></.link>
+                <.link id="request-log-model-guide-link" href="https://www.codex-pooler.com/docs/operators/lens/#read-the-request-log-warnings" target="_blank" rel="noopener noreferrer" class="btn btn-ghost btn-sm gap-1.5"><.icon name="hero-question-mark-circle" class="size-4" /><span class="admin-control-label">{gettext("Model warnings explained")}</span></.link>
               </:actions>
             </AdminComponents.page_header>
 
@@ -269,14 +281,14 @@ defmodule CodexPoolerWeb.Admin.RequestLogsLive do
             >
               <PoolFilterComponents.pool_filter_dropdown
                 id="request-log-pool-filter"
-                label="Pool"
+                label={gettext("Pool")}
                 hidden_id="filters_pool_id"
                 selected_value={@filter_values["pool_id"] || ""}
                 options={@pool_filter_options}
               />
               <.request_log_filter_dropdown
                 id="request-log-status-filter"
-                label="Status"
+                label={gettext("Status")}
                 field_name="status"
                 hidden_id="filters_status"
                 role="status-filter"
@@ -288,7 +300,7 @@ defmodule CodexPoolerWeb.Admin.RequestLogsLive do
               />
               <.request_log_filter_dropdown
                 id="request-log-upstream-filter"
-                label="Upstream account"
+                label={gettext("Upstream account")}
                 field_name="upstream_identity_id"
                 hidden_id="filters_upstream_identity_id"
                 role="upstream-filter"
@@ -305,7 +317,7 @@ defmodule CodexPoolerWeb.Admin.RequestLogsLive do
               />
               <.request_log_filter_dropdown
                 id="request-log-model-filter"
-                label="Model"
+                label={gettext("Model")}
                 field_name="model"
                 hidden_id="filters_model"
                 role="model-filter"
@@ -319,12 +331,12 @@ defmodule CodexPoolerWeb.Admin.RequestLogsLive do
                 <.request_id_filter field={@filter_form[:request_id]} />
                 <AdminComponents.cally_date_filter
                   field={@filter_form[:date_from]}
-                  label="Date from"
+                  label={gettext("Date from")}
                   timezone={@datetime_preferences.timezone}
                 />
                 <AdminComponents.cally_date_filter
                   field={@filter_form[:date_to]}
-                  label="Date to"
+                  label={gettext("Date to")}
                   timezone={@datetime_preferences.timezone}
                 />
               </:advanced>
@@ -337,7 +349,7 @@ defmodule CodexPoolerWeb.Admin.RequestLogsLive do
             >
               <.icon name="hero-exclamation-triangle" class="size-5" />
               <div>
-                <p class="font-semibold">Some filters were ignored</p>
+                <p class="font-semibold">{gettext("Some filters were ignored")}</p>
                 <ul class="mt-1 list-disc space-y-1 pl-5 text-sm">
                   <li :for={error <- @filter_errors}>{error.message}</li>
                 </ul>
@@ -380,8 +392,8 @@ defmodule CodexPoolerWeb.Admin.RequestLogsLive do
           name={@field.name}
           type="text"
           value={@value}
-          placeholder="Correlation or row id"
-          aria-label="Request ID"
+          placeholder={gettext("Correlation or row id")}
+          aria-label={gettext("Request ID")}
           class="min-w-0 grow text-xs font-normal"
         />
         <button
@@ -392,8 +404,8 @@ defmodule CodexPoolerWeb.Admin.RequestLogsLive do
             @value == "" && "hidden"
           ]}
           phx-click="clear_request_id_filter"
-          aria-label="Clear request id filter"
-          title="Clear request id filter"
+          aria-label={gettext("Clear request id filter")}
+          title={gettext("Clear request id filter")}
         >
           <.icon name="hero-x-mark" class="size-4" />
         </button>
@@ -435,8 +447,7 @@ defmodule CodexPoolerWeb.Admin.RequestLogsLive do
     {filters, form_values, filter_errors} =
       RequestLogFilterForm.parse_filters(params, selected_pool, visible_upstream_identity_ids, socket.assigns.datetime_preferences.timezone)
 
-    {_page, page_error} = LogPagination.parse_page(params)
-    filter_errors = Enum.reject([pool_error, page_error | filter_errors], &is_nil/1)
+    filter_errors = Enum.reject([pool_error | filter_errors], &is_nil/1)
     visible_pool_ids = pool_ids(pools)
     snapshot_at = snapshot_at(params)
 
@@ -452,6 +463,7 @@ defmodule CodexPoolerWeb.Admin.RequestLogsLive do
       current_pin_at: socket.assigns.request_log_pin_at,
       scope: socket.assigns.current_scope,
       selected_request_id: selected_request_id(params),
+      selection_generation: socket.assigns.request_log_selection_generation,
       started_at: System.monotonic_time()
     }
 
@@ -481,6 +493,13 @@ defmodule CodexPoolerWeb.Admin.RequestLogsLive do
     |> maybe_start_request_logs(generation)
   end
 
+  # Until an initial or navigation load finishes, the rendered rows are empty
+  # or still belong to the previous URL. A refresh must finish loading the
+  # requested window before it can preserve a pinned page.
+  defp request_request_logs_refresh(%{assigns: %{request_logs_loading?: true, request_logs_preparation: %{stage: stage}, current_params: params}} = socket) when stage in [:initial_load, :filter_patch] do
+    request_request_logs(socket, params, stage)
+  end
+
   defp request_request_logs_refresh(socket) do
     preparation = %{
       selected_pool: socket.assigns.selected_pool,
@@ -494,6 +513,7 @@ defmodule CodexPoolerWeb.Admin.RequestLogsLive do
       current_pin_at: socket.assigns.request_log_pin_at,
       scope: socket.assigns.current_scope,
       selected_request_id: selected_request_id(socket.assigns.current_params),
+      selection_generation: socket.assigns.request_log_selection_generation,
       started_at: System.monotonic_time()
     }
 
@@ -512,29 +532,40 @@ defmodule CodexPoolerWeb.Admin.RequestLogsLive do
   defp maybe_start_request_logs(socket, generation) do
     if connected?(socket) and not socket.assigns.request_logs_running? do
       preparation = socket.assigns.request_logs_preparation
+      locale = Gettext.get_locale()
 
       socket
       |> assign(request_logs_running?: true, request_logs_rerun?: false)
-      |> start_async({:request_logs, generation}, fn ->
-        build_request_logs_result(preparation)
-      end)
+      |> start_async({:request_logs, generation}, fn -> build_request_logs_result_in_locale(preparation, locale) end)
     else
       assign(socket, :request_logs_rerun?, connected?(socket))
     end
   end
 
+  defp build_request_logs_result_in_locale(preparation, locale) do
+    Gettext.with_locale(locale, fn -> build_request_logs_result(preparation) end)
+  end
+
   defp maybe_start_pending_request_logs(socket) do
-    if socket.assigns.request_logs_rerun? do
-      maybe_start_request_logs(socket, socket.assigns.request_logs_generation)
-    else
-      socket
+    cond do
+      not socket.assigns.request_logs_rerun? ->
+        socket
+
+      socket.assigns.request_logs_preparation.stage == :event_refresh and LiveUpdatesHooks.paused?(socket) ->
+        hold_request_logs_result(socket)
+
+      true ->
+        maybe_start_request_logs(socket, socket.assigns.request_logs_generation)
     end
   end
 
   defp build_request_logs_result(preparation) do
     request_logs =
       case preparation do
-        %{stage: :event_refresh, snapshot_at: %DateTime{}} ->
+        %{stage: :event_refresh, snapshot_at: {%DateTime{}, _request_id}} ->
+          preparation.current_request_logs
+
+        %{stage: :event_refresh, selected_request_id: request_id} when not is_nil(request_id) ->
           preparation.current_request_logs
 
         _preparation ->
@@ -547,7 +578,7 @@ defmodule CodexPoolerWeb.Admin.RequestLogsLive do
       end
 
     pin_at =
-      if preparation.stage == :event_refresh and not is_nil(preparation.snapshot_at) do
+      if preparation.stage == :event_refresh and (not is_nil(preparation.snapshot_at) or not is_nil(preparation.selected_request_id)) do
         preparation.current_pin_at
       else
         preparation.snapshot_at || newest_cursor(request_logs)
@@ -572,12 +603,16 @@ defmodule CodexPoolerWeb.Admin.RequestLogsLive do
   defp apply_request_logs_result(socket, result) do
     preparation = result.preparation
     current_selected_request_id = selected_request_id(socket.assigns.current_params)
+    table_held? = preparation.stage == :event_refresh and not is_nil(current_selected_request_id)
+    request_logs = if table_held?, do: socket.assigns.request_logs, else: result.request_logs
+    pin_at = if table_held?, do: socket.assigns.request_log_pin_at, else: result.pin_at
 
     socket =
       socket
       |> assign(
-        request_logs: result.request_logs,
-        request_log_pin_at: result.pin_at,
+        request_logs: request_logs,
+        request_log_pin_at: pin_at,
+        request_logs_table_held?: table_held? and is_nil(preparation.snapshot_at),
         request_log_newer_count: result.newer_count.total,
         request_log_newer_count_exact?: result.newer_count.total_exact?,
         model_filter_options: model_filter_options(result.model_filter_models, socket.assigns.filter_values["model"]),
@@ -586,19 +621,37 @@ defmodule CodexPoolerWeb.Admin.RequestLogsLive do
         request_logs_rerun?: false
       )
       |> maybe_assign_async_selected_request_log(
-        preparation.selected_request_id,
-        current_selected_request_id,
+        {preparation.selected_request_id, preparation.selection_generation},
+        {current_selected_request_id, socket.assigns.request_log_selection_generation},
         result.selected_request_log
       )
       |> notify_request_logs_reload(preparation.stage, preparation.started_at)
       |> normalize_request_log_window(
         preparation.params,
-        result.request_logs,
+        request_logs,
         preparation.snapshot_at
       )
 
     if preparation.selected_request_id == current_selected_request_id do
       maybe_clear_missing_selected_request_log(socket)
+    else
+      socket
+    end
+  end
+
+  # A completed automatic read is still subject to the current pause boundary.
+  # Keep only the invalidation; resume reads fresh state instead of replaying data.
+  defp hold_request_logs_result(socket) do
+    socket
+    |> assign(request_logs_loading?: false, request_logs_rerun?: false)
+    |> LiveUpdatesHooks.hold()
+  end
+
+  defp maybe_resume_request_log_table(socket, closed?) do
+    if closed? and socket.assigns.request_logs_table_held? do
+      if LiveUpdatesHooks.paused?(socket),
+        do: LiveUpdatesHooks.hold(socket),
+        else: request_request_logs_refresh(socket)
     else
       socket
     end
@@ -870,6 +923,11 @@ defmodule CodexPoolerWeb.Admin.RequestLogsLive do
   end
 
   defp schedule_request_logs_refresh(socket) do
+    socket =
+      if selected_request_id(socket.assigns.current_params) && is_nil(socket.assigns.request_log_snapshot_at),
+        do: assign(socket, :request_logs_table_held?, true),
+        else: socket
+
     if is_reference(socket.assigns[:request_logs_reload_timer]) do
       socket
     else
@@ -930,7 +988,7 @@ defmodule CodexPoolerWeb.Admin.RequestLogsLive do
       |> List.wrap()
 
     [
-      %{label: "Any model", value: "", icon: "hero-cpu-chip"}
+      %{label: gettext("Any model"), value: "", icon: "hero-cpu-chip"}
       | Enum.map(Enum.uniq(selected_models ++ models), fn model ->
           %{label: model, value: model, icon: "hero-cpu-chip"}
         end)
@@ -959,7 +1017,7 @@ defmodule CodexPoolerWeb.Admin.RequestLogsLive do
   end
 
   defp any_upstream_filter_option do
-    %{label: "Any account", value: "", icon: "hero-cloud-arrow-up"}
+    %{label: gettext("Any account"), value: "", icon: "hero-cloud-arrow-up"}
   end
 
   defp selected_upstream_filter_option(options, upstream_identity_id) do
@@ -968,7 +1026,7 @@ defmodule CodexPoolerWeb.Admin.RequestLogsLive do
 
   defp upstream_account_option(identity) do
     %{
-      label: identity.account_label || identity.chatgpt_account_id || "upstream account",
+      label: identity.account_label || identity.chatgpt_account_id || gettext("upstream account"),
       value: identity.id,
       icon: "hero-cloud-arrow-up"
     }

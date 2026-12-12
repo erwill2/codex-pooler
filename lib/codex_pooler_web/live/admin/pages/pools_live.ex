@@ -28,7 +28,7 @@ defmodule CodexPoolerWeb.Admin.PoolsLive do
     {:ok,
      socket
      |> assign(
-       page_title: "Pools",
+       page_title: gettext("Pools"),
        pools: [],
        can_manage_pools?: false,
        creating_pool: false,
@@ -38,6 +38,7 @@ defmodule CodexPoolerWeb.Admin.PoolsLive do
        delete_form_version: 0,
        create_form: PoolForm.create_form(),
        edit_form: nil,
+       edit_base: nil,
        model_serving_form: nil,
        model_serving_snapshot: nil,
        model_serving_models: [],
@@ -64,6 +65,8 @@ defmodule CodexPoolerWeb.Admin.PoolsLive do
        pool_traffic_loading?: true,
        pool_traffic_running?: false,
        pool_traffic_rerun?: false,
+       pool_traffic_reason: :explicit,
+       pool_traffic_pending_reason: nil,
        pool_traffic_cooldown_timer: nil,
        pool_traffic_cooldown_token: nil
      )
@@ -107,6 +110,18 @@ defmodule CodexPoolerWeb.Admin.PoolsLive do
     {:noreply, socket |> close_create_dialog() |> flush_deferred_pool_traffic_refresh()}
   end
 
+  def handle_event("create_pool", %{"wizard_step" => step, "pool" => attrs}, socket) when is_map(attrs) do
+    with :ok <- ensure_can_manage_pools(socket),
+         true <- socket.assigns.creating_pool do
+      socket = assign(socket, :create_form, PoolForm.create_form(attrs))
+      handle_event("pool_wizard_step", %{"step" => step}, socket)
+    else
+      _ -> {:noreply, socket}
+    end
+  end
+
+  def handle_event("create_pool", %{"wizard_step" => _step}, socket), do: {:noreply, socket}
+
   def handle_event("create_pool", %{"pool" => pool_params}, socket) do
     with :ok <- ensure_can_manage_pools(socket),
          {:ok, _pool} <-
@@ -116,7 +131,7 @@ defmodule CodexPoolerWeb.Admin.PoolsLive do
            ) do
       {:noreply,
        socket
-       |> put_flash(:info, "Pool created")
+       |> put_flash(:info, gettext("Pool created"))
        |> clear_pool_traffic_refresh()
        |> close_create_dialog()
        |> load_structural()
@@ -157,7 +172,7 @@ defmodule CodexPoolerWeb.Admin.PoolsLive do
   def handle_event("edit_pool_models", %{"id" => pool_id}, socket) do
     case find_pool(socket, pool_id) do
       nil ->
-        {:noreply, put_flash(socket, :error, "Pool was not found")}
+        {:noreply, put_flash(socket, :error, gettext("Pool was not found"))}
 
       pool ->
         case ensure_can_operate_pool(socket, pool) do
@@ -167,7 +182,7 @@ defmodule CodexPoolerWeb.Admin.PoolsLive do
              |> close_create_dialog()
              |> assign(:editing_pool, pool)
              |> assign(:pool_editor_mode, :models)
-             |> assign(:edit_form, PoolForm.edit_form(pool))
+             |> assign_stored_edit_form(pool)
              |> assign(:pool_wizard_step, "models")
              |> clear_deleting()
              |> begin_model_serving_load(pool)
@@ -210,6 +225,19 @@ defmodule CodexPoolerWeb.Admin.PoolsLive do
     end
   end
 
+  def handle_event("save_pool", %{"wizard_step" => step, "pool_edit" => attrs}, socket) when is_map(attrs) do
+    with :ok <- ensure_can_manage_pools(socket),
+         %{id: pool_id} = pool <- socket.assigns.editing_pool do
+      form = PoolForm.edit_form(pool, Map.put(attrs, "id", pool_id))
+      socket = assign(socket, :edit_form, form)
+      handle_event("pool_wizard_step", %{"step" => step}, socket)
+    else
+      _ -> {:noreply, socket}
+    end
+  end
+
+  def handle_event("save_pool", %{"wizard_step" => _step}, socket), do: {:noreply, socket}
+
   def handle_event("save_pool", %{"pool_edit" => pool_params}, socket) do
     pool_id = pool_params["id"]
 
@@ -218,13 +246,15 @@ defmodule CodexPoolerWeb.Admin.PoolsLive do
            PoolWorkflow.update_pool_with_related_settings(
              socket.assigns.current_scope,
              pool_id,
-             pool_params
+             pool_params,
+             edit_base: editor_base(socket, pool_id)
            ) do
       {:noreply,
        socket
-       |> put_flash(:info, "Pool updated")
+       |> put_flash(:info, gettext("Pool updated"))
        |> clear_pool_traffic_refresh()
-       |> assign(editing_pool: pool, edit_form: PoolForm.edit_form(pool))
+       |> assign(:editing_pool, pool)
+       |> assign_stored_edit_form(pool)
        |> load_structural()
        |> start_pool_traffic_load()}
     else
@@ -286,13 +316,13 @@ defmodule CodexPoolerWeb.Admin.PoolsLive do
            ) do
       {:noreply,
        socket
-       |> put_flash(:info, "Model serving modes updated")
+       |> put_flash(:info, gettext("Model serving modes updated"))
        |> clear_pool_traffic_refresh()
        |> assign(pool_wizard_step: "models", model_serving_dirty?: false)
        |> begin_model_serving_load(pool, reset?: false)}
     else
       nil ->
-        {:noreply, put_flash(socket, :error, "Pool was not found")}
+        {:noreply, put_flash(socket, :error, gettext("Pool was not found"))}
 
       {:error, reason} ->
         socket = put_flash(socket, :error, error_message(reason))
@@ -342,11 +372,11 @@ defmodule CodexPoolerWeb.Admin.PoolsLive do
              pool_row.pool,
              %{flag => enabled?}
            ) do
-      state_label = if enabled?, do: "enabled", else: "disabled"
+      state_label = if enabled?, do: gettext("enabled"), else: gettext("disabled")
 
       {:noreply,
        socket
-       |> put_flash(:info, "#{flag_label} #{state_label} on #{pool_row.pool.name}")
+       |> put_flash(:info, gettext("%{flag} %{state} on %{pool}", flag: flag_label, state: state_label, pool: pool_row.pool.name))
        |> load_structural()}
     else
       {:error, reason} ->
@@ -360,7 +390,7 @@ defmodule CodexPoolerWeb.Admin.PoolsLive do
   def handle_event("delete_pool", %{"id" => pool_id}, socket) do
     case find_pool(socket, pool_id) do
       nil ->
-        {:noreply, put_flash(socket, :error, "Pool was not found")}
+        {:noreply, put_flash(socket, :error, gettext("Pool was not found"))}
 
       pool ->
         {:noreply,
@@ -389,8 +419,8 @@ defmodule CodexPoolerWeb.Admin.PoolsLive do
       # deleting until the job removes it (findings#206 row 206-550).
       message =
         if status == :ok,
-          do: "Pool deleted",
-          else: "Pool deletion started. The Pool disappears once its request history has been removed."
+          do: gettext("Pool deleted"),
+          else: gettext("Pool deletion started. The Pool disappears once its request history has been removed.")
 
       {:noreply,
        socket
@@ -421,13 +451,13 @@ defmodule CodexPoolerWeb.Admin.PoolsLive do
          {:ok, _pool} <- Pools.change_pool_status(socket.assigns.current_scope, listed_pool.id, "active") do
       {:noreply,
        socket
-       |> put_flash(:info, "Pool reactivated")
+       |> put_flash(:info, gettext("Pool reactivated"))
        |> clear_pool_traffic_refresh()
        |> load_structural()
        |> start_pool_traffic_load()}
     else
       nil ->
-        {:noreply, put_flash(socket, :error, "Pool was not found")}
+        {:noreply, put_flash(socket, :error, gettext("Pool was not found"))}
 
       {:error, reason} ->
         {:noreply,
@@ -507,7 +537,7 @@ defmodule CodexPoolerWeb.Admin.PoolsLive do
   def handle_info({Events, %{pool_id: pool_id, topics: topics}}, socket) do
     case pool_event_kind(topics, pool_id) do
       :model_sync -> {:noreply, reload_model_serving_or_defer(socket, pool_id)}
-      :lifecycle -> {:noreply, reload_pools_or_defer(socket)}
+      :lifecycle -> {:noreply, reload_pools_or_defer(socket, :automatic)}
       :usage -> {:noreply, schedule_pool_traffic_refresh(socket)}
       :ignore -> {:noreply, socket}
     end
@@ -524,7 +554,7 @@ defmodule CodexPoolerWeb.Admin.PoolsLive do
         {:noreply, socket |> clear_pool_traffic_refresh() |> LiveUpdatesHooks.hold()}
 
       true ->
-        {:noreply, socket |> clear_pool_traffic_refresh() |> start_pool_traffic_load()}
+        {:noreply, socket |> clear_pool_traffic_refresh() |> start_pool_traffic_load(:automatic)}
     end
   end
 
@@ -537,7 +567,7 @@ defmodule CodexPoolerWeb.Admin.PoolsLive do
         )
 
       if socket.assigns.pool_traffic_rerun? do
-        {:noreply, start_pool_traffic_load(socket)}
+        {:noreply, start_pool_traffic_load(socket, socket.assigns.pool_traffic_pending_reason || :automatic)}
       else
         {:noreply, socket}
       end
@@ -552,7 +582,7 @@ defmodule CodexPoolerWeb.Admin.PoolsLive do
   # catch up immediately, but the refresh itself stays behind the global gate.
   def handle_info(:fallback_refresh_pool_traffic, socket) do
     schedule_pool_traffic_fallback_refresh()
-    LiveUpdatesHooks.unless_paused(socket, &start_pool_traffic_load/1)
+    LiveUpdatesHooks.unless_paused(socket, &start_pool_traffic_load(&1, :automatic))
   end
 
   # Cancelling the timer, not clearing the refresh: a replayed usage event has
@@ -562,7 +592,7 @@ defmodule CodexPoolerWeb.Admin.PoolsLive do
   # remembered until the dialog closes. Clearing it here dropped the structural
   # reload that deferral was protecting.
   def handle_info(:live_updates_resumed, socket) do
-    {:noreply, socket |> cancel_pool_traffic_refresh_timer() |> start_pool_traffic_load()}
+    {:noreply, socket |> cancel_pool_traffic_refresh_timer() |> start_pool_traffic_load(:automatic)}
   end
 
   # The viewer's role or visible Pools changed while the page is open: a
@@ -613,59 +643,47 @@ defmodule CodexPoolerWeb.Admin.PoolsLive do
 
   @impl true
   def handle_async(:pool_traffic, {:ok, {:ok, traffic, cooldown_ms}}, socket) do
-    socket =
-      socket
-      |> assign(:pool_traffic_running?, false)
-      |> schedule_pool_traffic_load_cooldown(cooldown_ms)
+    complete_pool_traffic(socket, cooldown_ms, fn socket ->
+      if traffic.traffic_window == current_traffic_window(socket) do
+        eligible_ids = eligible_pool_traffic_ids(socket)
+        active_result_ids = MapSet.intersection(traffic.eligible_pool_ids, eligible_ids)
+        usage = filter_pool_traffic_histograms(traffic.usage, active_result_ids)
 
-    if traffic.traffic_window == current_traffic_window(socket) do
-      eligible_ids = eligible_pool_traffic_ids(socket)
-      active_result_ids = MapSet.intersection(traffic.eligible_pool_ids, eligible_ids)
-      usage = filter_pool_traffic_histograms(traffic.usage, active_result_ids)
-
-      socket =
         socket
         |> assign(pool_traffic_usage: usage, pool_traffic_loading?: false)
         |> apply_pool_traffic()
         |> reconcile_pool_histogram_states(:loading)
-
-      {:noreply, socket}
-    else
-      # The traffic window changed while this result was in flight; the stale
-      # aggregate must not merge. Queue the current window behind the same
-      # cooldown that bounds every other completed traffic load.
-      {:noreply, assign(socket, :pool_traffic_rerun?, true)}
-    end
+      else
+        # A newer window request keeps its own reason behind this cooldown.
+        queue_pool_traffic_load(socket, socket.assigns.pool_traffic_reason)
+      end
+    end)
   end
 
   def handle_async(:pool_traffic, {:ok, {:busy, retry_after_ms}}, socket) do
-    {:noreply,
-     socket
-     |> assign(pool_traffic_running?: false, pool_traffic_rerun?: true)
-     |> schedule_pool_traffic_load_cooldown(retry_after_ms)}
+    complete_pool_traffic(socket, retry_after_ms, &queue_pool_traffic_load(&1, &1.assigns.pool_traffic_reason))
   end
 
   def handle_async(:pool_traffic, {:ok, {:error, :stale_owner}}, socket) do
-    {:noreply,
-     socket
-     |> assign(pool_traffic_running?: false, pool_traffic_rerun?: true)
-     |> schedule_pool_traffic_load_cooldown(@pool_traffic_load_cooldown_ms)}
+    complete_pool_traffic(socket, @pool_traffic_load_cooldown_ms, &queue_pool_traffic_load(&1, &1.assigns.pool_traffic_reason))
   end
 
   def handle_async(:pool_traffic, {:ok, {:error, :gate_unavailable}}, socket) do
-    {:noreply,
-     socket
-     |> assign(:pool_traffic_running?, false)
-     |> schedule_pool_traffic_load_cooldown(@pool_traffic_load_cooldown_ms)
-     |> pool_traffic_load_error()}
+    complete_pool_traffic(socket, @pool_traffic_load_cooldown_ms, &pool_traffic_load_error/1)
   end
 
   def handle_async(:pool_traffic, {:exit, _reason}, socket) do
-    {:noreply,
-     socket
-     |> assign(:pool_traffic_running?, false)
-     |> schedule_pool_traffic_load_cooldown(@pool_traffic_load_cooldown_ms)
-     |> pool_traffic_load_error()}
+    complete_pool_traffic(socket, @pool_traffic_load_cooldown_ms, &pool_traffic_load_error/1)
+  end
+
+  defp complete_pool_traffic(socket, cooldown_ms, apply_result) do
+    socket = socket |> assign(:pool_traffic_running?, false) |> schedule_pool_traffic_load_cooldown(cooldown_ms)
+
+    if socket.assigns.pool_traffic_reason == :automatic and LiveUpdatesHooks.paused?(socket) do
+      {:noreply, socket |> assign(:pool_traffic_loading?, false) |> LiveUpdatesHooks.hold()}
+    else
+      {:noreply, apply_result.(socket)}
+    end
   end
 
   defp pool_event_kind(topics, pool_id) when is_list(topics) and is_binary(pool_id) do
@@ -691,6 +709,8 @@ defmodule CodexPoolerWeb.Admin.PoolsLive do
     <AdminComponents.admin_shell
       flash={@flash}
       current_scope={@current_scope}
+      locale={@locale}
+      locale_preference={@locale_preference}
       active_nav={:pools}
       alert_notification_center={@alert_notification_center}
       openai_status_aggregate={@openai_status_aggregate}
@@ -698,15 +718,15 @@ defmodule CodexPoolerWeb.Admin.PoolsLive do
       <section id="admin-pools-live" class="grid min-w-0 gap-6">
         <AdminComponents.page_header
           id="pool-page-header"
-          title="Pools"
-          description="A Pool groups upstream accounts behind shared API keys, routing, and serving modes."
+          title={gettext("Pools")}
+          description={gettext("A Pool groups upstream accounts behind shared API keys, routing, and serving modes.")}
         >
           <:actions>
             <AdminComponents.action_button
               :if={@can_manage_pools?}
               id="pools-page-create-action"
               icon="hero-plus"
-              label="Create Pool"
+              label={gettext("Create Pool")}
               phx-click="open_create_pool"
               size={:md}
               variant={:primary}
@@ -730,14 +750,14 @@ defmodule CodexPoolerWeb.Admin.PoolsLive do
           <AdminComponents.metric_card
             id="pool-metric-total"
             icon="hero-server-stack"
-            label="Total pools"
+            label={gettext("Total pools")}
             value={@pool_metrics.total_count}
             compact_mobile
           />
           <AdminComponents.metric_card
             id="pool-metric-upstreams"
             icon="hero-cloud-arrow-up"
-            label="Upstream accounts"
+            label={gettext("Upstream accounts")}
             value={@pool_metrics.upstream_count}
             tone={:primary}
             compact_mobile
@@ -745,14 +765,14 @@ defmodule CodexPoolerWeb.Admin.PoolsLive do
           <AdminComponents.metric_card
             id="pool-metric-api-keys"
             icon="hero-key"
-            label="API keys"
+            label={gettext("API keys")}
             value={@pool_metrics.api_key_count}
             compact_mobile
           />
           <AdminComponents.metric_card
             id="pool-metric-requests"
             icon="hero-arrow-path"
-            label={"Requests #{@pool_metrics.traffic_window_label}"}
+            label={gettext("Requests %{window}", window: @pool_metrics.traffic_window_label)}
             value={
               pool_traffic_metric_value(
                 @pool_traffic_loading?,
@@ -764,7 +784,7 @@ defmodule CodexPoolerWeb.Admin.PoolsLive do
           <AdminComponents.metric_card
             id="pool-metric-tokens-per-sec"
             icon="hero-bolt"
-            label={"TPS #{@pool_metrics.traffic_window_label}"}
+            label={gettext("TPS %{window}", window: @pool_metrics.traffic_window_label)}
             value={
               pool_traffic_metric_value(
                 @pool_traffic_loading?,
@@ -871,37 +891,59 @@ defmodule CodexPoolerWeb.Admin.PoolsLive do
   # would queue clicks and dialog opens behind it. One task at a time, followed
   # by a PostgreSQL-shared operator gate: extra requests in either phase
   # coalesce into a single re-run that reads the latest eligible set.
-  defp start_pool_traffic_load(socket) do
+  defp start_pool_traffic_load(socket, reason \\ :explicit) do
+    reason = pool_traffic_request_reason(socket, reason)
+
     cond do
       not connected?(socket) ->
         socket
 
+      reason == :automatic and LiveUpdatesHooks.paused?(socket) ->
+        socket
+        |> assign(pool_traffic_rerun?: false, pool_traffic_pending_reason: nil)
+        |> LiveUpdatesHooks.hold()
+
       socket.assigns.pool_traffic_running? ->
-        assign(socket, :pool_traffic_rerun?, true)
+        queue_pool_traffic_load(socket, reason)
 
       is_reference(socket.assigns.pool_traffic_cooldown_timer) ->
-        assign(socket, :pool_traffic_rerun?, true)
+        queue_pool_traffic_load(socket, reason)
 
       true ->
-        pool_ids = socket.assigns.traffic_pool_ids
-        eligible_pool_ids = eligible_pool_traffic_ids(socket)
-        traffic_window = current_traffic_window(socket)
-        current_scope = socket.assigns.current_scope
-        owner_token = Ecto.UUID.generate()
-
-        socket
-        |> assign(pool_traffic_running?: true, pool_traffic_rerun?: false)
-        |> reconcile_pool_histogram_states(:loading)
-        |> start_async(:pool_traffic, fn ->
-          load_pool_traffic(
-            current_scope,
-            owner_token,
-            pool_ids,
-            eligible_pool_ids,
-            traffic_window
-          )
-        end)
+        begin_pool_traffic_load(socket, reason)
     end
+  end
+
+  defp begin_pool_traffic_load(socket, reason) do
+    pool_ids = socket.assigns.traffic_pool_ids
+    eligible_pool_ids = eligible_pool_traffic_ids(socket)
+    traffic_window = current_traffic_window(socket)
+    current_scope = socket.assigns.current_scope
+    owner_token = Ecto.UUID.generate()
+    locale = Gettext.get_locale()
+
+    socket
+    |> assign(pool_traffic_running?: true, pool_traffic_rerun?: false, pool_traffic_reason: reason, pool_traffic_pending_reason: nil)
+    |> reconcile_pool_histogram_states(:loading)
+    |> start_async(:pool_traffic, fn ->
+      Gettext.with_locale(locale, fn ->
+        load_pool_traffic(
+          current_scope,
+          owner_token,
+          pool_ids,
+          eligible_pool_ids,
+          traffic_window
+        )
+      end)
+    end)
+  end
+
+  defp queue_pool_traffic_load(socket, reason) do
+    assign(socket, pool_traffic_rerun?: true, pool_traffic_pending_reason: pool_traffic_request_reason(socket, reason))
+  end
+
+  defp pool_traffic_request_reason(socket, reason) do
+    if socket.assigns.pool_traffic_pending_reason == :explicit, do: :explicit, else: reason
   end
 
   defp load_pool_traffic(current_scope, owner_token, pool_ids, eligible_pool_ids, traffic_window) do
@@ -1079,7 +1121,7 @@ defmodule CodexPoolerWeb.Admin.PoolsLive do
       |> close_create_dialog()
       |> assign(:editing_pool, pool)
       |> assign(:pool_editor_mode, :edit)
-      |> assign(:edit_form, PoolForm.edit_form(pool))
+      |> assign_stored_edit_form(pool)
       |> assign(:pool_wizard_step, step)
       |> clear_deleting()
       |> maybe_begin_model_serving_load(pool)
@@ -1205,14 +1247,16 @@ defmodule CodexPoolerWeb.Admin.PoolsLive do
 
   defp find_pool(_socket, _pool_id), do: nil
 
-  @compat_flag_labels %{
-    "v1_compatibility_enabled" => "/v1 compatibility",
-    "allow_image_generation" => "Allow Image Generation",
-    "allow_audio_transcription" => "Allow Audio Transcription"
-  }
+  defp compat_flag_labels do
+    %{
+      "v1_compatibility_enabled" => gettext("/v1 compatibility"),
+      "allow_image_generation" => gettext("Allow Image Generation"),
+      "allow_audio_transcription" => gettext("Allow Audio Transcription")
+    }
+  end
 
   defp compat_flag_label(flag) do
-    case Map.fetch(@compat_flag_labels, flag) do
+    case Map.fetch(compat_flag_labels(), flag) do
       {:ok, label} -> {:ok, label}
       :error -> {:error, %{message: "unsupported pool option"}}
     end
@@ -1236,11 +1280,22 @@ defmodule CodexPoolerWeb.Admin.PoolsLive do
     )
   end
 
+  # The form as stored, and with it the snapshot the editor works from. A draft form
+  # rebuilt from submitted values never replaces that snapshot.
+  defp assign_stored_edit_form(socket, pool) do
+    form = PoolForm.edit_form(pool)
+    assign(socket, edit_form: form, edit_base: PoolForm.edit_base(form))
+  end
+
+  defp editor_base(%{assigns: %{editing_pool: %{id: pool_id}, edit_base: base}}, pool_id), do: base
+  defp editor_base(_socket, _pool_id), do: nil
+
   defp clear_editing(socket) do
     assign(socket,
       editing_pool: nil,
       pool_editor_mode: nil,
       edit_form: nil,
+      edit_base: nil,
       model_serving_form: nil,
       model_serving_snapshot: nil,
       model_serving_models: [],
@@ -1259,7 +1314,7 @@ defmodule CodexPoolerWeb.Admin.PoolsLive do
   # is open: the create/edit checkbox selections live only in the client DOM
   # (submit-only forms), so a re-render reverts un-submitted ticks. Mark the
   # page stale instead and let the dialog-close flush reload it.
-  defp reload_pools_or_defer(socket) do
+  defp reload_pools_or_defer(socket, reason \\ :explicit) do
     if pool_dialog_open?(socket) do
       socket
       |> assign(:pool_traffic_dirty?, true)
@@ -1267,7 +1322,7 @@ defmodule CodexPoolerWeb.Admin.PoolsLive do
     else
       socket
       |> load_structural()
-      |> start_pool_traffic_load()
+      |> start_pool_traffic_load(reason)
     end
   end
 
@@ -1328,7 +1383,7 @@ defmodule CodexPoolerWeb.Admin.PoolsLive do
   end
 
   defp reload_model_serving_or_defer(socket, pool_id) do
-    socket = reload_pools_or_defer(socket)
+    socket = reload_pools_or_defer(socket, :automatic)
 
     case socket.assigns.editing_pool do
       %{id: ^pool_id} = pool ->
@@ -1352,6 +1407,7 @@ defmodule CodexPoolerWeb.Admin.PoolsLive do
     pending_attrs = Keyword.get(opts, :pending_attrs)
     load_token = make_ref()
     scope = socket.assigns.current_scope
+    locale = Gettext.get_locale()
 
     socket =
       socket
@@ -1362,7 +1418,7 @@ defmodule CodexPoolerWeb.Admin.PoolsLive do
         model_serving_load_token: load_token
       )
       |> start_async({:pool_model_serving, load_token, pool.id}, fn ->
-        load_model_serving_data(scope, pool)
+        Gettext.with_locale(locale, fn -> load_model_serving_data(scope, pool) end)
       end)
 
     if reset? do
@@ -1540,15 +1596,65 @@ defmodule CodexPoolerWeb.Admin.PoolsLive do
 
   defp error_message(%Ecto.Changeset{} = changeset) do
     changeset
-    |> Ecto.Changeset.traverse_errors(fn {message, _opts} -> message end)
-    |> Enum.flat_map(fn {field, messages} -> Enum.map(messages, &"#{field} #{&1}") end)
+    |> Ecto.Changeset.traverse_errors(&CodexPoolerWeb.CoreComponents.translate_error/1)
+    |> Enum.flat_map(fn {field, messages} -> Enum.map(messages, &gettext("%{field} %{message}", field: pool_error_field(field), message: &1)) end)
     |> List.first()
     |> case do
-      nil -> "Pool action failed"
+      nil -> gettext("Pool action failed")
       message -> message
     end
   end
 
-  defp error_message(%{message: message}) when is_binary(message), do: message
-  defp error_message(_reason), do: "Pool action failed"
+  defp error_message(%{code: :pool_not_found}), do: gettext("pool was not found")
+  defp error_message(%{code: :pool_not_archived}), do: gettext("pool must be archived before deletion")
+  defp error_message(%{code: :pool_deletion_in_progress}), do: gettext("the Pool is being deleted")
+  defp error_message(%{code: :confirmation_mismatch}), do: gettext("confirmation slug did not match pool slug")
+  defp error_message(%{code: :invalid_status}), do: gettext("status must be active, disabled, or archived")
+  defp error_message(%{code: :invalid_model}), do: gettext("model identifier is invalid")
+  defp error_message(%{code: :invalid_mode}), do: gettext("model serving mode is invalid")
+  defp error_message(%{code: :duplicate_model}), do: gettext("model identifier was submitted more than once")
+  defp error_message(%{code: :unknown_model}), do: gettext("model identifier is not available for this Pool")
+  defp error_message(%{code: :stale_revision}), do: gettext("model serving modes changed since they were loaded")
+  defp error_message(%{code: :audit_failed}), do: gettext("model serving mode audit could not be recorded")
+  defp error_message(%{code: :event_failed}), do: gettext("model serving mode event could not be emitted")
+  defp error_message(%{code: :transaction_conflict}), do: gettext("model serving modes could not be saved because of a database conflict")
+  defp error_message(%{code: :invalid_assignment_selection}), do: gettext("selected assignments are not available for this Pool")
+  defp error_message(%{code: :upstream_identity_not_found}), do: gettext("upstream identity was not found")
+  defp error_message(%{code: :pool_upstream_assignment_not_found}), do: gettext("pool assignment was not found")
+  defp error_message(%{code: :upstream_account_deleting}), do: gettext("upstream account is being deleted")
+
+  defp error_message(%{message: message}) when is_binary(message), do: pool_error_message(message)
+  defp error_message(_reason), do: gettext("Pool action failed")
+
+  defp pool_error_field(:name), do: gettext("name")
+  defp pool_error_field(:slug), do: gettext("slug")
+  defp pool_error_field(:status), do: gettext("status")
+  defp pool_error_field(:bridge_ring_size), do: gettext("Bridge ring size")
+  defp pool_error_field(:routing_strategy), do: gettext("Routing strategy")
+  defp pool_error_field(:v1_compatibility_enabled), do: gettext("/v1 compatibility")
+  defp pool_error_field(:allow_image_generation), do: gettext("Allow Image Generation")
+  defp pool_error_field(:allow_audio_transcription), do: gettext("Allow Audio Transcription")
+  defp pool_error_field(:pool_id), do: gettext("Pool")
+  defp pool_error_field(:upstream_identity_id), do: gettext("Upstream account")
+  defp pool_error_field(:weight), do: gettext("Weight")
+  defp pool_error_field(:priority), do: gettext("Priority")
+  defp pool_error_field(field), do: to_string(field)
+
+  defp pool_error_message("Pool was not found"), do: gettext("Pool was not found")
+  defp pool_error_message("Pool management is not available for this session"), do: gettext("Pool management is not available for this session")
+  defp pool_error_message("Pool is already active"), do: gettext("Pool is already active")
+  defp pool_error_message("unsupported pool option"), do: gettext("unsupported pool option")
+  defp pool_error_message("name can't be blank"), do: gettext("name can't be blank")
+  defp pool_error_message("only node admins can perform this capability"), do: gettext("only node admins can perform this capability")
+  defp pool_error_message("the actor role cannot perform this capability in the requested scope"), do: gettext("the actor role cannot perform this capability in the requested scope")
+  defp pool_error_message("user scope is required"), do: gettext("user scope is required")
+  defp pool_error_message("this capability requires a Pool scope"), do: gettext("this capability requires a Pool scope")
+  defp pool_error_message("only the instance owner can perform this global capability"), do: gettext("only the instance owner can perform this global capability")
+  defp pool_error_message("assigned-pool admin capabilities require a Pool scope"), do: gettext("assigned-pool admin capabilities require a Pool scope")
+  defp pool_error_message("the assigned-pool admin cannot access the requested Pool"), do: gettext("the assigned-pool admin cannot access the requested Pool")
+  defp pool_error_message("model serving rows and revision are required"), do: gettext("model serving rows and revision are required")
+  defp pool_error_message("model serving rows are invalid"), do: gettext("model serving rows are invalid")
+  defp pool_error_message("selected API keys are not available"), do: gettext("selected API keys are not available")
+  defp pool_error_message("unsupported pool assignment selection mode"), do: gettext("unsupported pool assignment selection mode")
+  defp pool_error_message(message), do: message
 end

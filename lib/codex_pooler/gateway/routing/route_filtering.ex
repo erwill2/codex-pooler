@@ -9,6 +9,7 @@ defmodule CodexPooler.Gateway.Routing.RouteFiltering do
   alias CodexPooler.Gateway.Routing.QuotaRefresh.{Executor, Plan}
   alias CodexPooler.Gateway.Routing.SavedResetAutoRedeem
   alias CodexPooler.Gateway.Runtime.Dispatch.RouteState
+  alias CodexPooler.Upstreams.Quota.RoutingQuotaSnapshot
 
   @type candidate :: CandidateEligibility.FilterInput.candidate()
   @type gateway_error :: Contracts.gateway_error()
@@ -49,18 +50,41 @@ defmodule CodexPooler.Gateway.Routing.RouteFiltering do
     quota_mode = Keyword.get(opts, :quota_mode, :required)
 
     filter_input
-    |> filter_candidates(route_state, request_options, quota_mode, saved_reset_scan_at, saved_reset_opts)
+    |> filter_uncapped_candidates(route_state, request_options, quota_mode, saved_reset_scan_at, saved_reset_opts)
+    |> SavedResetAutoRedeem.clear_post_apply_failure()
     |> CircuitRetryAfter.put(filter_input.candidates, route_state)
+  end
+
+  # An account at its operator usage cap (public issue #637) leaves the
+  # request first, before circuits, quota eligibility and both saved-reset
+  # scans, like a paused account: it neither counts as a sibling's capacity
+  # nor becomes a redemption target. Its exclusion stays recorded, it stays in
+  # the dropped set Pool-return advice reads, and its window's reset joins a
+  # `quota_exhausted` refusal of the candidates that were left.
+  defp filter_uncapped_candidates(filter_input, route_state, request_options, quota_mode, saved_reset_scan_at, saved_reset_opts) do
+    case CandidateEligibility.UsageCap.exclude_capped(filter_input, route_state, quota_mode) do
+      {:ok, uncapped_input, uncapped_state, capped_exclusions} ->
+        uncapped_input
+        |> filter_candidates(uncapped_state, request_options, quota_mode, saved_reset_scan_at, saved_reset_opts, filter_input.candidates)
+        |> CandidateEligibility.UsageCap.merge_capped_returns(capped_exclusions)
+
+      {:error, _refusal} = refused ->
+        refused
+    end
   end
 
   # A retryable `503` of a Pool with an open-circuit candidate carries the
   # seconds until that circuit admits a probe (findings#206 row 206-532).
-  defp filter_candidates(filter_input, route_state, request_options, quota_mode, saved_reset_scan_at, saved_reset_opts) do
-    classified_candidates = filter_input.candidates
+  defp filter_candidates(filter_input, route_state, request_options, quota_mode, saved_reset_scan_at, saved_reset_opts, classified_candidates) do
+    route_state =
+      route_state
+      |> RouteState.clear_filter_exclusions()
+      |> RouteState.record_filter_exclusions(classified_candidates, filter_input.candidates, "usage_capped")
 
     with {:ok, candidates} <-
            CandidateEligibility.filter_circuit_eligible_candidates(filter_input, route_state),
          circuit_excluded? = length(candidates) < length(filter_input.candidates),
+         route_state = RouteState.record_filter_exclusions(route_state, filter_input.candidates, candidates, "circuit_unavailable"),
          route_state = RouteState.put_candidates(route_state, candidates),
          filter_input = CandidateEligibility.FilterInput.put_candidates(filter_input, candidates),
          {:ok, candidates, quota_decision, route_state} <-
@@ -72,10 +96,14 @@ defmodule CodexPooler.Gateway.Routing.RouteFiltering do
              saved_reset_opts
            )
            |> retryable_when_circuit_excluded(circuit_excluded?),
+         {quota_exclusions, quota_decision} = pop_quota_exclusions(quota_decision),
+         route_state = RouteState.record_filter_exclusions(route_state, filter_input.candidates, candidates, "quota_unavailable", quota_exclusions),
+         quota_candidates = candidates,
          {:ok, candidates} <-
            filter_input
            |> filter_account_denied_candidates(candidates, quota_decision, route_state, quota_mode)
            |> retryable_when_circuit_excluded(circuit_excluded?),
+         route_state = RouteState.record_filter_exclusions(route_state, quota_candidates, candidates, "account_denied"),
          request_options =
            request_options
            |> put_reset_probe(route_state.reset_probe)
@@ -87,6 +115,8 @@ defmodule CodexPooler.Gateway.Routing.RouteFiltering do
          route_state = RouteState.put_candidates(route_state, candidates),
          {:ok, candidates} <-
            CandidateEligibility.filter_circuit_eligible_candidates(filter_input, route_state),
+         route_state = RouteState.record_filter_exclusions(route_state, filter_input.candidates, candidates, "circuit_unavailable"),
+         circuit_candidates = candidates,
          {:ok, candidates} <-
            CandidateEligibility.prefer_reasoning_effort_candidates(
              filter_input.model,
@@ -98,12 +128,16 @@ defmodule CodexPooler.Gateway.Routing.RouteFiltering do
 
       route_state =
         route_state
+        |> RouteState.record_filter_exclusions(circuit_candidates, candidates, "reasoning_effort_preferred")
         |> RouteState.put_candidates(candidates)
         |> RouteState.put_route_filter_dropped(dropped)
 
       {:ok, candidates, request_options, route_state}
     end
   end
+
+  defp pop_quota_exclusions(nil), do: {%{}, nil}
+  defp pop_quota_exclusions(decision), do: Map.pop(decision, :route_filter_exclusions, %{})
 
   defp filter_quota_eligible_candidates(
          %CandidateEligibility.FilterInput{} = filter_input,
@@ -117,9 +151,13 @@ defmodule CodexPooler.Gateway.Routing.RouteFiltering do
     {result, recorded, recovery_plan} = threshold_recovery(result, recovery_plan, quota_mode, saved_reset_scan_at, saved_reset_opts)
 
     filtered =
-      case result do
-        {:error, _error} -> recover_or_defer_capacity(result, recovery_plan, quota_mode, saved_reset_scan_at, saved_reset_opts, refresh_attempted?, recorded)
-        admitted -> admit_servable_capacity(admitted, filter_input, quota_mode, route_state, refresh_attempted?)
+      if SavedResetAutoRedeem.post_apply_failure?(result) do
+        result
+      else
+        case result do
+          {:error, _error} -> recover_or_defer_capacity(result, recovery_plan, quota_mode, saved_reset_scan_at, saved_reset_opts, refresh_attempted?, recorded)
+          admitted -> admit_servable_capacity(admitted, filter_input, quota_mode, route_state, refresh_attempted?)
+        end
       end
 
     keep_recorded_recovery_outcome(filtered, recorded)
@@ -138,7 +176,7 @@ defmodule CodexPooler.Gateway.Routing.RouteFiltering do
 
         case applied_recovery_outcome(scanned) do
           nil -> {scanned, nil, recovery_plan}
-          applied -> {scanned, applied, %{recovery_plan | route_state: RouteState.refresh_quota_snapshots(state)}}
+          applied -> refresh_after_threshold_recovery(scanned, applied, state, recovery_plan)
         end
 
       recorded ->
@@ -146,11 +184,23 @@ defmodule CodexPooler.Gateway.Routing.RouteFiltering do
     end
   end
 
+  defp refresh_after_threshold_recovery(scanned, applied, state, recovery_plan) do
+    if SavedResetAutoRedeem.post_apply_failure?(scanned) do
+      {scanned, applied, recovery_plan}
+    else
+      {scanned, applied, %{recovery_plan | route_state: RouteState.refresh_quota_snapshots(state)}}
+    end
+  rescue
+    exception in [DBConnection.ConnectionError, Ecto.QueryError, Postgrex.Error, RoutingQuotaSnapshot.LoadError] ->
+      failure = SavedResetAutoRedeem.post_apply_failure_result(scanned, SavedResetAutoRedeem.recovery_outcome(scanned), exception, __STACKTRACE__)
+      {failure, applied, recovery_plan}
+  end
+
   defp admit_servable_capacity(admitted, input, quota_mode, state, refresh_attempted?) do
     {:ok, candidates, decision, selected_state} = maybe_allow_missing_quota(admitted, input, quota_mode, state)
 
     case filter_account_denied_candidates(input, candidates, decision, selected_state, quota_mode) do
-      {:ok, servable} -> {:ok, servable, decision, selected_state}
+      {:ok, servable} -> {:ok, servable, decision, RouteState.record_filter_exclusions(selected_state, candidates, servable, "account_denied")}
       {:error, _} = denied -> deferred_capacity(denied, input, selected_state, quota_mode, refresh_attempted?)
     end
   end
@@ -208,8 +258,14 @@ defmodule CodexPooler.Gateway.Routing.RouteFiltering do
     end
   end
 
+  defp deferred_capacity({:error, %{saved_reset_post_apply_failure: true}} = failure, _input, _state, _quota_mode, _refresh_attempted?), do: failure
+
   defp deferred_capacity(recovered, input, state, quota_mode, refresh_attempted?) do
     outcome = SavedResetAutoRedeem.recovery_outcome(recovered)
+    deferred_capacity_with_outcome(recovered, input, state, quota_mode, refresh_attempted?, outcome)
+  end
+
+  defp deferred_capacity_with_outcome(recovered, input, state, quota_mode, refresh_attempted?, outcome) do
     refreshed_state = if outcome in [:failed, :not_applied, :pending, :confirmed], do: RouteState.refresh_quota_snapshots(state), else: state
 
     case Plan.filter_eligible_candidates(input, refreshed_state) do
@@ -221,6 +277,13 @@ defmodule CodexPooler.Gateway.Routing.RouteFiltering do
         |> put_recovery_outcome(outcome)
         |> maybe_allow_missing_quota(input, quota_mode, refreshed_state)
     end
+  rescue
+    exception in [DBConnection.ConnectionError, Ecto.QueryError, Postgrex.Error, RoutingQuotaSnapshot.LoadError] ->
+      if outcome in [:pending, :confirmed] do
+        SavedResetAutoRedeem.post_apply_failure_result(recovered, outcome, exception, __STACKTRACE__)
+      else
+        reraise exception, __STACKTRACE__
+      end
   end
 
   defp put_recovery_outcome({:error, error}, outcome), do: {:error, Map.put(error, :non_credit_recovery_outcome, Atom.to_string(outcome))}

@@ -62,6 +62,10 @@ defmodule CodexPooler.Accounts do
   defdelegate update_current_operator_profile(user, attrs, metadata \\ %{}),
     to: OperatorManagement
 
+  @spec update_user_locale(User.t(), String.t() | nil) ::
+          {:ok, User.t()} | {:error, Ecto.Changeset.t() | :database_failed}
+  defdelegate update_user_locale(user, locale), to: OperatorManagement
+
   @spec deactivate_operator(Scope.t() | User.t(), User.t() | Ecto.UUID.t(), map(), map()) ::
           {:ok, User.t()} | {:error, Ecto.Changeset.t() | atom()}
   defdelegate deactivate_operator(actor, operator, attrs, metadata \\ %{}),
@@ -104,8 +108,11 @@ defmodule CodexPooler.Accounts do
   @spec login_user(map(), map()) :: auth_result() | auth_error()
   defdelegate login_user(attrs, metadata \\ %{}), to: Authentication
 
-  @spec complete_second_factor_login(term(), map(), map()) :: auth_result() | auth_error()
-  defdelegate complete_second_factor_login(user_id, attrs, metadata \\ %{}), to: Authentication
+  @spec complete_second_factor_login(term(), map(), map(), keyword()) :: auth_result() | auth_error()
+  defdelegate complete_second_factor_login(user_id, attrs, metadata \\ %{}, opts \\ []), to: Authentication
+
+  @spec password_credential_version(User.t()) :: String.t()
+  defdelegate password_credential_version(user), to: Authentication
 
   @spec get_user_by_session_token(term()) :: {User.t(), DateTime.t()} | nil
   defdelegate get_user_by_session_token(token), to: Authentication

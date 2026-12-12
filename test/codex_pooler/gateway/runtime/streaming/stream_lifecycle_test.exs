@@ -943,38 +943,44 @@ defmodule CodexPooler.Gateway.Runtime.Streaming.StreamLifecycleTest do
     payload = payload(setup)
     request_options = request_options(auth, payload, setup)
 
-    capture_stream_outcome_telemetry(fn ->
-      assert {:ok, reserved} =
-               Accounting.reserve(auth, setup.model, payload, %{
-                 endpoint: @endpoint_path,
-                 transport: "http_sse",
-                 correlation_id: "stream-outcome-interrupted-#{System.unique_integer([:positive])}",
-                 request_metadata: %{}
-               })
+    for reason <- [:closed, :econnreset, :enotconn, :epipe, :einval] do
+      capture_stream_outcome_telemetry(fn ->
+        assert {:ok, reserved} =
+                 Accounting.reserve(auth, setup.model, payload, %{
+                   endpoint: @endpoint_path,
+                   transport: "http_sse",
+                   correlation_id: "stream-outcome-interrupted-#{System.unique_integer([:positive])}",
+                   request_metadata: %{}
+                 })
 
-      assert {:ok, attempt} = Accounting.create_attempt(reserved.request, setup.assignment)
+        assert {:ok, attempt} = Accounting.create_attempt(reserved.request, setup.assignment)
 
-      response_context = %ResponseContext{
-        context:
-          retry_context(setup, auth, request_options, reserved.request,
-            candidates: [{setup.assignment, setup.identity}],
-            attempt: attempt
-          ),
-        response: sse_response()
-      }
+        response_context = %ResponseContext{
+          context:
+            retry_context(setup, auth, request_options, reserved.request,
+              candidates: [{setup.assignment, setup.identity}],
+              attempt: attempt
+            ),
+          response: sse_response()
+        }
 
-      assert {:ok, %{finalization_disposition: :inserted}} =
-               Streaming.finalize_failure("", {:chunk, :closed}, response_context)
+        assert {:ok, %{finalization_disposition: :inserted}} =
+                 Streaming.finalize_failure("", {:chunk, reason}, response_context)
 
-      assert_receive {:stream_outcome,
-                      %{
-                        outcome: "interrupted",
-                        downstream_transport: "http_sse",
-                        upstream_transport: "http_sse"
-                      }}
+        assert Repo.reload!(reserved.request).last_error_code == "client_disconnected"
+        assert Repo.reload!(attempt).network_error_code == "client_disconnected"
+        assert Repo.aggregate(from(l in CodexPooler.Accounting.LedgerEntry, where: l.request_id == ^reserved.request.id and l.entry_kind == "settlement"), :count) == 1
 
-      refute_receive {:stream_outcome, _metadata}, 50
-    end)
+        assert_receive {:stream_outcome,
+                        %{
+                          outcome: "interrupted",
+                          downstream_transport: "http_sse",
+                          upstream_transport: "http_sse"
+                        }}
+
+        refute_receive {:stream_outcome, _metadata}, 50
+      end)
+    end
   end
 
   test "HTTP stream terminal finalization stays silent when the request is already finalized" do
@@ -2271,7 +2277,8 @@ defmodule CodexPooler.Gateway.Runtime.Streaming.StreamLifecycleTest do
         attempt: attempt
       )
 
-    stream = WebsocketBridgeStream.start("terminal-delivery-finalization", settle_timeout_ms: 20)
+    # The same budget holds the metadata after the relay reports the failure.
+    stream = WebsocketBridgeStream.start("terminal-delivery-finalization", settle_timeout_ms: 500)
     stream_ref = stream.ref
     parent = self()
 
@@ -2323,7 +2330,7 @@ defmodule CodexPooler.Gateway.Runtime.Streaming.StreamLifecycleTest do
     )
 
     assert_receive {^stream_ref, {:bridge_error, :upstream_websocket_terminal_delivery_timeout}},
-                   2_000
+                   5_000
 
     body = public_response_visible_sse()
 
@@ -2425,7 +2432,8 @@ defmodule CodexPooler.Gateway.Runtime.Streaming.StreamLifecycleTest do
 
     assert WebsocketBridgeStream.take_upstream_websocket_attempt_metadata(stream) == %{
              upstream_websocket_connection: nil,
-             transport_failure: nil
+             transport_failure: nil,
+             request_local_terminal?: false
            }
   end
 

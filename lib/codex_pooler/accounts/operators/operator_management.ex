@@ -108,6 +108,17 @@ defmodule CodexPooler.Accounts.OperatorManagement do
 
   def update_current_operator_profile(_user, _attrs, _metadata), do: {:error, :invalid_session}
 
+  @spec update_user_locale(User.t(), String.t() | nil) ::
+          {:ok, User.t()} | {:error, Ecto.Changeset.t() | :database_failed}
+  def update_user_locale(%User{} = user, locale) do
+    user
+    |> User.locale_changeset(%{locale: locale})
+    |> put_change(:updated_at, DateTime.utc_now())
+    |> Repo.update(stale_error_field: :locale)
+  rescue
+    _error in [Postgrex.Error, DBConnection.ConnectionError] -> {:error, :database_failed}
+  end
+
   @spec deactivate_operator(Scope.t() | User.t(), User.t() | Ecto.UUID.t(), map(), map()) ::
           {:ok, User.t()} | {:error, Ecto.Changeset.t() | atom()}
   def deactivate_operator(actor, operator, attrs, metadata \\ %{})
@@ -130,7 +141,8 @@ defmodule CodexPooler.Accounts.OperatorManagement do
 
     result =
       with {:ok, actor} <- require_operator_management(actor),
-           {:ok, operator} <- get_operator_target(operator) do
+           {:ok, operator} <- get_operator_target(operator),
+           :ok <- reject_self_password_change(actor, operator) do
         reactivate_operator_target(actor, operator, attrs, metadata, temporary_password)
       end
       |> broadcast_user_session_revocation()
@@ -433,7 +445,8 @@ defmodule CodexPooler.Accounts.OperatorManagement do
       OperatorPasswords.temporary_password_changeset_attrs(attrs, temporary_password)
 
     with {:ok, actor} <- require_operator_management(actor),
-         {:ok, operator} <- get_operator_target(operator) do
+         {:ok, operator} <- get_operator_target(operator),
+         :ok <- reject_self_password_change(actor, operator) do
       operator_for_update_transaction(operator.id, fn operator ->
         update_operator_temporary_password(
           actor,
@@ -447,6 +460,10 @@ defmodule CodexPooler.Accounts.OperatorManagement do
     end
     |> broadcast_user_session_revocation()
   end
+
+  defp reject_self_password_change(%Scope{user: user}, operator), do: reject_self_password_change(user, operator)
+  defp reject_self_password_change(%User{id: id}, %User{id: id}), do: {:error, :self_operator_password_change}
+  defp reject_self_password_change(%User{}, %User{}), do: :ok
 
   defp update_operator_temporary_password(
          actor,
@@ -513,6 +530,7 @@ defmodule CodexPooler.Accounts.OperatorManagement do
     with {:ok, role} <- OperatorRoles.normalize(map_value(attrs, :role) || current_lifecycle.role),
          {:ok, pool_ids} <-
            OperatorAssignments.normalize_pool_ids(map_value(attrs, :pool_ids, current_lifecycle.assigned_pool_ids)),
+         {:ok, pool_ids} <- OperatorAssignments.rebase_pool_ids(pool_ids, map_value(attrs, :pool_ids_base), current_lifecycle.assigned_pool_ids),
          :ok <- OperatorAssignments.ensure_pool_ids_exist(pool_ids) do
       {:ok, %{role: role, pool_ids: OperatorAssignments.role_pool_ids(role, pool_ids)}}
     end
@@ -593,9 +611,11 @@ defmodule CodexPooler.Accounts.OperatorManagement do
   defp get_operator_target(%User{} = user), do: {:ok, user}
 
   defp get_operator_target(operator_id) when is_binary(operator_id) do
-    case Repo.get(User, operator_id) do
-      %User{deleted_at: nil} = user -> {:ok, user}
-      _user -> {:error, :invalid_operator}
+    with {:ok, operator_id} <- Ecto.UUID.cast(operator_id),
+         %User{deleted_at: nil} = user <- Repo.get(User, operator_id) do
+      {:ok, user}
+    else
+      _ -> {:error, :invalid_operator}
     end
   end
 

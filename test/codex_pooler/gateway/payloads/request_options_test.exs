@@ -2,6 +2,7 @@ defmodule CodexPooler.Gateway.Payloads.RequestOptionsTest do
   use ExUnit.Case, async: false
 
   alias CodexPooler.Access.APIKeys.ReasoningEffortPolicy.Decision
+  alias CodexPooler.Catalog.Model
   alias CodexPooler.Gateway.OperationalSettings
   alias CodexPooler.Gateway.Payloads.CompactionTrigger
   alias CodexPooler.Gateway.Payloads.RequestOptions
@@ -11,6 +12,7 @@ defmodule CodexPooler.Gateway.Payloads.RequestOptionsTest do
   alias CodexPooler.Gateway.Payloads.RequestOptions.ResetProbe
   alias CodexPooler.Gateway.Persistence.CodexSession
   alias CodexPooler.Gateway.Persistence.SessionContinuity.OwnerWitness
+  alias CodexPooler.Gateway.Routing.SessionContinuity
   alias CodexPooler.Gateway.Runtime.Dispatch.AccountingReservation
   alias CodexPooler.Gateway.Transports.Websocket.NativeCompactionAdmission
   alias CodexPooler.Gateway.Transports.Websocket.UpstreamWebsocketSession.Request
@@ -18,6 +20,92 @@ defmodule CodexPooler.Gateway.Payloads.RequestOptionsTest do
   alias CodexPooler.RouteClass
 
   @assignment_id "00000000-0000-0000-0000-000000000001"
+
+  @tag :encrypted_startup
+  test "size recovery recognizes completed encrypted tool replay without granting account portability" do
+    endpoint = "/backend-api/codex/responses"
+    session = %CodexSession{id: Ecto.UUID.generate(), status: "active"}
+
+    for item <- encrypted_size_recovery_items() do
+      payload = %{"input" => [item]}
+      options = RequestOptions.build(%{codex_session: session}, endpoint, payload)
+      refute options.payload_context.portable_full_history?
+      assert RequestOptions.native_websocket_size_recovery_history?(options, payload)
+      refute RequestOptions.for_payload(options, endpoint, payload).payload_context.portable_full_history?
+      refute RequestOptions.retarget(options, endpoint, payload).payload_context.portable_full_history?
+
+      for blocked_session <- [nil, %{}, %CodexSession{}, %{session | pool_upstream_assignment_id: Ecto.UUID.generate()}, %{session | recreated_from_assignment_id: Ecto.UUID.generate()}, %{session | previous_window_assignment_id: Ecto.UUID.generate()}] do
+        blocked = RequestOptions.put_continuity(options, codex_session: blocked_session)
+        refute RequestOptions.native_websocket_size_recovery_history?(blocked, payload)
+      end
+
+      for constraint <- [%{"type" => "item_reference"}, %{"file_id" => "file_synthetic"}, %{"type" => "compaction_trigger"}, %{"type" => "unknown", "encrypted_content" => "synthetic"}] do
+        for input <- [[item, constraint], [Map.put(item, "extra", constraint)]] do
+          blocked = %{"input" => input}
+          refute RequestOptions.native_websocket_size_recovery_history?(RequestOptions.for_payload(options, endpoint, blocked), blocked)
+        end
+      end
+
+      for bad_cipher <- [nil, "", " ", 1, %{}] do
+        blocked = %{"input" => [Map.put(item, "encrypted_content", bad_cipher)]}
+        refute RequestOptions.native_websocket_size_recovery_history?(RequestOptions.for_payload(options, endpoint, blocked), blocked)
+      end
+
+      for changed <- [Map.put(item, "type", "unknown"), Map.put(item, "status", "in_progress")] do
+        blocked = %{"input" => [changed]}
+        refute RequestOptions.native_websocket_size_recovery_history?(RequestOptions.for_payload(options, endpoint, blocked), blocked)
+      end
+
+      assigned = options |> RequestOptions.put_continuity(codex_session: %{session | pool_upstream_assignment_id: @assignment_id}) |> RequestOptions.put_transport(upstream_websocket_session: self())
+      assert SessionContinuity.hard_pin_metadata(assigned, %Model{}) == %{"pin_mode" => "hard", "pin_reason" => "live_upstream_websocket"}
+      refute RequestOptions.native_websocket_size_recovery_history?(assigned, payload)
+
+      anchored = Map.put(payload, "previous_response_id", "resp_synthetic_anchor")
+      refute RequestOptions.native_websocket_size_recovery_history?(RequestOptions.for_payload(options, endpoint, anchored), anchored)
+    end
+  end
+
+  @tag :encrypted_startup
+  test "size recovery rejects incomplete or nested encrypted tool shapes" do
+    endpoint = "/backend-api/codex/responses"
+    session = %CodexSession{id: Ecto.UUID.generate(), status: "active"}
+
+    for item <- encrypted_size_recovery_items(), field <- encrypted_size_recovery_required_fields(item) do
+      for invalid <- [Map.delete(item, field), Map.put(item, field, 1), Map.put(item, "extra", %{"type" => "function_call", "name" => "synthetic", "call_id" => "call_synthetic", "arguments" => "{}", "status" => "completed", "encrypted_content" => "synthetic"})] do
+        payload = %{"input" => [invalid]}
+        options = RequestOptions.build(%{codex_session: session}, endpoint, payload)
+        refute RequestOptions.native_websocket_size_recovery_history?(options, payload)
+      end
+    end
+  end
+
+  @tag :encrypted_startup
+  test "size recovery requires complete nonblank search actions" do
+    endpoint = "/backend-api/codex/responses"
+    session = %CodexSession{id: Ecto.UUID.generate(), status: "active"}
+
+    for %{"type" => "web_search_call", "action" => action} = item <- encrypted_size_recovery_items(),
+        field <- Map.keys(action) -- ["queries"],
+        invalid <- [Map.delete(action, field), Map.put(action, field, " "), Map.put(action, field, nil)] do
+      payload = %{"input" => [Map.put(item, "action", invalid)]}
+      options = RequestOptions.build(%{codex_session: session}, endpoint, payload)
+      refute RequestOptions.native_websocket_size_recovery_history?(options, payload)
+    end
+  end
+
+  defp encrypted_size_recovery_items do
+    [
+      %{"type" => "function_call", "status" => "completed", "call_id" => "call_synthetic", "name" => "synthetic", "arguments" => "{}", "encrypted_content" => "synthetic-cipher"},
+      %{"type" => "custom_tool_call", "status" => "completed", "call_id" => "call_synthetic", "name" => "synthetic", "input" => "synthetic", "encrypted_content" => "synthetic-cipher"},
+      %{"type" => "web_search_call", "status" => "completed", "action" => %{"type" => "search", "query" => "synthetic", "queries" => ["synthetic"]}, "encrypted_content" => "synthetic-cipher"},
+      %{"type" => "web_search_call", "status" => "completed", "action" => %{"type" => "open_page", "url" => "https://example.com"}, "encrypted_content" => "synthetic-cipher"},
+      %{"type" => "web_search_call", "status" => "completed", "action" => %{"type" => "find_in_page", "url" => "https://example.com", "pattern" => "synthetic"}, "encrypted_content" => "synthetic-cipher"}
+    ]
+  end
+
+  defp encrypted_size_recovery_required_fields(%{"type" => "function_call"}), do: ["name", "call_id", "arguments", "status"]
+  defp encrypted_size_recovery_required_fields(%{"type" => "custom_tool_call"}), do: ["name", "call_id", "input", "status"]
+  defp encrypted_size_recovery_required_fields(%{"type" => "web_search_call"}), do: ["action", "status"]
 
   test "invalid carried native compaction admission returns an error during accounting and cleanup" do
     alias CodexPooler.Gateway.Payloads.RequestOptions.NativeCompactionAdmission, as: AdmissionContext
@@ -144,8 +232,98 @@ defmodule CodexPooler.Gateway.Payloads.RequestOptionsTest do
     end
   end
 
+  for name <- ["send_message", "spawn_agent", "followup_task"] do
+    @tag collaboration_name: name
+    test "completed encrypted collaboration #{name} history keeps a live websocket as a preference", %{collaboration_name: name} do
+      item = encrypted_collaboration_call(name)
+      payload = %{"input" => [item, %{"type" => "function_call_output", "call_id" => item["call_id"], "output" => "synthetic result"}]}
+      assert_history_portability(payload, true)
+
+      options =
+        RequestOptions.build(%{}, "/backend-api/codex/responses", payload)
+        |> RequestOptions.put_continuity(codex_session: %CodexSession{pool_upstream_assignment_id: @assignment_id})
+        |> RequestOptions.put_transport(upstream_websocket_session: self())
+
+      assert is_nil(SessionContinuity.hard_pin_metadata(options, %Model{}))
+    end
+  end
+
+  test "encrypted collaboration portability requires the complete recognized outer call" do
+    item = encrypted_collaboration_call("send_message")
+
+    for {field, invalid_values} <- [
+          {"type", [nil, "custom_tool_call", "unknown"]},
+          {"namespace", [nil, "other", "collaboration.extra"]},
+          {"name", [nil, "", " ", "unknown", "collaboration.send_message"]},
+          {"status", [nil, "in_progress", "incomplete", 1]},
+          {"encrypted_content", [nil, "", " ", 1, %{}]},
+          {"call_id", [nil, "", " ", 1]},
+          {"arguments", [nil, 1, %{}, []]}
+        ],
+        invalid <- Enum.map(invalid_values, &Map.put(item, field, &1)) ++ if(field == "encrypted_content", do: [], else: [Map.delete(item, field)]) do
+      assert_history_portability(%{"input" => [invalid]}, false)
+    end
+
+    assert_history_portability(%{"input" => [Map.delete(item, "encrypted_content")]}, true)
+    assert_history_portability(%{"input" => item}, false)
+    assert_history_portability(%{"input" => [[item]]}, false)
+  end
+
+  test "encrypted collaboration portability retains outer and nested ownership constraints" do
+    item = encrypted_collaboration_call("send_message")
+
+    constraints = [
+      %{"type" => "item_reference", "id" => "msg_synthetic"},
+      %{"type" => "input_file", "file_id" => nil},
+      %{"file_id" => ""},
+      %{"type" => "compaction_trigger"},
+      %{"type" => "unknown", "encrypted_content" => nil},
+      %{"type" => "unknown", "encrypted_content" => ""},
+      item
+    ]
+
+    for constraint <- constraints do
+      assert_history_portability(%{"input" => [Map.put(item, "extra", constraint)]}, false)
+      assert_history_portability(%{"input" => [Map.put(item, "content", [constraint])]}, false)
+      assert_history_portability(%{"input" => [Map.put(%{"type" => "compaction", "encrypted_content" => "synthetic-checkpoint"}, "extra", constraint)]}, false)
+    end
+
+    for file_id <- [nil, "", "file_synthetic"] do
+      assert_history_portability(%{"input" => [Map.put(item, "file_id", file_id)]}, false)
+    end
+
+    assert_history_portability(%{"input" => [item], "previous_response_id" => " resp_synthetic_anchor "}, false)
+  end
+
+  test "collaboration portability is recomputed when an existing payload changes" do
+    endpoint = "/backend-api/codex/responses"
+    portable = %{"input" => [encrypted_collaboration_call("followup_task")]}
+    bound = %{"input" => [%{"type" => "unknown", "encrypted_content" => "synthetic-bound"}]}
+
+    for update <- [&RequestOptions.for_payload/3, &RequestOptions.retarget/3] do
+      options = RequestOptions.build(%{}, endpoint, portable)
+      assert options.payload_context.portable_full_history?
+      options = update.(options, endpoint, bound)
+      refute options.payload_context.portable_full_history?
+      assert update.(options, endpoint, portable).payload_context.portable_full_history?
+    end
+  end
+
+  defp encrypted_collaboration_call(name) do
+    %{"type" => "function_call", "namespace" => "collaboration", "name" => name, "status" => "completed", "call_id" => "call_synthetic_collaboration", "arguments" => "{}", "encrypted_content" => "synthetic-collaboration-cipher"}
+  end
+
+  defp assert_history_portability(payload, expected) do
+    endpoint = "/backend-api/codex/responses"
+    base = RequestOptions.build(%{}, endpoint, %{})
+
+    for options <- [RequestOptions.build(%{}, endpoint, payload), RequestOptions.for_payload(base, endpoint, payload), RequestOptions.retarget(base, endpoint, payload)] do
+      assert options.payload_context.portable_full_history? == expected
+    end
+  end
+
   @identity_id "00000000-0000-0000-0000-000000000002"
-  @effective_model "gpt-6-sol"
+  @effective_model "gpt-6.1-sol"
   @reset_probe_route_class "proxy_http"
 
   setup do
@@ -1376,7 +1554,7 @@ defmodule CodexPooler.Gateway.Payloads.RequestOptionsTest do
         {@assignment_id, 123, @effective_model, @reset_probe_route_class},
         {@assignment_id, @identity_id, nil, @reset_probe_route_class},
         {@assignment_id, @identity_id, " ", @reset_probe_route_class},
-        {@assignment_id, @identity_id, " gpt-6-sol", @reset_probe_route_class},
+        {@assignment_id, @identity_id, " gpt-6.1-sol", @reset_probe_route_class},
         {@assignment_id, @identity_id, 123, @reset_probe_route_class},
         {@assignment_id, @identity_id, @effective_model, nil},
         {@assignment_id, @identity_id, @effective_model, " "},

@@ -11,6 +11,8 @@ defmodule CodexPooler.Gateway.Transports.Streaming.StreamRelay do
   @type stream_write_result ::
           {:ok, relay_state()}
           | {:error, term()}
+          | {:error, term(), relay_state()}
+          | {:local_stream_failure, relay_state(), :native_preamble_limit_exceeded}
           | {:retry_first_event, StreamProtocol.terminal_failure()}
           | {:terminal_stream_failure, StreamProtocol.terminal_failure()}
           | {:terminal_stream_failure, relay_state(), StreamProtocol.terminal_failure()}
@@ -40,6 +42,7 @@ defmodule CodexPooler.Gateway.Transports.Streaming.StreamRelay do
                                                    before_finalize_failure_result()),
           optional(:before_finalize_success) => (relay_state() ->
                                                    before_finalize_success_result()),
+          optional(:observe_termination) => (relay_state(), atom(), term() -> relay_state()),
           optional(:buffer_telemetry_opts) => keyword(),
           optional(:keepalive_interval_ms) => non_neg_integer(),
           optional(:drain_token) => reference() | nil
@@ -96,6 +99,7 @@ defmodule CodexPooler.Gateway.Transports.Streaming.StreamRelay do
   # upstream, let `before_finalize_failure` write whatever terminal the surface
   # already emits for an interruption, then finalize this attempt once.
   defp handle_stream_drain(reason, state, response, chunks, handlers) do
+    state = observe_termination(state, response, handlers, :pooler_stream_drain, reason)
     source_cancel(response)
     finish_stream_parts({:error, state, chunks, reason}, response, handlers)
   end
@@ -103,14 +107,15 @@ defmodule CodexPooler.Gateway.Transports.Streaming.StreamRelay do
   defp handle_stream_keepalive(state, response, chunks, handlers) do
     state
     |> handlers.write_keepalive.()
-    |> stream_keepalive_result(state, chunks, response)
+    |> stream_keepalive_result(state, chunks, response, handlers)
     |> finish_stream_parts(response, handlers)
   end
 
-  defp stream_keepalive_result({:ok, state}, _previous_state, chunks, _response),
+  defp stream_keepalive_result({:ok, state}, _previous_state, chunks, _response, _handlers),
     do: {:cont, state, chunks}
 
-  defp stream_keepalive_result({:error, reason}, state, chunks, response) do
+  defp stream_keepalive_result({:error, reason}, state, chunks, response, handlers) do
+    state = observe_termination(state, response, handlers, :downstream_write_error, reason)
     source_cancel(response)
     {:error, state, chunks, {:chunk, reason}}
   end
@@ -118,17 +123,22 @@ defmodule CodexPooler.Gateway.Transports.Streaming.StreamRelay do
   defp handle_stream_message(message, state, response, chunks, handlers) do
     case source_parse(response, message) do
       {:ok, parts} -> stream_parts(state, response, chunks, parts, handlers)
-      {:error, reason} -> finalize_stream_parse_error(state, chunks, reason, handlers)
+      {:error, reason} -> finalize_stream_parse_error(state, chunks, reason, response, handlers)
       :unknown -> stream_upstream(state, response, chunks, handlers)
     end
   end
 
-  defp finalize_stream_parse_error(state, chunks, reason, handlers) do
+  defp finalize_stream_parse_error(state, chunks, reason, response, handlers) do
     reason = stream_parse_error_reason(reason)
+    state = observe_termination(state, response, handlers, :http_stream_error, reason)
 
     case run_before_finalize_failure_hook(state, chunks, reason, handlers) do
       {:success, state, chunks} ->
         stream_finalization_result(finalize_success(handlers, chunks, state), state)
+
+      {:failure, state, chunks, :native_preamble_limit_exceeded = reason} ->
+        source_cancel(response)
+        finish_stream_parts({:error, state, chunks, reason}, response, handlers)
 
       {:failure, state, chunks, reason} ->
         stream_finalization_result(finalize_failure(handlers, chunks, reason, state), state)
@@ -168,8 +178,10 @@ defmodule CodexPooler.Gateway.Transports.Streaming.StreamRelay do
   defp reduce_stream_part({:trailers, _trailers}, {:cont, state, chunks}, _response, _handlers),
     do: {:cont, {:cont, state, chunks}}
 
-  defp reduce_stream_part(:done, {:cont, state, chunks}, _response, _handlers),
-    do: {:halt, {:done, state, chunks}}
+  defp reduce_stream_part(:done, {:cont, state, chunks}, response, handlers) do
+    state = observe_termination(state, response, handlers, :http_body_done, :done)
+    {:halt, {:done, state, chunks}}
+  end
 
   defp stream_write_result({:ok, state}, _previous_state, chunks, data, _response, handlers),
     do: {:cont, {:cont, state, append_stream_chunk(chunks, data, handlers)}}
@@ -205,7 +217,20 @@ defmodule CodexPooler.Gateway.Transports.Streaming.StreamRelay do
     {:halt, {:error, state, append_stream_chunk(chunks, data, handlers), reason}}
   end
 
-  defp stream_write_result({:error, reason}, state, chunks, _data, response, _handlers) do
+  defp stream_write_result({:local_stream_failure, state, reason}, _previous_state, chunks, data, response, handlers) do
+    state = observe_termination(state, response, handlers, :pooler_stream_cancel, reason)
+    source_cancel(response)
+    {:halt, {:error, state, append_stream_chunk(chunks, data, handlers), reason}}
+  end
+
+  defp stream_write_result({:error, reason, state}, _previous_state, chunks, _data, response, handlers) do
+    state = observe_termination(state, response, handlers, :downstream_write_error, reason)
+    source_cancel(response)
+    {:halt, {:error, state, chunks, {:chunk, reason}}}
+  end
+
+  defp stream_write_result({:error, reason}, state, chunks, _data, response, handlers) do
+    state = observe_termination(state, response, handlers, :downstream_write_error, reason)
     source_cancel(response)
     {:halt, {:error, state, chunks, {:chunk, reason}}}
   end
@@ -224,10 +249,19 @@ defmodule CodexPooler.Gateway.Transports.Streaming.StreamRelay do
   defp finish_stream_parts({:cont, state, chunks}, response, handlers),
     do: stream_upstream(state, response, chunks, handlers)
 
-  defp finish_stream_parts({:done, state, chunks}, _response, handlers) do
+  defp finish_stream_parts({:done, state, chunks}, response, handlers) do
     case run_before_finalize_success_hook(state, chunks, handlers) do
       {:ok, state, chunks} ->
         stream_finalization_result(finalize_success(handlers, chunks, state), state)
+
+      {:failure, state, chunks, :native_preamble_limit_exceeded = reason} ->
+        state = observe_termination(state, response, handlers, :pooler_stream_cancel, reason)
+        source_cancel(response)
+        finish_stream_parts({:error, state, chunks, reason}, response, handlers)
+
+      {:failure, state, chunks, {:chunk, reason} = failure} ->
+        state = observe_termination(state, response, handlers, :downstream_write_error, reason)
+        stream_finalization_result(finalize_failure(handlers, chunks, failure, state), state)
 
       {:failure, state, chunks, reason} ->
         stream_finalization_result(finalize_failure(handlers, chunks, reason, state), state)
@@ -238,10 +272,13 @@ defmodule CodexPooler.Gateway.Transports.Streaming.StreamRelay do
     handlers.first_event_retry.(state, RetainedBody.read(chunks), failure)
   end
 
-  defp finish_stream_parts({:error, state, chunks, reason}, _response, handlers) do
+  defp finish_stream_parts({:error, state, chunks, reason}, response, handlers) do
     case run_before_finalize_failure_hook(state, chunks, reason, handlers) do
       {:success, state, chunks} ->
         stream_finalization_result(finalize_success(handlers, chunks, state), state)
+
+      {:failure, state, chunks, :native_preamble_limit_exceeded = local_reason} when reason != local_reason ->
+        finish_stream_parts({:error, state, chunks, local_reason}, response, handlers)
 
       {:failure, state, chunks, reason} ->
         stream_finalization_result(finalize_failure(handlers, chunks, reason, state), state)
@@ -291,6 +328,13 @@ defmodule CodexPooler.Gateway.Transports.Streaming.StreamRelay do
         {:failure, state, chunks, reason}
     end
   end
+
+  # WebsocketBridgeStream shares the relay protocol, but its :done is not an
+  # HTTP body end. Only Req's actual async source can supply this observation.
+  defp observe_termination(state, %Req.Response{body: %Req.Response.Async{}}, %{observe_termination: callback}, source, reason),
+    do: callback.(state, source, reason)
+
+  defp observe_termination(state, _response, _handlers, _source, _reason), do: state
 
   defp finalize_success(%{finalize_success: callback}, chunks, state)
        when is_function(callback, 2),

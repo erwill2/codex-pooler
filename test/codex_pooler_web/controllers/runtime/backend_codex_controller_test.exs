@@ -34,6 +34,7 @@ defmodule CodexPoolerWeb.Runtime.BackendCodexControllerTest do
   alias CodexPooler.Upstreams.Quota.Windows.EvidenceStore
   alias CodexPooler.Upstreams.Quota.Windows.UsageCoherence
   alias Ecto.Adapters.SQL.Sandbox, as: Sandbox
+  alias Finch.Pool.Manager, as: FinchPoolManager
 
   import Ecto.Query
   import ExUnit.CaptureLog
@@ -44,6 +45,7 @@ defmodule CodexPoolerWeb.Runtime.BackendCodexControllerTest do
   alias CodexPooler.Accounting.{Attempt, Request, RequestLogFact, RequestLogs}
   alias CodexPooler.Accounting.LedgerEntry
   alias CodexPooler.Audit.AuditEvent
+  alias CodexPooler.Events.OutboxDispatcher
   alias CodexPooler.FakeUpstream
   alias CodexPooler.Files
   alias CodexPooler.Files.FileRecord
@@ -263,6 +265,17 @@ defmodule CodexPoolerWeb.Runtime.BackendCodexControllerTest do
       "type" => "server_error"
     }
   }
+
+  setup context do
+    if context[:committed_event_dispatcher] do
+      CodexPooler.DataCase.stop_sandbox(context.sandbox_owner, context.sandbox_settings_cache)
+      owner = Sandbox.start_owner!(Repo, sandbox: false, shared: true)
+      on_exit(fn -> Sandbox.stop_owner(owner) end)
+      start_supervised!({OutboxDispatcher, enabled: true, name: nil})
+    end
+
+    :ok
+  end
 
   @tag :native_sse_epoch_stale
   test "native SSE epoch-stale refusal after authentication returns 401 without upstream work" do
@@ -6357,6 +6370,70 @@ defmodule CodexPoolerWeb.Runtime.BackendCodexControllerTest do
     refute inspect(request.request_metadata) =~ "secret-header-value"
   end
 
+  for {transport, stream?, route_class} <- [{"http_json", false, "proxy_http"}, {"http_sse", true, "proxy_stream"}] do
+    test "a cold upstream pool timeout settles the #{transport} request and releases its half-open probe", %{conn: conn} do
+      upstream = start_upstream(FakeUpstream.json_response(%{}))
+      setup = gateway_setup(upstream)
+      circuit = half_open_circuit!(setup, setup.assignment) |> Ecto.Changeset.change(route_class: unquote(route_class)) |> Repo.update!()
+      finch = start_gateway_finch!(upstream)
+      manager = FinchPoolManager.manager_name(finch)
+      payload = %{"model" => setup.model.exposed_model_id, "input" => native_text_input("cold pool fixture"), "stream" => unquote(stream?)}
+
+      :ok = :sys.suspend(manager)
+
+      try do
+        {conn, logs} = with_log(fn -> conn |> auth(setup) |> post("/backend-api/codex/responses", payload) end)
+        assert_local_pool_failure!(conn, logs, setup, unquote(transport), "pool_not_available", "cold pool fixture")
+      after
+        :ok = :sys.resume(manager)
+      end
+
+      assert FakeUpstream.count(upstream) == 0
+
+      # Admission creates the generation. A neutral completion keeps it and relinquishes just this request's slot.
+      assert %{status: "half_open", failure_count: 1, success_count: 0, probe_admission_ids: [], probe_generation: generation, metadata: %{"probe_in_flight_count" => 0}} = Repo.reload!(circuit)
+      assert is_binary(generation)
+    end
+  end
+
+  for {transport, stream?} <- [{"http_json", false}, {"http_sse", true}] do
+    test "an exhausted HTTP/1 pool settles the #{transport} request without sending it upstream", %{conn: conn} do
+      release_ref = make_ref()
+      held = FakeUpstream.timeout_after_sse_headers(notify: self(), release_ref: release_ref)
+      upstream = start_upstream(FakeUpstream.strict_sequence([held, {:raw_body, 204, "", []}]))
+      setup = gateway_setup(upstream)
+      fallback_upstream = start_upstream(FakeUpstream.json_response(%{}))
+      fallback = gateway_upstream(setup.pool, fallback_upstream, "upstream-token-pool-fallback", compact?: false)
+      prime_routing_quota!(fallback.identity)
+      use_routing_strategy!(setup.pool, "bridge_ring", 2)
+      put_model_source_assignments!(setup.model, [setup.assignment, fallback.assignment])
+      request_id = seed_with_assignment_order([setup.assignment.id, fallback.assignment.id])
+      finch = start_gateway_finch!(upstream, size: 1, count: 1)
+      url = FakeUpstream.url(upstream)
+      options = [finch: [name: finch], retry: false, receive_timeout: @detection_timeout_ms]
+
+      # Hold the only connection through response headers and keep it checked out through the gateway's deadline.
+      {:ok, occupant} = Req.get(url, [into: :self] ++ options)
+      assert_receive {:fake_upstream_timeout_barrier, :after_sse_headers, handler, ^release_ref}, @detection_timeout_ms
+      on_exit(fn -> send(handler, {:fake_upstream_release_timeout, release_ref}) end)
+
+      try do
+        payload = %{"model" => setup.model.exposed_model_id, "input" => native_text_input("pool checkout fixture"), "stream" => unquote(stream?)}
+        {conn, logs} = with_log(fn -> conn |> put_req_header("x-request-id", request_id) |> auth(setup) |> post("/backend-api/codex/responses", payload) end)
+        assert_local_pool_failure!(conn, logs, setup, unquote(transport), "pool_checkout_timeout", "pool checkout fixture")
+        assert FakeUpstream.count(upstream) == 1
+        assert FakeUpstream.count(fallback_upstream) == 0
+        refute Repo.exists?(from(c in RoutingCircuitState, where: c.pool_id == ^setup.pool.id))
+      after
+        send(handler, {:fake_upstream_release_timeout, release_ref})
+      end
+
+      assert Enum.to_list(occupant.body) == []
+      assert {:ok, %Req.Response{status: 204}} = Req.get(url, options)
+      assert :ok = FakeUpstream.verify!(upstream)
+    end
+  end
+
   test "POST /backend-api/codex/responses keeps pre-header receive timeout as network error" do
     release_ref = make_ref()
 
@@ -11574,6 +11651,8 @@ defmodule CodexPoolerWeb.Runtime.BackendCodexControllerTest do
     assert request.last_error_code == "upstream_network_error"
   end
 
+  @tag committed_event_dispatcher: true
+  @tag slow: "observes the real one-second outbox poll before releasing the held routing circuit"
   test "POST /backend-api/codex/responses finalizes reservation when all planned candidates reject at circuit begin",
        %{
          conn: conn
@@ -11843,6 +11922,8 @@ defmodule CodexPoolerWeb.Runtime.BackendCodexControllerTest do
            ) == 0
   end
 
+  @tag committed_event_dispatcher: true
+  @tag slow: "observes the real one-second outbox poll before releasing the held routing circuit"
   test "POST /backend-api/codex/responses retries the next planned candidate after circuit begin rejects",
        %{
          conn: conn
@@ -12137,10 +12218,18 @@ defmodule CodexPoolerWeb.Runtime.BackendCodexControllerTest do
         "response" => body
       }
 
+      metadata_event = fn metadata -> {"response.metadata", %{"type" => "response.metadata", "response_id" => body["id"], "metadata" => metadata}} end
+
+      stream_events = [
+        metadata_event.(%{"type" => "safety_buffering", "use_cases" => [], "reasons" => ["synthetic"]}),
+        metadata_event.(%{"type" => "safety_buffering_released"}),
+        {"response.completed", event}
+      ]
+
       upstream_mode =
         if stream? do
           FakeUpstream.sse_stream(
-            [{"response.completed", event}],
+            stream_events,
             headers: [{"x-codex-turn-state", response_turn_state} | response_headers]
           )
         else
@@ -12185,11 +12274,13 @@ defmodule CodexPoolerWeb.Runtime.BackendCodexControllerTest do
         assert get_resp_header(response, "cache-control") == ["no-cache"]
         assert ["text/event-stream" <> _suffix] = get_resp_header(response, "content-type")
 
-        assert {"response.completed", ^event} =
-                 response.resp_body
-                 |> String.split("\n\n", trim: true)
-                 |> Enum.map(&SSEParser.stream_block_event/1)
-                 |> Enum.find(fn {event_type, _decoded} -> event_type == "response.completed" end)
+        relayed_events =
+          response.resp_body
+          |> String.split("\n\n", trim: true)
+          |> Enum.map(&SSEParser.stream_block_event/1)
+          |> Enum.filter(fn {event_type, _decoded} -> event_type in ["response.metadata", "response.completed"] end)
+
+        assert relayed_events == stream_events
       else
         assert get_resp_header(response, "x-models-etag") == []
         assert ["application/json" <> _suffix] = get_resp_header(response, "content-type")
@@ -13259,6 +13350,30 @@ defmodule CodexPoolerWeb.Runtime.BackendCodexControllerTest do
 
     assert get_in(request.request_metadata, ["quota_decision", "routing_state"]) ==
              "weekly_only_probe"
+  end
+
+  for days <- [30, 31] do
+    @tag :monthly_duration
+    test "reconciles a #{days}-day primary before ordinary generation", %{conn: conn} do
+      days = unquote(days)
+      minutes = days * 1440
+      primary = %{"used_percent" => 25, "limit_window_seconds" => minutes * 60, "reset_at" => System.system_time(:second) + 3600}
+      usage = %{"rate_limit" => %{"allowed" => true, "limit_reached" => false, "primary_window" => primary}}
+      upstream = start_windowless_lifecycle_upstream(usage, "resp_duration")
+      setup = gateway_setup(upstream, quota?: false)
+      assert {:ok, identity} = PoolReconciliation.refresh_quota_from_usage(setup.identity, setup.assignment)
+      assert [%{window_minutes: ^minutes, source: "codex_usage_api", reset_at: %DateTime{}}] = QuotaWindows.list_quota_windows(identity)
+      assert Enum.map(FakeUpstream.requests(upstream), &{&1.method, &1.path}) == [{"GET", "/backend-api/wham/usage"}, {"GET", "/backend-api/codex/usage"}]
+      response = conn |> auth(setup) |> post("/backend-api/codex/responses", %{"model" => setup.model.exposed_model_id, "input" => native_text_input("synthetic")})
+
+      if days == 30 do
+        assert %{"id" => "resp_duration"} = json_response(response, 200)
+        assert model_dispatch_count(upstream) == 1
+      else
+        assert %{"error" => %{"code" => "quota_evidence_unavailable"}} = json_response(response, 503)
+        assert model_dispatch_count(upstream) == 0
+      end
+    end
   end
 
   test "POST /backend-api/codex/responses routes monthly-only account primary quota evidence",
@@ -15314,6 +15429,32 @@ defmodule CodexPoolerWeb.Runtime.BackendCodexControllerTest do
     end)
 
     transport_failure
+  end
+
+  defp assert_local_pool_failure!(conn, logs, setup, transport, reason, private_input) do
+    assert %{"error" => %{"code" => "upstream_request_failed", "message" => "upstream request failed"}} = json_response(conn, 502)
+    refute conn.resp_body =~ reason
+    assert logs =~ "reason=#{reason}"
+    refute logs =~ private_input
+
+    assert [%Request{status: "failed", transport: ^transport, retry_count: 0, last_error_code: "upstream_network_error"} = request] = Repo.all(from(r in Request, where: r.pool_id == ^setup.pool.id))
+    assert [%Attempt{status: "failed", network_error_code: "upstream_network_error"} = attempt] = Repo.all(from(a in Attempt, where: a.request_id == ^request.id))
+    assert attempt.pool_upstream_assignment_id == setup.assignment.id
+    assert_transport_failure_metadata!(attempt, %{"phase" => "request", "reason" => reason})
+    refute Repo.exists?(from(d in BridgeDemotion, where: d.pool_id == ^setup.pool.id))
+  end
+
+  defp start_gateway_finch!(upstream, pool_overrides \\ []) do
+    # A distinct connect timeout gives these requests a dedicated Req pool name.
+    connect_timeout = 20_000 + System.unique_integer([:positive])
+    CodexPooler.TestAppEnv.restore_on_exit(OperationalSettings)
+    settings = %{OperationalSettings.current() | upstream_connect_timeout_ms: connect_timeout, upstream_pool_timeout_ms: 25}
+    Application.put_env(:codex_pooler, OperationalSettings, settings: settings)
+    pool_options = OperationalSettings.upstream_http_pool_options(FakeUpstream.url(upstream), transport_opts: [timeout: connect_timeout])
+    options = Keyword.merge(Req.Finch.pool_options([]), pool_options)
+    finch = Req.Finch.pool_name(options)
+    start_supervised!({Finch, name: finch, pools: %{default: Keyword.merge(options, pool_overrides)}})
+    finch
   end
 
   defp assert_safe_transport_failure_metadata!(attempt, forbidden_values) do

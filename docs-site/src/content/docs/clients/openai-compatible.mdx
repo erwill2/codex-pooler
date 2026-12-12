@@ -51,6 +51,8 @@ $env:CODEX_POOLER_API_KEY = "<pool-api-key>"
 
 These commands apply to the current terminal. If the application runs as a service, configure the same variable in that service's environment. The Python, JavaScript and TypeScript examples below use the same code on all supported operating systems.
 
+Check the authenticated `GET /v1/models` response before selecting a model. The examples use `gpt-6.2-sol`. To use `gpt-6.3-astra` or another model, pass its exact `data[].id` as advertised by the Pool.
+
 ## Service tier compatibility
 
 Use `service_tier: "priority"` for priority processing. `fast` is an accepted
@@ -97,6 +99,7 @@ Use the dedicated setup pages when configuring an agent or editor that has its o
 - [Cline](/clients/cline/)
 - [Continue](/clients/continue/)
 - [DeepSeek Harness](/clients/deepseek-harness/)
+- [Freehand](/clients/freehand/)
 - [Goose](/clients/goose/)
 - [Hermes Agent](/clients/hermes/)
 - [Kilo Code](/clients/kilo-code/)
@@ -108,6 +111,7 @@ Use the dedicated setup pages when configuring an agent or editor that has its o
 - [Pi](/clients/pi/)
 - [Trae](/clients/trae/)
 - [Windmill AI](/clients/windmill/)
+- [Home Assistant](/clients/home-assistant/)
 
 ## Python SDK
 
@@ -122,7 +126,7 @@ client = OpenAI(
 )
 
 response = client.responses.create(
-    model="gpt-6.1-sol",
+    model="gpt-6.2-sol",
     input="Write a short setup confirmation.",
 )
 
@@ -140,7 +144,7 @@ const client = new OpenAI({
 });
 
 const response = await client.responses.create({
-  model: "gpt-6.1-sol",
+  model: "gpt-6.2-sol",
   input: "Write a short setup confirmation.",
 });
 
@@ -159,7 +163,7 @@ const pooler = createOpenAI({
 });
 
 const { text } = await generateText({
-  model: pooler.responses("gpt-6.1-sol"),
+  model: pooler.responses("gpt-6.2-sol"),
   allowSystemInMessages: true,
   providerOptions: {
     openai: {
@@ -184,7 +188,12 @@ console.log(text);
 Codex Pooler accepts these OpenAI cache controls as public input. For
 account-backed requests, it adapts the explicit controls automatically before
 upstream dispatch while preserving `prompt_cache_key` independently from Pool
-routing affinity. GPT-6 model ids are passed through to the Pool catalog and
+routing affinity. Supported content-part `prompt_cache_breakpoint` objects
+accept an optional `ttl` of `"30m"` or `"12h"`; the top-level
+`prompt_cache_options.ttl` accepts the same values. A breakpoint can omit its
+`ttl` to use the request default. Account-backed dispatch removes these explicit
+controls, so accepting `"12h"` does not guarantee a twelve-hour provider cache
+lifetime. GPT-6 model ids are passed through to the Pool catalog and
 assignment policy; naming one here does not guarantee that every Pool has an
 eligible account for that model.
 
@@ -221,7 +230,7 @@ effort unchanged and retain earlier update messages when replaying history:
 
 ```ts
 const result = await generateText({
-  model: pooler.responses("gpt-6.1-sol"),
+  model: pooler.responses("gpt-6.2-sol"),
   reasoning: "low",
   allowSystemInMessages: true,
   providerOptions: { openai: { store: false } },
@@ -259,7 +268,7 @@ on every generation that participates in the tool loop:
 
 ```ts
 const result = await generateText({
-  model: pooler.responses("gpt-6.1-sol"),
+  model: pooler.responses("gpt-6.2-sol"),
   providerOptions: {
     openai: { store: false },
   },
@@ -294,6 +303,12 @@ named standalone item requires a nonblank `name` and an `output` field, permits
 `null`, or a nonblank string. Blank or non-string values and standalone `result`
 reject before dispatch. Classification and debug summaries remain metadata-only.
 This does not expand general Responses parity or prove provider-live acceptance.
+
+### Namespaced tool calls
+
+Responses JSON, SSE item events and terminal output, and websocket events preserve an explicit provider `namespace` on `function_call` and `custom_tool_call` items. If it is absent or `null`, Codex Pooler restores it from the request's declared namespace only when the tool name identifies one declaration. A function name shared with a top-level function or another namespace stays unchanged rather than guessing. Names, argument strings and custom input remain unchanged in Full and Lite serving modes.
+
+On replay, Full and Lite preserve an explicit `status: "completed"` on `function_call` and `custom_tool_call` items. An omitted status stays absent. Pooler continues to remove `incomplete` from these replay items.
 
 ### Asynchronous tool flags
 
@@ -435,7 +450,7 @@ const pooler = createOpenAI({
 });
 
 const result = await generateText({
-  model: pooler.responses("gpt-6.1-sol"),
+  model: pooler.responses("gpt-6.2-sol"),
   providerOptions: {
     openai: {
       store: false,
@@ -451,6 +466,8 @@ const compaction = result.content.find(
 ```
 
 The serialized request must contain visible input followed by exactly one final `{"type":"compaction_trigger"}` item. Non-terminal, duplicate, trigger-only, hidden-only, or otherwise malformed placement returns an OpenAI-shaped `400 invalid_request` on `input` before upstream dispatch.
+
+The OpenAI SDK’s `responses.compact()` method calls `/v1/responses/compact` when configured with Pooler’s public `/v1` base URL. That endpoint returns `404 unsupported_endpoint`. On the supported trigger route, Pooler omits a caller-supplied `safety_identifier`. The Codex backend rejected this field on `gpt-6-luna` compaction requests in both Full and Lite over HTTP SSE and websocket. Clients cannot use it to identify an end user to the provider through this route.
 
 Successful non-streaming HTTP returns a completed Responses JSON object containing the normalized compaction item. Public SSE follows the Responses streaming grammar the official SDK stream helpers expect: `response.created` with an empty output, `response.output_item.added` and `response.output_item.done` for the compaction item at `output_index` 0, then `response.completed` and `[DONE]`. Narrow Responses websocket completion emits the same four Responses events without the HTTP `[DONE]` sentinel. Direct `POST /v1/responses/compact` remains unsupported.
 
@@ -480,6 +497,8 @@ The OpenAI-compatible `/v1` surface supports or translates selected routes only:
 
 The `/v1` surface is compatibility over Codex routing, not a separate OpenAI engine. Supported requests still require a Pool API key and a Pool with eligible upstream capacity for the requested model.
 
+`GET /v1/files` returns the complete set of visible, unexpired files for the authenticated Pool API key in one page, with `has_more: false`. SDK iteration stops after that page; the endpoint does not provide cursor pagination.
+
 ### Request metadata
 
 `POST /v1/responses`, the Responses websocket and `POST /v1/chat/completions`
@@ -491,6 +510,22 @@ dispatch on `metadata`, with the OpenAI API's error code: `invalid_type`,
 `string_above_max_length`. An accepted value is not forwarded, because the
 upstream rejects the parameter, and it is neither stored nor echoed in the
 response.
+
+### Responses request compatibility
+
+The optional top-level `user` field on `POST /v1/responses` accepts a string or
+`null` and is discarded before dispatch. It does not establish ownership,
+permissions or routing identity. Other `user` shapes are rejected before
+upstream dispatch. The field is discarded before dispatch; it does not replace
+or populate `safety_identifier` or `prompt_cache_key`.
+
+These top-level Responses request fields are recognized and not supported:
+`background`, `background_options`, `context_management`, `conversation`,
+`image`, `max_tool_calls`, `prompt` and `top_logprobs`. A request that carries
+one, over HTTP or in a Responses websocket `response.create`, is rejected
+before upstream dispatch with `400 unsupported_parameter` and the field name in
+`param`; none of them is forwarded or silently dropped. A top-level field the
+adapter does not recognize is rejected the same way.
 
 ### Chat Completions request compatibility
 
@@ -507,6 +542,14 @@ Both shapes return Chat Completions JSON or SSE. `stream_options.include_usage`
 controls the terminal streamed usage chunk and is not forwarded upstream.
 Successful function or custom-tool turns return `finish_reason: "tool_calls"`,
 including streams whose terminal event omits the output list.
+
+Buffered Chat replies build `choices[].message.content` from the `output_text`
+parts of Responses message items. Clients can replay that visible text and the
+returned `tool_calls` with the matching tool results. Chat ignores the
+provider-specific assistant message fields `reasoning`, `reasoning_text`, and
+`reasoning_content` during replay.
+
+An upstream `response.failed` or `error` event ends a Chat stream with a sanitized nested error, including after text or tool output has already arrived. No successful `finish_reason` or `[DONE]` follows that error. Clients must handle an exception during iteration and treat already-delivered output as incomplete; Pooler does not retry after visible output.
 
 Streamed function arguments and custom-tool input can be completed from the
 upstream's final argument, item, or completed-response snapshot. Pooler appends
@@ -546,30 +589,63 @@ A `file` part in a `tool` message returns `invalid_request`.
 
 ### Image generation and edits
 
-Use `gpt-image-2.5-flare` for current image examples, or select `gpt-image-2.5-sunburst` explicitly. Both [Flare](https://developers.openai.com/api/docs/models/gpt-image-2.5-flare) and [Sunburst](https://developers.openai.com/api/docs/models/gpt-image-2.5-sunburst) are accepted; `gpt-image-2`, `gpt-image-1.5`, `gpt-image-1`, and `gpt-image-1-mini` remain available for compatibility. Media identifiers do not have to appear in the Pool's model catalog for these translated routes to work.
+Use `gpt-image-2.6-flare` for current image examples, or select `gpt-image-2.6-sunburst` explicitly. Both [Flare](https://developers.openai.com/api/docs/models/gpt-image-2.6-flare) and [Sunburst](https://developers.openai.com/api/docs/models/gpt-image-2.6-sunburst) are accepted; `gpt-image-2`, `gpt-image-1.5`, `gpt-image-1`, and `gpt-image-1-mini` remain available for compatibility. Media identifiers do not have to appear in the Pool's model catalog for these translated routes to work.
 
 ```js
 const image = await client.images.generate({
-  model: "gpt-image-2.5-flare",
+  model: "gpt-image-2.6-flare",
   prompt: "A simple watercolor landscape",
   size: "1024x1024",
   quality: "medium",
 });
 ```
 
-For GPT Image 2.5, the translated Images routes accept `auto` or custom `WIDTHxHEIGHT` sizes: both edges must be multiples of 16, neither may exceed 3840 pixels, the aspect ratio must stay between 1:3 and 3:1, and the total area must be between 655,360 and 8,294,400 pixels. Resolutions above `2560x1440` are experimental upstream. Quality accepts `auto`, `low`, `medium`, `high`, `xhigh`, and `max`. Older models retain the three standard sizes plus `auto`, with quality up to `high`. Requests still produce one image. The dated identifiers `gpt-image-2.5-flare-2026-09-08` and `gpt-image-2.5-sunburst-2026-09-08` use the same adapter options as their aliases.
+For GPT Image 2.6, the translated Images routes accept `auto` or custom `WIDTHxHEIGHT` sizes: both edges must be multiples of 16, neither may exceed 3840 pixels, the aspect ratio must stay between 1:3 and 3:1, and the total area must be between 655,360 and 8,294,400 pixels. Resolutions above `2560x1440` are experimental upstream. Quality accepts `auto`, `low`, `medium`, `high`, `xhigh`, and `max`. Older models retain the three standard sizes plus `auto`, with quality up to `high`. Requests still produce one image.
 
-Standard `gpt-image-2.5-flare`, `gpt-image-2.5-sunburst`, and `gpt-image-2` generation and edit requests use the native Codex image service. Uploaded edit images are forwarded transiently as image data URLs. Accepted `size` and `quality` values are forwarded unchanged. The backend accepts these options but has returned `quality: low` and `1254x1254` even when higher quality and custom dimensions were requested. Acceptance does not establish output adherence; inspect the returned `size` and `quality` fields and decoded image dimensions rather than treating request values as measured output. The native Codex service is distinct from the public OpenAI Images API.
+Standard `gpt-image-2.6-flare`, `gpt-image-2.6-sunburst`, and `gpt-image-2` generation and edit requests use the native Codex image service. Uploaded edit images are forwarded transiently as image data URLs. Accepted `size` and `quality` values are forwarded unchanged. The backend can return a different quality or size than requested. Acceptance does not establish output adherence; inspect the returned `size` and `quality` fields and decoded image dimensions rather than treating request values as measured output. The native Codex service is distinct from the public OpenAI Images API.
 
-Edits with `mask` use a Full Responses host and explicitly request the image generation tool. Codex Pooler chooses an eligible Full host without changing Pool serving-mode overrides. If no eligible Full host is available under the configured model and serving policy, the request fails before upstream dispatch or accounting reservation with `400 unsupported_parameter` and `param: "mask"`. Unmasked GPT Image 2/2.5 edits remain on the native image route.
+Image edits accept at most 50 MiB (52,428,800 bytes) across all uploaded images and the optional mask, in both Full and Lite modes. Larger uploads return `413 request_too_large` before image encoding, upstream dispatch, or accounting reservation. The limit counts file bytes together, so splitting images across `image[]` parts does not increase it.
+
+Edits with `mask` use a Full Responses host and explicitly request the image generation tool. Codex Pooler chooses an eligible Full host without changing Pool serving-mode overrides. If no eligible Full host is available under the configured model and serving policy, the request fails before upstream dispatch or accounting reservation with `400 unsupported_parameter` and `param: "mask"`. Unmasked GPT Image 2/2.6 edits remain on the native image route.
 
 A mask identifies editable regions through transparent pixels while opaque pixels indicate areas to preserve. Supply a mask with the same dimensions and format as the source image, and describe the intended edit clearly in the prompt. Image editing is generative: inspect the output rather than assuming exact pixel preservation. Codex Pooler forwards the original mask as `input_image_mask`; it does not invert alpha, append it as an ordinary reference image, or rewrite the prompt.
 
-`input_fidelity` is accepted only for `gpt-image-1` and `gpt-image-1.5`. Omit it for `gpt-image-2`, which [always processes image inputs at high fidelity](https://developers.openai.com/api/docs/guides/image-generation#image-input-fidelity), and for `gpt-image-1-mini`, which does not support the option. Codex Pooler also rejects configurable `input_fidelity` for both GPT Image 2.5 models; this is an adapter limitation, not a claim about their public OpenAI API capabilities. Unsupported model/option combinations are rejected before dispatch.
+`input_fidelity` is accepted only for `gpt-image-1` and `gpt-image-1.5`. Omit it for `gpt-image-2`, which [always processes image inputs at high fidelity](https://developers.openai.com/api/docs/guides/image-generation#image-input-fidelity), and for `gpt-image-1-mini`, which does not support the option. Codex Pooler also rejects configurable `input_fidelity` for both GPT Image 2.6 models; this is an adapter limitation, not a claim about their public OpenAI API capabilities. Unsupported model/option combinations are rejected before dispatch.
 
-The bundled pricing catalog includes standard and batch text/image token rates for both GPT Image 2.5 models. These separate modality prices are validated but are not converted into generic token pricing snapshots. Native Images requests retain reported aggregate token usage when available, but do not borrow the routing host's language-model rates; without supported image pricing, dollar cost remains unavailable rather than zero. Batch prices in the catalog do not enable the unsupported `/v1/batches` API.
+The bundled pricing catalog includes standard text/image token rates for both GPT Image 2.6 models. These separate modality prices are validated but are not converted into generic token pricing snapshots. Native Images requests retain reported aggregate token usage when available, but do not borrow the routing host's language-model rates; without supported image pricing, dollar cost remains unavailable rather than zero. Batch prices elsewhere in the catalog do not enable the unsupported `/v1/batches` API.
 
-Image responses contain base64 image data. `response_format` may be omitted or set to `b64_json`; `url` and other values are rejected. The optional `user` hint accepts a string or null and is discarded before dispatch; it does not establish ownership or routing identity. Unsupported options, including image streaming and output compression, are rejected rather than silently ignored.
+Image responses contain base64 image data. For generation and edits, `output_format` may be omitted or set to `png`. Explicit PNG is forwarded to the native image service or translated image tool, including requests from the bundled Codex ImageGen script. Other output formats are rejected: accepting a format parameter upstream does not guarantee that the returned bytes use that encoding. Codex Pooler does not transcode images. `response_format` is a separate setting and may be omitted or set to `b64_json`; `url` and other values are rejected. The optional `user` hint accepts a string or null and is discarded before dispatch; it does not establish ownership or routing identity. Unsupported options, including image streaming and output compression, are rejected rather than silently ignored.
+
+GPT Image 2.6 support on `/v1/images` covers the options above. Its public OpenAI API features such as `complexity`, markup-guided edits, SVG output, and animated GIF output are outside this adapter's supported subset. Native Codex image requests have a separate passthrough contract.
+
+Both native Images responses and translated Responses tool results are checked for base64-encoded PNG, JPEG, or WebP structure before success is recorded. If any final image result is missing or malformed, the entire response fails with `502 image_generation_failed`; valid images are not returned as a partial success. Result URLs are not downloaded or relabeled as base64.
+
+#### Codex ImageGen script
+
+The ImageGen Python script bundled with Codex uses the OpenAI SDK. Configure its connection in the environment that launches the script; the chat provider's `base_url` in Codex's `config.toml` does not configure this SDK client.
+
+With your Pool API key already available as `CODEX_POOLER_API_KEY`, set:
+
+**macOS / Linux / WSL**
+
+```bash
+export OPENAI_BASE_URL="https://codex-pooler.example.com/v1"
+export OPENAI_API_KEY="${CODEX_POOLER_API_KEY:?Set CODEX_POOLER_API_KEY first}"
+```
+
+**Windows PowerShell**
+
+```powershell
+if (-not $env:CODEX_POOLER_API_KEY) { throw "Set CODEX_POOLER_API_KEY first" }
+$env:OPENAI_BASE_URL = "https://codex-pooler.example.com/v1"
+$env:OPENAI_API_KEY = $env:CODEX_POOLER_API_KEY
+```
+
+For a local instance, use `http://localhost:4000/v1`. These variables select the endpoint and credentials for SDK clients launched from that environment. If Codex launches the script, make them available to that Codex process too; an unrelated terminal does not update a running desktop app.
+
+Use the existing script's `generate` or `edit` command with `--model gpt-image-2.6-flare` and its default PNG output. `--output-format png` is also accepted. Keep `n=1`; output compression, other output formats and configurable input fidelity for GPT Image 2/2.6 are outside this adapter's supported subset. Choose a new output filename before generating, because an existing file can be detected only after the provider has completed the request.
+
+No additional Pooler skill, plugin, wrapper or JSON configuration is required for this script. This setup does not enable Codex's native image tool or change approval prompts; those remain client concerns. See [Codex provider configuration](/clients/codex-cli-desktop/#custom-provider-name) for native tool availability.
 
 ### Audio transcriptions
 
@@ -641,6 +717,8 @@ Relayed validation errors name a client input index only when its original posit
 ### Responses stream behavior
 
 Streaming `/v1/responses` clients must also handle a terminal `type: "error"` SSE event whose flat fields and nested `error` object both carry the sanitized `server_error` code.
+
+For eligible HTTP SSE requests that carry their full context, Pooler opens a fresh upstream websocket before sending on one that has been open for at least 55 minutes. If the upstream socket still expires, the public failure uses `server_error`. Request logs retain `websocket_connection_limit_reached` for diagnosis, and the expiry is neutral for assignment health. After a partial response, the client can send a fresh request with full conversation context.
 
 The final `response.completed` or `response.incomplete` event carries the response output, as in the OpenAI Responses stream. When the upstream ends a stream with an empty output, Codex Pooler lists in that terminal the items the stream already delivered in `response.output_item.done` events, in `output_index` order and with their ids. SDK stream helpers that read the final response from the terminal event, such as `responses.stream().finalResponse()` in the OpenAI Node SDK, therefore return the streamed output and its `output_text`. A terminal that already lists its output is relayed unchanged. This applies to `POST /v1/responses` SSE and the narrow Responses websocket in both serving modes; the Codex backend routes relay the upstream terminal as sent.
 
@@ -829,7 +907,7 @@ When the Codex backend returns a genuine terminal error, Codex Pooler preserves 
 the value is at most 80 bytes and matches `^[A-Za-z0-9_.-]+$`. Other code values are redacted to `upstream_error`.
 A surviving code may be a Codex-backend value that is not part of the OpenAI platform `ResponseError` enum.
 
-Upstream error messages are replaced with `upstream request failed`, and upstream error types are replaced with
+Except for the narrow exceptions below, upstream error messages are replaced with `upstream request failed`, and upstream error types are replaced with
 `server_error`, except that an upstream refusal answered with a `4xx` status other than `401`, `403`, `404` and
 `429` (for example `400` or `422`) is typed `invalid_request_error`, the class its status names, and an upstream
 `429` is typed `rate_limit_error`, on HTTP and in the `response.failed` event a `/v1/responses` websocket receives
@@ -838,26 +916,29 @@ retried.
 Clients must therefore treat `error.code` as an open string: handle the values they understand and
 keep an unknown-code fallback rather than validating against the platform enum.
 
+A deployment-policy exception applies only to public `/v1/responses` failures with explicit upstream status `403` and a decoded diagnostic object with `error` equal to `middleware_denied`, `reason_code` equal to `request_credential_denied`, and `layer` equal to `l7`. All three values must match exactly; a string code or substring match is insufficient. Additional diagnostic fields are permitted but discarded. The complete HTTP JSON body must be at most 8,192 bytes; for SSE and websocket failures, the complete diagnostic object has the same inclusive bound, including any extra fields. The public error contains only code `model_request_policy_denied`, type `invalid_request_error`, and the fixed message: "The deployment rejected this model request. Ask the administrator to check the model access policy and request settings."
+
+An immediate HTTP rejection remains `403`, including a streaming request rejected before SSE starts. A failed SSE terminal collected for a non-streaming JSON response receives the same fixed `403` error. An already-started SSE response keeps HTTP `200` and its terminal event kind (`response.failed` or `error`) with the fixed error. On the narrow `GET /v1/responses` websocket, a wrapped upstream refusal receives an `error` event with status `403`; an upstream `response.failed` retains that terminal kind with the fixed error. Ordinary `403` failures and wrong-status, incomplete, malformed, or oversized diagnostics keep the generic redaction. Provider messages, identifiers, and other diagnostic fields are not exposed. Native backend routes and Chat Completions are unchanged by this exception.
+
 Public relays construct each `response.failed` envelope from a named-field projection. Unknown event, response,
 error, and usage siblings are excluded. The response identifier is retained only when it is a valid `resp_`
 identifier; otherwise it becomes `resp_failed`. Usage is either `null` or a bounded projection of the declared token
 counters. Content-bearing response fields are empty or `null`: `output` and `tools` are empty arrays, `output_text`
 is an empty string, and `instructions`, `metadata`, `temperature`, and `top_p` are `null`.
 
-Top-level and nested errors are sanitized independently and are never copied between locations. A safe code remains
+In generic terminal redaction, top-level and nested errors are sanitized independently and are never copied between locations. A safe code remains
 unchanged at its original location, while every invalid code becomes `upstream_error`; message and type remain the
-fixed `upstream request failed` and `server_error` values.
+fixed `upstream request failed` and `server_error` values unless a documented exception applies.
 
-One narrow exception applies to `misalignment_policy_violation`. An eligible
+Another narrow exception applies to `misalignment_policy_violation`. An eligible
 direct `400` or `403`, or an exact terminal SSE or websocket failure, is
 health-neutral and non-retryable. Public clients receive the exact code,
 `invalid_request_error`, and the nonblank provider message when available, or a
 fixed safe fallback when it is blank. The error never includes a provider
 `param`, body, or sibling fields. Durable accounting and logs retain only the
-exact code, fixed accounting text, and bounded facts. Every other provider error
-continues to use the generic redaction above.
+exact code, fixed accounting text, and bounded facts. Other provider errors use the generic redaction unless another documented exception applies.
 
-A second narrow exception covers upstream parameter validation. When upstream
+Another narrow exception covers upstream parameter validation. When upstream
 rejects a `POST /v1/responses` or `POST /v1/chat/completions` request before
 any stream starts with HTTP `400`, type `invalid_request_error`, and one of the
 codes `unsupported_value`, `invalid_value`, `unsupported_parameter`,
@@ -977,6 +1058,38 @@ serving mode alike. It admits the item the way upstream validates it:
 Any other shape is rejected before dispatch with `400 invalid_request` on
 `input`. Neither the search query nor the sources are persisted in request
 metadata, logs or operator views.
+
+### Hosted image generation history replay
+
+An `image_generation_call` item is what a Full-served model returns after it
+ran the hosted `image_generation` tool, with the generated image as base64 in
+`result`. A client that sends `response.output` back as the history of its next
+stateless request sends it in `input`, and Codex Pooler forwards it unchanged,
+in the position the client sent it, in Full and Lite serving mode alike. It
+admits the item the way upstream validates it:
+
+- The keys are `type`, `id`, `status`, `action`, `background`,
+  `output_format`, `quality`, `size`, `revised_prompt`, `result`,
+  `encrypted_content` and an optional
+  `internal_chat_message_metadata_passthrough` object. Every field except
+  `type` and `result` may be omitted or `null`.
+- `result` is required and must be a nonblank string. Upstream reads an item
+  without an inline result as a reference to a stored item, which a `/v1`
+  request cannot resolve.
+- `id`, `status` and `encrypted_content` are nonblank strings when present;
+  the other fields are strings. Upstream checks the values of `action`,
+  `background`, `output_format` and `quality` itself and its rejection reaches
+  the client as `400 invalid_value` with the field path.
+- An item the public stream named `image_generation_call` or
+  `image_generation_call_<n>`, because upstream sent it without an id, is
+  replayed without that id.
+
+Any other shape is rejected before dispatch with `400 invalid_request` on
+`input`. The input-token estimate that admits a request against the API key's
+token limits counts a replayed image as one image, with the same fixed
+allowance as an `input_image`, instead of reading its base64 text. Neither the
+image nor the revised prompt is persisted in request metadata, logs or operator
+views.
 
 ### Tool search with deferred tools
 

@@ -18,10 +18,16 @@ defmodule CodexPooler.Gateway.OpenAICompatibility.Responses do
   @reasoning_summaries ~w(auto concise detailed)
   @service_tiers ~w(auto default flex priority scale ultrafast)
   @truncation_modes ~w(auto disabled)
+  @function_tool_name_pattern ~r/\A[A-Za-z0-9_-]{1,128}\z/
   # The type-only built-ins an `allowed_tools` choice may name (Full only). `programmatic_tool_calling` and
   # `web_search_preview` left on 2026-10-06: the Codex backend refuses both tool types on a Full request (findings#333).
   @allowed_tools_builtin_types ~w(web_search image_generation)
-  @locally_unsupported_fields ~w(background context_management conversation max_tool_calls prompt top_logprobs user)
+  # Public Responses request fields `/v1` recognizes and refuses with `unsupported_parameter` on the field. The Codex
+  # backend gives no evidence for their semantics, so none is forwarded or silently dropped: `background` and its
+  # `background_options` (`completion_window`, `continuation_id`; openai-python 3.53.0), `conversation`, `prompt`,
+  # `context_management` (server-side compaction, which the backend runs on Full only), `image` (request-level
+  # `context_compression`; openai-python 3.53.0), `max_tool_calls` and `top_logprobs`.
+  @locally_unsupported_fields ~w(background background_options context_management conversation image max_tool_calls prompt top_logprobs)
 
   # The hosted `web_search` tool keys the provider accepts, in Full and in the Lite manifest alike (direct probe,
   # 2026-10-06: every other key, `zz_probe_unknown_key` and the pre-0.144.0 Codex spelling `index_gated_web_access`
@@ -52,7 +58,9 @@ defmodule CodexPooler.Gateway.OpenAICompatibility.Responses do
          :ok <- Validation.reject_high_impact_fields(payload),
          :ok <- Validation.reject_unsupported_fields(payload, :responses),
          :ok <- Validation.require_model(payload),
+         {:ok, payload} <- discard_user_identifier(payload),
          :ok <- reject_locally_unsupported_fields(payload),
+         :ok <- validate_instructions(payload),
          :ok <- validate_metadata(payload),
          :ok <- validate_access_programs(payload),
          :ok <- validate_prompt_cache_options(payload),
@@ -100,7 +108,7 @@ defmodule CodexPooler.Gateway.OpenAICompatibility.Responses do
         opts
         |> drop_surface()
         |> RequestOptions.build(@endpoint, payload)
-        |> RequestOptions.put_openai_compatibility(custom_tool_namespaces: custom_tool_namespaces(payload))
+        |> RequestOptions.put_openai_compatibility(tool_namespaces: tool_namespaces(payload))
         |> preserve_client_input_coordinates(original_input, Map.get(payload, "input"))
 
       {:ok, %{endpoint: @endpoint, payload: payload, request_options: request_options}}
@@ -121,6 +129,21 @@ defmodule CodexPooler.Gateway.OpenAICompatibility.Responses do
 
   defp expands_input_positions?(%{"role" => "assistant", "tool_calls" => calls}) when is_list(calls), do: length(calls) != 1
   defp expands_input_positions?(_item), do: false
+
+  defp discard_user_identifier(%{"user" => user} = payload) when is_binary(user) or is_nil(user),
+    do: {:ok, Map.delete(payload, "user")}
+
+  defp discard_user_identifier(%{"user" => _user}),
+    do: {:error, Error.invalid_request("user must be a string or null", "user")}
+
+  defp discard_user_identifier(payload), do: {:ok, payload}
+
+  defp validate_instructions(%{"instructions" => instructions}) when is_binary(instructions) or is_nil(instructions), do: :ok
+
+  defp validate_instructions(%{"instructions" => _instructions}),
+    do: {:error, Error.invalid_request("instructions must be a string or null", "instructions")}
+
+  defp validate_instructions(_payload), do: :ok
 
   defp validate_access_programs(%{"access_programs" => programs}) when is_map(programs) do
     cond do
@@ -191,17 +214,17 @@ defmodule CodexPooler.Gateway.OpenAICompatibility.Responses do
   @spec response_from_sse(binary(), RequestOptions.t() | map()) ::
           {:ok, map()} | {:error, Error.reason()}
   def response_from_sse(body, request_options \\ %{}) when is_binary(body) do
-    SSE.response_from_sse(body, custom_tool_namespaces(request_options))
+    SSE.response_from_sse(body, tool_namespaces(request_options))
   end
 
-  @spec restore_custom_tool_call_namespaces(map(), map()) :: map()
-  def restore_custom_tool_call_namespaces(%{} = value, custom_tool_namespaces)
-      when is_map(custom_tool_namespaces) do
+  @spec restore_tool_call_namespaces(map(), map()) :: map()
+  def restore_tool_call_namespaces(%{} = value, tool_namespaces)
+      when is_map(tool_namespaces) do
     value
-    |> restore_nested_response(custom_tool_namespaces)
-    |> restore_nested_item(custom_tool_namespaces)
-    |> restore_output_items(custom_tool_namespaces)
-    |> restore_custom_tool_call_namespace(custom_tool_namespaces)
+    |> restore_nested_response(tool_namespaces)
+    |> restore_nested_item(tool_namespaces)
+    |> restore_output_items(tool_namespaces)
+    |> restore_tool_call_namespace(tool_namespaces)
   end
 
   defp maybe_force_backend_streaming(payload, opts) do
@@ -233,45 +256,49 @@ defmodule CodexPooler.Gateway.OpenAICompatibility.Responses do
   defp backend_streaming_required?(opts) when is_list(opts),
     do: backend_streaming_required?(Map.new(opts))
 
-  defp custom_tool_namespaces(%RequestOptions{
-         openai_compatibility: %{custom_tool_namespaces: custom_tool_namespaces}
+  defp tool_namespaces(%RequestOptions{
+         openai_compatibility: %{tool_namespaces: tool_namespaces}
        })
-       when is_map(custom_tool_namespaces),
-       do: custom_tool_namespaces
+       when is_map(tool_namespaces),
+       do: tool_namespaces
 
-  defp custom_tool_namespaces(%{"tools" => tools}) when is_list(tools),
-    do: custom_tool_namespaces_from_tools(tools)
+  defp tool_namespaces(%{"tools" => tools}) when is_list(tools),
+    do: tool_namespaces_from_tools(tools)
 
-  defp custom_tool_namespaces(%{tools: tools}) when is_list(tools),
-    do: custom_tool_namespaces_from_tools(tools)
+  defp tool_namespaces(%{tools: tools}) when is_list(tools),
+    do: tool_namespaces_from_tools(tools)
 
-  defp custom_tool_namespaces(_value), do: %{}
+  defp tool_namespaces(_value), do: %{}
 
-  defp custom_tool_namespaces_from_tools(tools) do
-    Enum.reduce(tools, %{}, fn
+  # A function name may exist at the top level or in several namespaces. Only
+  # a unique declaration can identify a missing namespace; never guess by order.
+  defp tool_namespaces_from_tools(tools) do
+    tools
+    |> Enum.reduce(%{}, fn
       %{"type" => "namespace", "name" => namespace, "tools" => children}, acc
       when is_binary(namespace) and is_list(children) ->
-        Enum.reduce(children, acc, fn
-          %{"type" => "custom", "name" => name}, child_acc when is_binary(name) ->
-            Map.put(child_acc, name, namespace)
+        Enum.reduce(children, acc, &put_tool_namespace(&1, namespace, &2))
 
-          _child, child_acc ->
-            child_acc
-        end)
-
-      _tool, acc ->
-        acc
+      tool, acc ->
+        put_tool_namespace(tool, nil, acc)
     end)
+    |> Map.reject(fn {_name, namespace} -> is_nil(namespace) end)
   end
 
+  defp put_tool_namespace(%{"type" => type, "name" => name}, namespace, namespaces)
+       when type in ["function", "custom"] and is_binary(name),
+       do: Map.update(namespaces, name, namespace, fn _existing -> nil end)
+
+  defp put_tool_namespace(_tool, _namespace, namespaces), do: namespaces
+
   defp restore_nested_response(%{"response" => %{} = response} = value, namespaces) do
-    Map.put(value, "response", restore_custom_tool_call_namespaces(response, namespaces))
+    Map.put(value, "response", restore_tool_call_namespaces(response, namespaces))
   end
 
   defp restore_nested_response(value, _namespaces), do: value
 
   defp restore_nested_item(%{"item" => %{} = item} = value, namespaces) do
-    Map.put(value, "item", restore_custom_tool_call_namespaces(item, namespaces))
+    Map.put(value, "item", restore_tool_call_namespaces(item, namespaces))
   end
 
   defp restore_nested_item(value, _namespaces), do: value
@@ -279,7 +306,7 @@ defmodule CodexPooler.Gateway.OpenAICompatibility.Responses do
   defp restore_output_items(%{"output" => output} = value, namespaces) when is_list(output) do
     output =
       Enum.map(output, fn
-        %{} = item -> restore_custom_tool_call_namespaces(item, namespaces)
+        %{} = item -> restore_tool_call_namespaces(item, namespaces)
         item -> item
       end)
 
@@ -288,18 +315,18 @@ defmodule CodexPooler.Gateway.OpenAICompatibility.Responses do
 
   defp restore_output_items(value, _namespaces), do: value
 
-  defp restore_custom_tool_call_namespace(
-         %{"type" => "custom_tool_call", "name" => name} = item,
+  defp restore_tool_call_namespace(
+         %{"type" => type, "name" => name} = item,
          namespaces
        )
-       when is_binary(name) do
+       when type in ["function_call", "custom_tool_call"] and is_binary(name) do
     case {Map.get(item, "namespace"), Map.fetch(namespaces, name)} do
       {nil, {:ok, namespace}} -> Map.put(item, "namespace", namespace)
       {_provider_namespace, _mapping} -> item
     end
   end
 
-  defp restore_custom_tool_call_namespace(value, _namespaces), do: value
+  defp restore_tool_call_namespace(value, _namespaces), do: value
 
   defp normalize_optional_function_tool_booleans(%{"tools" => tools} = payload)
        when is_list(tools) do
@@ -358,6 +385,7 @@ defmodule CodexPooler.Gateway.OpenAICompatibility.Responses do
 
   defp validate_prompt_cache_ttl(:error), do: :ok
   defp validate_prompt_cache_ttl({:ok, "30m"}), do: :ok
+  defp validate_prompt_cache_ttl({:ok, "12h"}), do: :ok
 
   defp validate_prompt_cache_ttl(_ttl),
     do:
@@ -594,21 +622,27 @@ defmodule CodexPooler.Gateway.OpenAICompatibility.Responses do
   end
 
   defp validate_unique_tool_names(tools) do
-    executable_names = executable_tool_names(tools)
+    executable_keys = executable_tool_keys(tools)
     namespace_names = namespace_tool_names(tools)
+    custom_names = MapSet.new(custom_tool_names(%{"tools" => tools}))
 
-    if duplicate_name?(executable_names) or duplicate_name?(namespace_names),
+    ambiguous_custom_name? =
+      executable_keys
+      |> Enum.frequencies_by(fn {_namespace, name} -> name end)
+      |> Enum.any?(fn {name, count} -> count > 1 and MapSet.member?(custom_names, name) end)
+
+    if duplicate_name?(executable_keys) or duplicate_name?(namespace_names) or ambiguous_custom_name?,
       do: {:error, Error.invalid_request("tool names must be unique", "tools")},
       else: :ok
   end
 
-  defp executable_tool_names(tools) do
+  defp executable_tool_keys(tools) do
     Enum.flat_map(tools, fn
       %{"type" => type, "name" => name} when type in ["function", "custom"] ->
-        [name]
+        [{nil, name}]
 
-      %{"type" => "namespace", "tools" => namespace_tools} ->
-        Enum.map(namespace_tools, &Map.fetch!(&1, "name"))
+      %{"type" => "namespace", "name" => namespace, "tools" => namespace_tools} ->
+        Enum.map(namespace_tools, &{namespace, Map.fetch!(&1, "name")})
 
       _tool ->
         []
@@ -751,6 +785,10 @@ defmodule CodexPooler.Gateway.OpenAICompatibility.Responses do
     validate_function_tool(tool)
   end
 
+  defp validate_namespace_tool(%{"type" => "function", "name" => name, "strict" => true} = tool)
+       when is_binary(name),
+       do: validate_function_tool(tool)
+
   defp validate_namespace_tool(%{"type" => "custom"} = tool), do: validate_custom_tool(tool)
 
   defp validate_namespace_tool(_tool),
@@ -772,6 +810,7 @@ defmodule CodexPooler.Gateway.OpenAICompatibility.Responses do
            ]),
          :ok <-
            validate_nonblank_tool_field(tool, "name", "function tool requires a non-empty name"),
+         :ok <- validate_function_tool_name(name),
          :ok <- validate_optional_boolean_tool_field(tool, "strict"),
          :ok <- validate_optional_boolean_tool_field(tool, "defer_loading"),
          :ok <- validate_optional_allowed_callers(tool) do
@@ -779,8 +818,19 @@ defmodule CodexPooler.Gateway.OpenAICompatibility.Responses do
     end
   end
 
+  # Validate the remaining tool fields first; StrictSchema diagnoses the original missing/non-map root afterwards.
+  defp validate_function_tool(%{"type" => "function", "name" => name, "strict" => true} = tool)
+       when is_binary(name),
+       do: validate_function_tool(Map.put(tool, "parameters", %{}))
+
   defp validate_function_tool(_tool),
     do: {:error, Error.invalid_request("function tool requires flat name and parameters", "tools")}
+
+  defp validate_function_tool_name(name) do
+    if Regex.match?(@function_tool_name_pattern, name),
+      do: :ok,
+      else: {:error, Error.invalid_request("function tool names must contain 1 to 128 ASCII letters, digits, underscores or hyphens", "tools")}
+  end
 
   defp validate_custom_tool(tool) do
     with :ok <-

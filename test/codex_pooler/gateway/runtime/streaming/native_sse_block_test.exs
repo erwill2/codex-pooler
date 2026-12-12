@@ -8,6 +8,16 @@ defmodule CodexPooler.Gateway.Runtime.Streaming.NativeSSEBlockTest do
 
   @endpoint "/backend-api/codex/responses"
 
+  test "canonical native terminal delivery keeps original request-local evidence" do
+    for code <- ~w(budget_reached inference_hook_denied content_policy_violation invalid_access_program unsupported_access_program access_program_not_enabled), type <- ["error", "response.failed", "response.incomplete"], type_only? <- [false, true] do
+      error = if type_only?, do: %{"type" => code}, else: %{"code" => code}
+      source = event(type, %{"type" => type, "error" => error, "response" => %{"error" => error}})
+      {wire, block} = source |> NativeSSEBlock.parse() |> NativeSSEBlock.normalize(false)
+      assert %{parts: [%{outcome: {:ok, %{failure: failure}}}]} = NativeSSEBlock.delivery([{wire, block}])
+      assert Map.get(failure, :request_local_terminal?) == true == (type != "response.incomplete" and not type_only?)
+    end
+  end
+
   test "delivery evidence agrees with byte-based classification for original and rewritten events" do
     for block <- blocks(), private? <- [false, true] do
       parsed = NativeSSEBlock.parse(block)
@@ -144,7 +154,10 @@ defmodule CodexPooler.Gateway.Runtime.Streaming.NativeSSEBlockTest do
         (StreamProtocol.stream_data_visible?(kept) or
            match?({:ok, _}, StreamProtocol.terminal_outcome(kept)))
 
-    assert delivery == %{preamble: preamble, data: kept, commits?: commits?}
+    assert delivery.parts |> Enum.filter(& &1.preamble?) |> Enum.map(& &1.data) |> IO.iodata_to_binary() == preamble
+    assert delivery.parts |> Enum.reject(& &1.preamble?) |> Enum.map(& &1.data) |> IO.iodata_to_binary() == kept
+    assert Enum.any?(delivery.parts, & &1.commits?) == commits?
+    assert IO.iodata_to_binary(Enum.map(delivery.parts, & &1.data)) == wire
   end
 
   defp blocks do

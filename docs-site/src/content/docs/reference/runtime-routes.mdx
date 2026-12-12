@@ -139,14 +139,14 @@ These endpoints keep Codex backend semantics and do not translate through the pu
       <td><code>/backend-api/codex/images/generations</code></td>
       <td>No public <code>/v1</code> image translation</td>
       <td>Supported</td>
-      <td>Explicit authenticated native image proxy route. Pool image permission applies before body parsing. On either native image route, a policy-authorized effective image model that is genuinely absent from the Pool catalog may use eligible visible host capacity while its effective identifier is preserved exactly. A catalog-present but invisible target remains invalid. Image prompt and source fields stay image-specific.</td>
+      <td>Explicit authenticated native image proxy route. Pool image permission applies before body parsing. On either native image route, a policy-authorized effective image model that is genuinely absent from the Pool catalog may use eligible visible host capacity while its effective identifier is preserved exactly. A catalog-present but invisible target remains invalid. Image prompt and source fields stay image-specific. Native GIF output options (<code>output_format</code>, <code>frame_count</code>, <code>frame_duration_ms</code>) pass through unchanged; omitted controls stay omitted, and animation bytes stay in the JSON <code>b64_json</code> result.</td>
     </tr>
     <tr>
       <td><code>POST /backend-api/codex/images/edits</code></td>
       <td><code>/backend-api/codex/images/edits</code></td>
       <td>No public <code>/v1</code> image translation</td>
       <td>Supported</td>
-      <td>Explicit authenticated native image edit proxy route. Pool image permission applies before body parsing. The same policy-authorized, catalog-absent native image routing applies: eligible visible host capacity anchors the request while the effective image identifier is preserved exactly. A catalog-present but invisible target remains invalid.</td>
+      <td>Explicit authenticated native image edit proxy route. Pool image permission applies before body parsing. The same policy-authorized, catalog-absent native image routing applies: eligible visible host capacity anchors the request while the effective image identifier is preserved exactly. A catalog-present but invisible target remains invalid. Native GIF controls and encoded animation results have the same passthrough behavior as generation.</td>
     </tr>
   </tbody>
 </table>
@@ -322,6 +322,14 @@ The app-server JSON-RPC reset-credit method
 `account/rateLimitResetCredit/consume` remains unsupported. Codex Pooler does
 not add a wildcard backend app-server proxy for reset-credit methods.
 
+### Native websocket compaction waits
+
+While an admitted native backend websocket compaction awaits its result, Codex Pooler can send a text control whose only field is `type`, with value `codex.compaction.pending`. This applies to collected remote compaction in Full and Lite, including anchored and full-history requests. The control means the gateway is still awaiting the result; it carries no model output or provider-progress claim.
+
+The active upstream receive loop schedules the control every 15 seconds. Each delivery requires a fresh acknowledgement from that loop through the current owner, when forwarding is active. Cancellation, revocation, drain, stale ownership and expired upstream receive deadlines stop these controls. They do not extend the upstream receive deadline or count as output, delivery receipts, usage or settlement. Successful completion still delivers one validated compaction item through `response.output_item.done`, followed by `response.completed`.
+
+The control prevents an application-level idle timeout while compaction is pending. RFC websocket Ping/Pong alone does not provide that application-level signal; Pooler separately sends a Ping after a confirmed control write to support the server's read-idle check. HTTP compaction, the narrow public `/v1` surface and ordinary response relay do not emit this control. During a mixed-version rollout, a request retained by an older owner can remain silent until its result arrives.
+
 ## OpenAI-compatible `/v1` routes
 
 Use `/v1` only for clients that require an OpenAI-shaped base URL:
@@ -355,7 +363,7 @@ Supported work is translated into Codex-compatible requests and then routed thro
       <td><code>/backend-api/codex/responses</code></td>
       <td>Yes</td>
       <td>Translated</td>
-      <td>OpenAI Responses payloads are coerced to Codex-compatible work. Input audio uses the public <code>&#123;data, format&#125;</code> shape and accepts <code>WAV</code>, <code>MP3</code>, <code>M4A</code>, <code>WebM</code>, and <code>OGG</code>. The decoded audio ceiling is 50 MiB (52,428,800 bytes), while the configured request envelope may reject a request earlier. Malformed, unsupported, or oversized audio returns a sanitized <code>invalid_request</code> before upstream dispatch. System/developer input-message text is lifted into top-level instructions. Exactly one final <code>compaction_trigger</code> after visible input requests an explicit compaction turn; non-streaming JSON and public SSE return the normalized compact item. Encrypted <code>type: "compaction"</code> replay items from prior remote compaction turns are forwarded. Remote MCP tool definitions are rejected before dispatch. Streaming responses use the public Responses stream adapter, and terminal-only failed or incomplete responses receive a response.created lifecycle prefix without implying success. If visible public output ends without a terminal Responses event, public HTTP SSE returns a sequence-valid sanitized <code>type: "error"</code> / nested <code>server_error</code> terminal. Native backend streams and websocket surfaces retain their route-native behavior.</td>
+      <td>OpenAI Responses payloads are coerced to Codex-compatible work. User messages accept <code>input_audio</code> with either nested <code>&#123;data, format&#125;</code> or a base64 <code>audio_url</code> data URL. Optional <code>format.type</code> must match the data URL MIME type. Remote audio URLs and audio file IDs are unsupported. Supported formats include <code>WAV</code>, <code>MP3</code>, <code>M4A</code>, <code>WebM</code>, and <code>OGG</code>. The decoded audio ceiling is 50 MiB (52,428,800 bytes), while the configured request envelope may reject a request earlier. Malformed, unsupported, or oversized audio returns a sanitized <code>invalid_request</code> before upstream dispatch. System/developer input-message text is lifted into top-level instructions. Exactly one final <code>compaction_trigger</code> after visible input requests an explicit compaction turn; non-streaming JSON and public SSE return the normalized compact item. Encrypted <code>type: "compaction"</code> replay items from prior remote compaction turns are forwarded. Remote MCP tool definitions are rejected before dispatch. Streaming responses use the public Responses stream adapter, and terminal-only failed or incomplete responses receive a response.created lifecycle prefix without implying success. If visible public output ends without a terminal Responses event, public HTTP SSE returns a sequence-valid sanitized <code>type: "error"</code> / nested <code>server_error</code> terminal. Native backend streams and websocket surfaces retain their route-native behavior.</td>
     </tr>
     <tr>
       <td><code>GET /v1/responses</code></td>
@@ -369,7 +377,7 @@ Supported work is translated into Codex-compatible requests and then routed thro
       <td><code>/backend-api/codex/responses</code></td>
       <td>Yes</td>
       <td>Translated</td>
-      <td>Chat Completions payloads are coerced to Codex Responses work and normalized back to Chat Completions shape. Official nested custom-tool definitions and named custom choices are translated to the supported flat Responses subset; completed and streamed custom calls return the Chat <code>custom</code> shape, and streamed free-form input is never parsed as function JSON. Input audio uses the public <code>&#123;data, format&#125;</code> shape and accepts <code>WAV</code>, <code>MP3</code>, <code>M4A</code>, <code>WebM</code>, and <code>OGG</code>. The decoded audio ceiling is 50 MiB (52,428,800 bytes), while the configured request envelope may reject a request earlier. Malformed, unsupported, or oversized audio returns a sanitized <code>invalid_request</code> before upstream dispatch. Early streaming terminal errors emit one public error chunk before any assistant role chunk. After visible output, a stream that ends without an upstream terminal emits one nested <code>data: &#123;"error":&#123;...&#125;&#125;</code> chunk with no following <code>[DONE]</code>; the translated <code>POST /backend-api/codex/v1/chat/completions</code> alias has the same OpenAI-compatible HTTP SSE behavior.</td>
+      <td>Chat Completions payloads are coerced to Codex Responses work and normalized back to Chat Completions shape. Official nested custom-tool definitions and named custom choices are translated to the supported flat Responses subset; completed and streamed custom calls return the Chat <code>custom</code> shape, and streamed free-form input is never parsed as function JSON. The Responses <code>input</code> fallback also accepts inline audio data URLs. For Chat <code>messages</code>, input audio uses the public <code>&#123;data, format&#125;</code> shape and accepts <code>WAV</code>, <code>MP3</code>, <code>M4A</code>, <code>WebM</code>, and <code>OGG</code>. The decoded audio ceiling is 50 MiB (52,428,800 bytes), while the configured request envelope may reject a request earlier. Malformed, unsupported, or oversized audio returns a sanitized <code>invalid_request</code> before upstream dispatch. Early streaming terminal errors emit one public error chunk before any assistant role chunk. After visible output, a stream that ends without an upstream terminal emits one nested <code>data: &#123;"error":&#123;...&#125;&#125;</code> chunk with no following <code>[DONE]</code>; the translated <code>POST /backend-api/codex/v1/chat/completions</code> alias has the same OpenAI-compatible HTTP SSE behavior.</td>
     </tr>
     <tr>
       <td><code>GET /v1/usage</code></td>
@@ -390,7 +398,7 @@ Supported work is translated into Codex-compatible requests and then routed thro
       <td>Upstream-backed file metadata create flow</td>
       <td>Partial</td>
       <td>Partial</td>
-      <td>Uploads to Codex-compatible upstream file storage. Transient storage failures retry the same upload, with at most five PUT attempts within five minutes. Backend <code>/backend-api/files</code> remains JSON-only; this is the OpenAI-compatible file-create surface.</td>
+      <td>Uploads to Codex-compatible upstream file storage. Provider-supplied <code>upload_headers</code> are validated and sent only to storage; their values stay out of file metadata and the public response. Transient storage failures retry the same upload, with at most five PUT attempts within five minutes. Backend <code>/backend-api/files</code> remains JSON-only; this is the OpenAI-compatible file-create surface.</td>
     </tr>
     <tr>
       <td><code>GET /v1/files/:file_id</code></td>
@@ -425,17 +433,19 @@ Supported work is translated into Codex-compatible requests and then routed thro
       <td><code>/backend-api/codex/images/generations</code> or <code>/backend-api/codex/responses</code></td>
       <td>Yes</td>
       <td>Translated</td>
-      <td>GPT Image 2/2.5 uses native Images generation; legacy image models use Responses translation. Pool image permission applies before body parsing.</td>
+      <td>GPT Image 2/2.6 uses native Images generation; legacy image models use Responses translation. Pool image permission applies before body parsing.</td>
     </tr>
     <tr>
       <td><code>POST /v1/images/edits</code></td>
       <td><code>/backend-api/codex/images/edits</code> or <code>/backend-api/codex/responses</code></td>
       <td>Yes</td>
       <td>Translated</td>
-      <td>Unmasked GPT Image 2/2.5 edits use native Images. Masked edits require an eligible Full Responses image-input host and explicit image tool selection; without one, mask is rejected before dispatch or reservation. Legacy models use Responses translation. Pool image permission applies before body parsing.</td>
+      <td>Unmasked GPT Image 2/2.6 edits use native Images. Masked edits require an eligible Full Responses image-input host and explicit image tool selection; without one, mask is rejected before dispatch or reservation. Legacy models use Responses translation. Pool image permission applies before body parsing. Uploaded images and mask together are limited to 50 MiB; larger edits return <code>413 request_too_large</code> before upstream dispatch or reservation.</td>
     </tr>
   </tbody>
 </table>
+
+Public Responses and the supported Chat top-level `instructions` extension accept a string, `null`, or an omitted field. Other JSON types return HTTP `400` with `invalid_request` at `instructions` and the message `instructions must be a string or null`, before input normalization, instruction lifting, reservation or upstream dispatch. Empty strings remain valid. Chat messages and input-fallback requests preserve the existing instruction order: top-level text before lifted system/developer text. Full forwards the combined field; Lite uses its instruction-message rewrite. Null and omission keep their existing fallback behavior. This request contract does not inherit the broader type of `instructions` on returned Response objects.
 
 For explicit remote compaction on the narrow public surface, the request must contain visible input followed by exactly one final `{"type":"compaction_trigger"}` item. Invalid placement returns `400 invalid_request` on `input` before upstream dispatch. Successful HTTP JSON returns one completed Responses object; public SSE emits `response.created` with an empty output, `response.output_item.added` and `response.output_item.done` at `output_index` 0, `response.completed`, and `[DONE]`; narrow Responses websocket completion emits the same four Responses events without `[DONE]`.
 
@@ -579,10 +589,20 @@ namespace accepts the same flat `function` and exact `custom` children. A custom
 tool requires `type: "custom"` and a nonblank `name`. It may include a
 description, boolean `defer_loading` or `async`, nullable `allowed_callers` using `direct`
 or `programmatic`, and omitted, unconstrained text, or a `lark`/`regex` grammar
-format. Hosted, MCP, nested-namespace, malformed, and duplicate
-executable-name shapes are rejected, and so is a `tool_search` tool inside a
-namespace; executable names must be globally unique across top-level and
-namespace children. A top-level `tool_search` tool is accepted, see
+format. Hosted, MCP, nested-namespace, malformed, and duplicate names within
+the same namespace are rejected, and so is a `tool_search` tool inside a
+namespace. A function can share its name with a top-level function or a
+function in another namespace. Custom tool names remain globally unique
+across all executable tools, and namespace container names must be unique.
+Responses JSON, SSE and websocket output preserve the function's namespace,
+name and argument string; argument parsing belongs to the client SDK.
+Ordinary function names, including namespace children, must contain 1 to 128
+ASCII letters, digits, underscores or hyphens. Dots, whitespace, Unicode and
+longer names return `400 invalid_request` on `tools` before dispatch.
+Valid names and named function choices keep their exact spelling; Codex Pooler
+does not create aliases for unsupported names.
+Translated Chat function declarations use the same guard after conversion.
+A top-level `tool_search` tool is accepted, see
 [OpenAI-compatible SDKs](/clients/openai-compatible/#tool-search-with-deferred-tools).
 
 A typed custom `tool_choice` resolves only a declared same-kind custom tool with
@@ -684,6 +704,10 @@ bounded field or numeric-index path. Invalid values and successful attempts
 omit the field, and raw upstream error messages or rejected values are never
 projected through it.
 
+### Session budget terminals
+
+A provider `budget_reached` error on a statusless `error` or `response.failed` stream event, or on a wrapped error with integer status `400`, is a session-local terminal refusal. Codex Pooler preserves the existing client error projection and failed accounting outcome without demoting the upstream assignment or counting a circuit failure. A verified terminal also prevents a native compaction successor from replaying that request. Other wrapped statuses, malformed status values, and `response.incomplete` keep their existing classification; this is not an account-quota reset or a reason to select another account.
+
 ### Upstream parameter validation rejections
 
 When upstream rejects an ordinary Responses or Chat Completions HTTP request
@@ -772,10 +796,16 @@ message is not forwarded. A refusal naming a code the Codex client classifies
 itself keeps its `response.failed` event, so the client still compacts on
 `context_length_exceeded`, stops on the quota codes (`insufficient_quota`,
 `credit_balance_exhausted`, `organization_spend_limit_exceeded`,
-`project_spend_limit_exceeded`) and `usage_not_included`, and reports
+`project_spend_limit_exceeded`, `api_key_spend_limit_exceeded`) and `usage_not_included`, and reports
 `invalid_prompt`, `cyber_policy`, `bio_policy` and
 `misalignment_policy_violation` as it would from the provider; overload and
 rate-limit codes stay retryable.
+
+For native `server_is_overloaded` and `policy_capacity_unavailable` stream
+errors, Codex 0.172.0 reads a valid `Retry-After` from the error headers first,
+then from the event headers. When Pooler converts an SSE error or a statusless
+websocket error to `response.failed`, it puts that delay in
+`response.error.headers` so the client can honor it.
 
 A native websocket refusal with another final `4xx` status, such as `404`,
 `409`, `413` or `422`, reaches the client the same way, as one wrapped error
@@ -822,13 +852,29 @@ each retry would reach the provider again: a single refused turn would cost six
 provider requests. The request and its attempt keep the provider status.
 
 Over HTTP, every other upstream failure gets its own answer instead of that
-`400`: a `401` and a `403` with a credential code (refreshed, then a retryable
-`503`), `408`, `429`, `5xx`, misalignment and model-unavailability refusals, and
-compact routes. The request is a non-retried failure recorded as
-`upstream_status`, and a `4xx` rejection other than `401` and `429` does not
-demote the upstream or affect its circuit.
+`400`: an ordinary `401` and a `403` with a credential code (refreshed, then a
+retryable `503` if refresh is exhausted), `408`, `429`, `5xx`, misalignment and
+model-unavailability refusals, and compact routes. A failure that does not take
+the refresh or retry path is recorded as `upstream_status`, and a `4xx` rejection
+other than `401` and `429` does not demote the upstream or affect its circuit.
 
-On `/v1`, such a failure keeps the redacted error (`upstream request failed`,
+An upstream HTTP `401` or `403` with the exact code `runtime_assertion_invalid`,
+`runtime_instance_paused`, `runtime_instance_revoked`, or
+`invalid_agent_instance_assertion` skips credential refresh and request replay.
+Codex Pooler recognizes the code in a bounded JSON `error.code` body or in the
+canonical standard-base64 JSON `error.code` carried by `x-error-json`. A terminal
+signal wins even when the other surface names a credential or model error.
+These runtime denials cannot be repaired by refreshing the account token. They
+follow the existing non-refresh failure response: native `401` keeps its status,
+a native ordinary Responses `403` becomes the terminal `400` described above,
+and `/v1` keeps the upstream status under its existing error projection. The
+request and attempt retain the upstream status; the denial adds no refresh
+attempt, replay or candidate failover, including after an earlier token refresh.
+Unknown codes, unavailable-verification errors and malformed signals keep
+ordinary credential handling. This exception applies to HTTP, not websocket
+authentication failures.
+
+On `/v1`, unless a documented narrow exception applies, such a failure keeps the redacted error (`upstream request failed`,
 code `upstream_status` or the upstream code, no param) on HTTP and in the
 `GET /v1/responses` websocket `error` event. Its `type` follows the status it is
 answered with: `invalid_request_error` for a refused `4xx` such as `400` or
@@ -839,6 +885,10 @@ upstream `404`, which `/v1` answers as `502`. A `429` or a `5xx` the upstream
 websocket sends reaches a `GET /v1/responses` websocket client as the masked
 `response.failed` event rather than an `error` event; its error is typed the
 same way, `rate_limit_error` for the `429` and `server_error` for the `5xx`.
+
+Public Responses has a narrow deployment-policy exception: an explicit upstream status `403` plus a decoded diagnostic object with the exact values `error=middleware_denied`, `reason_code=request_credential_denied`, and `layer=l7`. All three values are required; a string code or substring match does not qualify. Additional diagnostic fields are accepted within the bound but discarded. The complete HTTP JSON body is bounded to 8,192 bytes; complete SSE and websocket diagnostic objects have the same inclusive bound, including extra fields. The public error has exactly code `model_request_policy_denied`, type `invalid_request_error`, and message "The deployment rejected this model request. Ask the administrator to check the model access policy and request settings."
+
+On `POST /v1/responses`, an immediate rejection returns HTTP `403`, including a streaming request rejected before SSE starts. A failed SSE terminal collected for non-streaming JSON receives the same fixed `403` error. An already-started SSE response remains HTTP `200` and keeps its terminal event kind (`response.failed` or `error`) with the fixed error. On the narrow `GET /v1/responses` websocket, a wrapped upstream refusal sends an `error` event with status `403`; an upstream `response.failed` retains that terminal kind with the fixed error. Wrong status, incomplete or malformed diagnostics, over-bound input, and ordinary `403` failures retain generic redaction. No provider message, identifier, or other diagnostic field is relayed. This is only a public Responses error projection: native backend and Chat Completions behavior, routing, retries, accounting codes, and settlement are unchanged.
 
 A native `/backend-api/codex/responses` websocket turn treats network failures
 as an HTTP request does. Before its request is written to the upstream
@@ -1020,13 +1070,23 @@ Forwarding a selection does not grant access. The upstream account and model mus
 
 ## Prompt-cache and continuity boundaries
 
-Prompt-cache routing locality is a local routing hint. It can apply on `POST /backend-api/codex/responses`, `POST /backend-api/codex/v1/responses`, `POST /backend-api/codex/v1/chat/completions`, `POST /v1/responses`, and `POST /v1/chat/completions`. It is excluded from websocket, compact, file, audio, image, usage, and app-server helper routes. Locality is always a heuristic and never guarantees a provider cache hit or cached-token accounting.
+Prompt-cache routing locality is automatic under the Cache locality profile (`bridge_ring`) when no stronger continuity applies. It can apply on `POST /backend-api/codex/responses`, `POST /backend-api/codex/v1/responses`, `POST /backend-api/codex/v1/chat/completions`, `POST /v1/responses`, and `POST /v1/chat/completions`. It is excluded from websocket, compact, file, audio, image, usage, and app-server helper routes. Rotation (`deterministic_rotation`), Least recent success (`least_recent_success`), and Quota first (`quota_first`) retain their own ordering when a cache key is present. Provider caching remains available under every profile; the profile does not change provider cache-key payloads or headers. Locality is always a heuristic and never guarantees a provider cache hit or cached-token accounting.
+
+Every profile preserves automatic session preference, idempotency and request-identity affinity, and required continuity constraints. A response anchor requires the physical upstream websocket connection that produced it, not just the same account. Full and Lite keep their distinct request and portability boundaries. See [Routing strategies](/reference/routing-strategies/) for the separate 256-byte local routing and 512-byte provider-session key limits.
 
 ## Websocket Guardrails
 
 Backend Codex websocket routes and the narrow public `GET /v1/responses` websocket route use bounded downstream guardrails. `websocket_idle_timeout_ms` controls the downstream websocket idle close window for new upgrades. Its default is `1_800_000` ms, and accepted values are `60_000..3_600_000` ms. The window counts what the client sends. While a response streams, Codex Pooler sends a websocket ping every third of the window, and the client's pong keeps a turn longer than the window open; websocket client libraries answer pings on their own. A turn that delivers nothing for the whole window gets no ping and is closed.
 
 Inbound websocket frames are also bounded by the configured gateway request body limit. Operators should treat `reason_class=max_frame_size_exceeded` as an oversized client frame, `reason_class=timeout` as downstream websocket idle close, and upstream receive timeout errors as separate upstream-side failures. These classifications are metadata-only and must not include raw websocket frames or request bodies.
+
+Ordinary unanchored Full requests with portable history on the native websocket routes are checked before claiming a turn or reserving usage. The check includes inherited tool history and recognized agent handoffs. An active, unassigned session with no recreated-session or previous-window assignment preference also qualifies when its only additional binding fields are top-level, nonblank `encrypted_content` on validated completed `function_call`, `custom_tool_call` or `web_search_call` replay items. This is eligibility for transport recovery; the history keeps its existing account-portability classification and its contents remain unchanged. The check measures the final normalized JSON message for every reachable candidate. If any variant exceeds the provider's websocket message limit of 128 MiB (134,217,728 bytes), Codex Pooler sends none of them upstream. The exact limit is accepted. This check is separate from **Max decompressed bytes** (`ingress.max_decompressed_body_bytes` on **System > Firewall**), the owner-set inbound limit that also caps every websocket frame and message Codex Pooler receives.
+
+Both native websocket routes advertise the smaller of the two limits in the `x-codex-websocket-max-message-bytes` upgrade response header, as the provider does on its own websocket. With the default **Max decompressed bytes** of 256 MiB the header carries the provider's 128 MiB; a lower setting lowers the header. A Codex client that reads the header sends a larger request over HTTP instead of the websocket, where a request above **Max decompressed bytes** is refused with a `413`. Public `/v1` websocket upgrades do not carry the header.
+
+With a canonical `x-codex-window-id`, Codex Pooler records a rejected, uncharged `413 native_websocket_message_too_large` marker, sends a retryable websocket error with status `502` and code `upstream_request_failed`, then closes with `1011`. For 60 seconds from that marker, an authenticated reconnect using the same Pool, API key and window receives HTTP `426` before upgrade, allowing the client to select HTTP. The marker is shared across replicas; checking it does not extend its expiry or close existing sockets. Without a usable window the request receives a local `413`; unavailable marker storage returns `503 service_unavailable`.
+
+The size refusal creates no attempt, ledger entry or turn. HTTP fallback is a new client request under normal authentication, request-size and duplicate protections. Codex Pooler never internally replays a sent websocket request over HTTP or invents a response anchor. Anchored requests, hard continuity, other nonportable histories, assigned or previously preferred sessions with encrypted tool replay, compaction, resumes, prewarm, replay, Lite and public `/v1` retain their own contracts. A provider Close `1009` on native Full or Lite traffic does not penalize account health or open routing circuits; other close classifications keep their existing behavior.
 
 On the native `GET /backend-api/codex/responses` websocket and its `GET /backend-api/codex/v1/responses` alias, a `previous_response_id` resolves only on the upstream connection that produced the response. When that upstream connection closes between two requests, for example because the provider ends a connection that reached its age limit or restarts, Codex Pooler closes the client's websocket with close code `1001` and the reason `upstream connection closed`, as soon as the socket is idle and its last response completed. The Codex client then sends its next request in full on a new websocket, as it does after any server close of an idle websocket, instead of an anchored request that the closed connection can no longer serve. When the client sends its next request while the previous response is still being recorded, for example a quick tool's output, and anchors it on that response, the same close answers it once the response is recorded. Nothing of that request is sent upstream, and the client resends it in full on a new websocket. Any other request the client sends before the close is decided goes out on a fresh upstream connection. There, an anchor the connection cannot resolve is refused with `previous_response_not_found` before anything is sent upstream, and the client resends the request in full. A revoked Pool API key still closes the socket with `1008`, and the public `GET /v1/responses` websocket is not closed this way.
 
@@ -1059,6 +1119,10 @@ Native Codex resends use the same durable request identity on the HTTP and webso
 A native `/backend-api/codex/responses` turn, over HTTP SSE or websocket, that ends with `response.incomplete` and an `incomplete_details.reason` of `content_filter` admits one kind of resend after the client has received that terminal: the Codex client's guided retry, which carries the original input, the completed output items the client kept and the guidance it appends. Every other resend of that turn, whether identical, with completed items appended or grown, is answered `409 duplicate_turn` before any upstream dispatch, accounting reservation or request row. The guided retry is served as a new request linked to the filtered one, within 30 seconds of the filtered request's settlement and only on the account that served the filtered response, because a reasoning item's encrypted content is read only on the account that produced it. A token refresh of that account keeps the guided retry on it; a credential the operator links, imports or relinks for the account, or a pause or reactivation of the account, after the filtered response refuses it with `409 duplicate_turn`. The client's retry of a guided retry that failed on its account before any output stays on that account as well. When that account is excluded from routing, the guided retry is answered with the retryable `503 no_eligible_backend`, with a `Retry-After` when an open circuit excluded the account, and the client's next retry within the same 30 seconds is served on that account once it is eligible. A guided retry that dispatch refuses because its account binding does not hold is answered `409 duplicate_turn` too, but it is an admitted request: its row records status `409` and the error code `invalid_content_filter_retry_binding`, and the `duplicate_turn` refusal metric does not count it.
 
 Incoming subagent messages can stop Codex sampling after a completed reasoning, commentary or partial-answer item (`partial_answer` is stable answer text that may be followed by more output; a `final_answer` is terminal and never qualifies). On native HTTP and websocket requests, Codex Pooler admits one linked mailbox continuation when the original input, a nonempty ordered prefix of completed output, and new messages addressed to the current agent explain the added history. This applies to ordinary turns and resumes after either remote or local compaction, including when the server finished writing the response after the client stopped reading. Reasoning, commentary and partial-answer identity follows the fields Codex retains; provider-only fields and content the client omits do not make the same item look changed. The predecessor must have settled, with matching authorization and session, inside its retry window. Changed, skipped or reordered retained output, an unfinished tool replayed without its result, and a live predecessor remain fenced. Full and Lite modes keep their respective upstream request contracts.
+
+New user input after an interrupted compaction resume is a later request of the same turn. Native websocket owner forwarding accepts that request when its recorded position advances beyond the settled resume, even when the turn began with compaction and had no earlier ordinary request. Direct websocket and HTTP use the same admission protection. Equal or trimmed history, unfinished work, changed authorization and unresolved response anchors remain fenced; adding an agent message does not bypass those checks.
+
+A native HTTP admission can commit its request, turn and reservation even when the caller loses the database COMMIT acknowledgement and receives `503 service_unavailable`. If the exact admission execution has ended without a recorded interruption, the turn has no visible output and no attempt exists, Codex Pooler can atomically close that turn and release its reservation. It does not dispatch a replacement automatically. A later explicit matching retry must still satisfy the original authorization, session, payload witness, anchor and concurrency checks; concurrent copies admit at most one linked successor. A missing or interrupted execution proof, dispatched work or changed authorization keeps the duplicate fence.
 
 Native HTTP streaming requests have a separate recovery case: if the stream ends during a single incomplete client tool call, Codex Pooler can admit one identical client retry within 30 seconds. This requires complete stream evidence that no output item or terminal response was completed. Finishing the tool's input alone does not execute it; completing the output item does. Requests with completed output require the completed-output or mailbox proof described above; missing or malformed evidence, changed authorization or changed request contents stay under the duplicate protection. This recovery applies to ordinary native turns and tool continuations in Full and Lite modes.
 

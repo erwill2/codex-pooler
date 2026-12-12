@@ -372,13 +372,18 @@ defmodule CodexPooler.Catalog do
   end
 
   defp model_source_plan_rank(%UpstreamIdentity{} = identity) do
-    plan = identity.plan_family || identity.plan_label || ""
+    case identity.plan_family || identity.plan_label do
+      nil -> 0
+      plan -> plan |> String.downcase() |> plan_family_rank()
+    end
+  end
 
+  defp plan_family_rank(plan) do
     cond do
-      plan =~ ~r/enterprise|team/i -> 4
-      plan =~ ~r/pro/i -> 3
-      plan =~ ~r/plus/i -> 2
-      plan =~ ~r/free/i -> 1
+      String.contains?(plan, ["enterprise", "team"]) -> 4
+      String.contains?(plan, "pro") -> 3
+      String.contains?(plan, "plus") -> 2
+      String.contains?(plan, "free") -> 1
       true -> 0
     end
   end

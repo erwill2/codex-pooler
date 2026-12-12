@@ -5,6 +5,73 @@ defmodule CodexPoolerWeb.Runtime.BackendCodexWebsocketPreTurnCompactionCutTest d
 
   alias CodexPoolerWeb.Runtime.PreTurnCompactionCutScenario, as: Scenario
 
+  @tag compaction_drain_authority: true, real_generation: true
+  test "a real reconnected local generation rejects an old issued capability while its compact drains" do
+    assert Scenario.run_drain_completion(:forwarded, reconnect_generation: true, hold_completion: true) == :ok
+  end
+
+  for shape <- [:pre_turn, :standalone_turn] do
+    @tag compaction_drain_completion: true, control_shape: shape
+    test "full #{shape} control completes after drain before provider output", %{control_shape: shape} do
+      assert Scenario.run_drain_completion(:forwarded, shape: shape, before_output: true, hold_completion: true) == :ok
+    end
+  end
+
+  for fault <- [:before_admission, :generation, :capability, :stale_lease, :upstream_closed, :key_revoked, :cancel_queued, :result_before_cancel] do
+    @tag compaction_drain_authority: true, compaction_drain_cancel: fault in [:cancel_queued, :result_before_cancel], fault: fault
+    test "real local compact drain authority boundary #{fault}", %{fault: fault} do
+      assert Scenario.run_drain_authority(:forwarded, fault) == :ok
+    end
+  end
+
+  for {mode, form} <- [{"full", :first}, {"lite", :first}, {"lite", :incremental}] do
+    @tag compaction_drain_completion: true, mode: mode, form: form
+    test "#{mode} #{form} compact reaches the client while its local owner drains", %{mode: mode, form: form} do
+      assert Scenario.run_drain_completion(:forwarded, mode: mode, form: form, hold_completion: true) == :ok
+    end
+  end
+
+  for mode <- [:sub100, :delayed_start, :delayed_result, :phase_transition] do
+    @tag compaction_drain_deadline: true, owner_budget: mode
+    test "actual owner receipt reader honors its activity budget for #{mode}", %{owner_budget: mode} do
+      log = ExUnit.CaptureLog.capture_log(fn -> assert Scenario.run_drain_completion(:forwarded, hold_completion: true, owner_budget: mode) == :ok end)
+      assert log =~ "reason=owner_drained confirmation=not_applied"
+      if mode == :sub100, do: assert(log =~ "longer than 40ms")
+    end
+  end
+
+  for outcome <- [:aborted, :skipped, :terminal_error] do
+    @tag compaction_drain_delivery: true, receipt_outcome: outcome
+    test "full compact rollout retires quietly without success for stored #{outcome} receipt", %{receipt_outcome: outcome} do
+      assert Scenario.run_drain_completion(:forwarded, hold_completion: true, receipt_failure: true, receipt_outcome: outcome, coordinator: true) == :ok
+    end
+  end
+
+  @tag compaction_drain_delivery: true
+  test "full compact drain waits for local completion handoff after accounting settled" do
+    assert Scenario.run_drain_completion(:forwarded, hold_completion: true) == :ok
+  end
+
+  @tag compaction_drain_deadline: true
+  test "full compact keeps the original drain deadline when its real receipt write fails" do
+    log = ExUnit.CaptureLog.capture_log(fn -> assert Scenario.run_drain_completion(:forwarded, hold_completion: true, receipt_failure: true) == :ok end)
+    assert log =~ "downstream delivery receipt not persisted"
+    assert log =~ "longer than 100ms"
+  end
+
+  @tag compaction_drain_deadline: true
+  test "full compact rollout keeps its activity deadline and bounded settlement allowance" do
+    log = ExUnit.CaptureLog.capture_log(fn -> assert Scenario.run_drain_completion(:forwarded, hold_completion: true, receipt_failure: true, coordinator: true) == :ok end)
+    assert log =~ "downstream delivery receipt not persisted"
+    assert log =~ "longer than 100ms"
+  end
+
+  @tag compaction_drain_completion: true
+  test "full incremental mid-turn compact completes after its local owner begins draining" do
+    log = ExUnit.CaptureLog.capture_log(fn -> assert Scenario.run_drain_completion(:forwarded) == :ok end)
+    assert log =~ "reason=owner_drained confirmation=not_applied"
+  end
+
   # A client cut during an admitted anchored native compaction (findings#206
   # row 206-310). The released client (Codex 0.156.1, observed on the wire in
   # Full and Lite) sends its pre-turn compaction anchored on the previous
@@ -120,5 +187,10 @@ defmodule CodexPoolerWeb.Runtime.BackendCodexWebsocketPreTurnCompactionCutTest d
          %{mode: mode, shape: shape, topology: topology, cut: cut} do
       assert Scenario.run_scenario(mode, shape, topology, cut, :queued) == Scenario.expected(cut, topology)
     end
+  end
+
+  @tag slow: "holds the real direct compact predecessor through the unchanged one-second claim wait"
+  test "a queued Lite compact retry is refused while its direct cleanup is held and served after settlement" do
+    assert Scenario.run_scenario("lite", :pre_turn, :direct_committed, :observed_cut_claim_held, :queued) == Scenario.expected(:observed_cut_claim_held, :direct_committed)
   end
 end

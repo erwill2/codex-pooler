@@ -122,14 +122,24 @@ defmodule CodexPooler.Accounting.Usage.Observatory.QueryScope do
   defmacrop endpoint_class(endpoint) do
     quote do
       fragment(
-        "CASE WHEN ? LIKE '%responses%' THEN 'responses' WHEN ? LIKE '%files%' THEN 'files' WHEN ? LIKE '%audio%' OR ? LIKE '%transcribe%' THEN 'audio' WHEN ? LIKE '%models%' THEN 'models' WHEN ? LIKE '%usage%' OR ? LIKE '%wham%' THEN 'usage' ELSE 'other' END",
-        unquote(endpoint),
+        "CASE WHEN ? = '/backend-api/codex/responses/compact' THEN 'compaction' WHEN ? IN ('/v1/responses', '/backend-api/codex/responses') THEN 'responses' WHEN ? IN ('/backend-api/files', '/backend-api/files/uploaded', '/v1/files', '/v1/files/content', '/v1/files/delete') THEN 'files' WHEN ? = '/backend-api/transcribe' THEN 'audio' WHEN ? IN ('/v1/models', '/backend-api/codex/models') THEN 'models' WHEN ? IN ('/api/codex/usage', '/wham/usage', '/backend-api/wham/usage', '/v1/usage') THEN 'usage' ELSE 'other' END",
         unquote(endpoint),
         unquote(endpoint),
         unquote(endpoint),
         unquote(endpoint),
         unquote(endpoint),
         unquote(endpoint)
+      )
+    end
+  end
+
+  defmacrop model_name(display_name, exposed_model_id) do
+    quote do
+      fragment(
+        "CASE WHEN BTRIM(?) ~ '^[A-Za-z0-9][A-Za-z0-9 ._:/()+-]{0,79}$' THEN BTRIM(?) ELSE ? END",
+        unquote(display_name),
+        unquote(display_name),
+        model_label(unquote(exposed_model_id))
       )
     end
   end
@@ -188,6 +198,7 @@ defmodule CodexPooler.Accounting.Usage.Observatory.QueryScope do
         request_id: request.id,
         bucket_index: bucket_index(request.admitted_at, ^window.started_at, ^window.bucket_seconds),
         model_label: model_label(model.exposed_model_id),
+        model_name: model_name(model.display_name, model.exposed_model_id),
         succeeded: fragment("CASE WHEN ? = 'succeeded' THEN 1 ELSE 0 END", request.status),
         in_progress:
           fragment(
@@ -245,16 +256,16 @@ defmodule CodexPooler.Accounting.Usage.Observatory.QueryScope do
   end
 
   @doc """
-  The forty most recent scoped outcomes. The page shows twelve rows of them once
-  consecutive requests without a model have been folded into one row.
+  One keyset page of the most recent scoped outcomes, with one lookahead row.
+  Admission time and id provide a deterministic cursor even when timestamps tie.
 
   This is a dedicated query rather than a slice of `scoped_facts/2` so the
-  endpoint/error-code regex classification runs over only the forty rows the
+  endpoint/error-code regex classification runs over only the rows the
   limit keeps, not the whole window. `requests_api_key_pool_admitted_id_idx`
   yields the scoped rows in the requested deterministic order, so the limit
-  stops early and the fact/model joins are forty primary-key lookups.
+  stops early and the fact/model joins are bounded primary-key lookups.
   """
-  def recent_outcomes(identity, window) do
+  def recent_outcomes(identity, window, cursor \\ nil) do
     from(request in Request,
       as: :request,
       left_join: fact in RequestLogFact,
@@ -270,10 +281,13 @@ defmodule CodexPooler.Accounting.Usage.Observatory.QueryScope do
           ^window.ended_at
         ),
       order_by: [desc: request.admitted_at, desc: request.id],
-      limit: 40,
+      limit: 201,
       select: %{
+        id: request.id,
+        user_agent: request.user_agent,
         timestamp: request.admitted_at,
         model: model_label(model.exposed_model_id),
+        model_display_name: model_name(model.display_name, model.exposed_model_id),
         endpoint_class: endpoint_class(request.endpoint),
         response_status_code: request.response_status_code,
         total_tokens: known_usage(fact.latest_settlement_usage_status, fact.latest_total_tokens),
@@ -309,7 +323,14 @@ defmodule CodexPooler.Accounting.Usage.Observatory.QueryScope do
           )
       }
     )
+    |> before_cursor(cursor)
     |> select_merge(^outcome_columns())
+  end
+
+  defp before_cursor(query, nil), do: query
+
+  defp before_cursor(query, %{timestamp: timestamp, id: id}) do
+    where(query, [request: request], fragment("ROW(?, ?) < ROW(?, ?)", request.admitted_at, request.id, type(^timestamp, :utc_datetime_usec), type(^id, :binary_id)))
   end
 
   # A request the client cancelled (`RequestOutcome`) is counted apart and is

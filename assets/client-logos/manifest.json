@@ -78,6 +78,19 @@
 			"sizes": [16, 24, 32, 48, 64, 128, 256]
 		},
 		{
+			"name": "freehand",
+			"source": "freehand.svg",
+			"source_url": "https://github.com/microsoft/FreeHand/blob/76605265a2a4e86ded91e1491f138fb24df7fad2/src/freehand/web/favicon.svg",
+			"revision": "76605265a2a4e86ded91e1491f138fb24df7fad2",
+			"retrieved_on": "2026-12-07",
+			"attribution": "Freehand, Microsoft. The monochrome export retains the pen stroke and removes the gradient tile.",
+			"terms_url": "https://github.com/microsoft/FreeHand/blob/76605265a2a4e86ded91e1491f138fb24df7fad2/README.md#trademarks",
+			"source_sha256": "d1dc05d0a29946bf085045cfd2bbff9a8d1a21503de9ae9b83263462e5611077",
+			"format": "svg",
+			"painted_bounds_xywh_at_1024": [253, 149, 518, 726],
+			"sizes": [16, 24, 32, 48, 64, 128, 256]
+		},
+		{
 			"name": "omo",
 			"source": "omo.svg",
 			"source_url": "https://github.com/code-yeongyu/oh-my-openagent/blob/855c89702b2f17d69ba9a16765be95c9baab2dda/packages/web/public/brand/omo-mark.svg",
@@ -259,6 +272,17 @@
 			"source_sha256": "0362ea92d59d7114078c4c24b4d21eea8c327c5fbc58900e2849a0e0c517d93c",
 			"format": "png",
 			"sizes": [16, 24, 32, 48, 64, 128]
+		},
+		{
+			"name": "home-assistant",
+			"source": "home-assistant.svg",
+			"source_url": "https://github.com/simple-icons/simple-icons/blob/4d29a35c954699b389a834aacc97dd6e7e74143c/icons/homeassistant.svg",
+			"revision": "4d29a35c954699b389a834aacc97dd6e7e74143c",
+			"attribution": "Simple Icons, CC0; underlying product marks belong to their respective owners.",
+			"source_sha256": "fed294bba289ad605cd4cab2df98dd239f52d40e5cb8e03c9487c649a6a62957",
+			"format": "svg",
+			"painted_bounds_xywh_at_1024": [0, 13, 1024, 998],
+			"sizes": [16, 24, 32, 48, 64, 128, 256]
 		},
 		{
 			"name": "codex-pooler",

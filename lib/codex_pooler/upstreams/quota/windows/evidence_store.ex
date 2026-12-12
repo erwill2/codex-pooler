@@ -9,7 +9,9 @@ defmodule CodexPooler.Upstreams.Quota.Windows.EvidenceStore do
   alias CodexPooler.Repo
 
   alias CodexPooler.Upstreams.Quota
+  alias CodexPooler.Upstreams.Quota.Windows.AppliedResetProgress
   alias CodexPooler.Upstreams.Quota.Windows.CycleConfirmation
+  alias CodexPooler.Upstreams.Quota.Windows.PinnedCreditReset
   alias CodexPooler.Upstreams.Quota.Windows.RelativeLiveness
   alias CodexPooler.Upstreams.Quota.Windows.RuntimeCoherence
   alias CodexPooler.Upstreams.Quota.Windows.UsageCoherence
@@ -66,6 +68,7 @@ defmodule CodexPooler.Upstreams.Quota.Windows.EvidenceStore do
       |> Quota.AccountQuotaWindow.changeset(
         evidence
         |> Evidence.to_window_attrs()
+        |> Map.update!(:metadata, &(AppliedResetProgress.clear(&1) |> PinnedCreditReset.clear_input()))
         |> Map.put(:upstream_identity_id, identity_id)
         |> put_timestamps()
       )
@@ -86,18 +89,22 @@ defmodule CodexPooler.Upstreams.Quota.Windows.EvidenceStore do
   @spec record_evidence(identity_ref(), map(), DateTime.t(), DateTime.t()) ::
           {:ok, Quota.AccountQuotaWindow.t()}
           | {:error, Ecto.Changeset.t() | Evidence.errors() | map()}
-  def record_evidence(identity_or_id, attrs, observed_at, timestamp) do
+  def record_evidence(identity_or_id, attrs, observed_at, timestamp), do: record_evidence(identity_or_id, attrs, observed_at, timestamp, nil)
+
+  @spec record_evidence(identity_ref(), map(), DateTime.t(), DateTime.t(), AppliedResetProgress.receipt_capacity()) ::
+          {:ok, Quota.AccountQuotaWindow.t()} | {:error, Ecto.Changeset.t() | Evidence.errors() | map()}
+  def record_evidence(identity_or_id, attrs, observed_at, timestamp, receipt_capacity) do
     if Repo.in_transaction?() do
-      record_evidence_in_transaction(identity_or_id, attrs, observed_at, timestamp)
+      record_evidence_in_transaction(identity_or_id, attrs, observed_at, timestamp, receipt_capacity)
     else
-      record_evidence_in_new_transaction(identity_or_id, attrs, observed_at, timestamp)
+      record_evidence_in_new_transaction(identity_or_id, attrs, observed_at, timestamp, receipt_capacity)
     end
   end
 
-  defp record_evidence_in_new_transaction(identity_or_id, attrs, observed_at, timestamp) do
+  defp record_evidence_in_new_transaction(identity_or_id, attrs, observed_at, timestamp, receipt_capacity) do
     Repo.transaction(fn ->
       identity_or_id
-      |> record_evidence_in_transaction(attrs, observed_at, timestamp)
+      |> record_evidence_in_transaction(attrs, observed_at, timestamp, receipt_capacity)
       |> unwrap_record_evidence_transaction()
     end)
   end
@@ -105,20 +112,23 @@ defmodule CodexPooler.Upstreams.Quota.Windows.EvidenceStore do
   defp unwrap_record_evidence_transaction({:ok, window}), do: window
   defp unwrap_record_evidence_transaction({:error, reason}), do: Repo.rollback(reason)
 
-  defp record_evidence_in_transaction(identity_or_id, attrs, observed_at, timestamp) do
+  defp record_evidence_in_transaction(identity_or_id, attrs, observed_at, timestamp, receipt_capacity) do
     with {:ok, evidence} <- Evidence.new(attrs, observed_at),
          identity_id when is_binary(identity_id) <- evidence_identity_id(identity_or_id, attrs) do
-      lock_evidence_identity!(identity_id)
+      reset_context = (lock_evidence_context!(identity_id) || %{}) |> Map.put(:receipt_capacity, receipt_capacity)
 
       attrs =
         evidence
         |> Evidence.to_window_attrs()
+        |> Map.update!(:metadata, &(AppliedResetProgress.clear(&1) |> PinnedCreditReset.clear_input()))
         |> Map.put(:upstream_identity_id, identity_id)
+        |> PinnedCreditReset.prepare(evidence, reset_context, timestamp)
 
       with {:ok, existing} <- get_existing_evidence(identity_id, evidence),
            :ok <- validate_initial_relative_weekly_observation(existing, evidence, timestamp) do
         timestamped_attrs =
-          merge_attrs(existing, attrs, evidence, timestamp)
+          merge_attrs(existing, attrs, evidence, timestamp, reset_context)
+          |> Map.delete(:credit_receipt)
           |> retain_spark_permission_observation(existing, evidence)
           |> AutomaticConfirmation.retain(existing)
           |> UsageCoherence.observe(evidence, timestamp)
@@ -129,7 +139,7 @@ defmodule CodexPooler.Upstreams.Quota.Windows.EvidenceStore do
           |> Quota.AccountQuotaWindow.changeset(timestamped_attrs)
           |> Repo.insert_or_update()
 
-        clear_provider_candidates_after_runtime(result, evidence, existing, identity_id)
+        clear_provider_candidates_after_runtime(result, evidence, existing, identity_id, reset_context)
       end
     else
       {:error, _errors} = error -> error
@@ -180,20 +190,19 @@ defmodule CodexPooler.Upstreams.Quota.Windows.EvidenceStore do
   """
   @spec lock_evidence_identity!(Ecto.UUID.t()) :: :ok
   def lock_evidence_identity!(identity_id) when is_binary(identity_id) do
-    advisory_lock_evidence_identity(identity_id)
-    lock_evidence_identity_reference(identity_id)
+    _context = lock_evidence_context!(identity_id)
+    :ok
   end
 
-  defp lock_evidence_identity_reference(identity_id) do
-    _identity_id =
-      Repo.one(
-        from identity in UpstreamIdentity,
-          where: identity.id == ^identity_id,
-          select: identity.id,
-          lock: "FOR KEY SHARE"
-      )
+  defp lock_evidence_context!(identity_id) do
+    advisory_lock_evidence_identity(identity_id)
 
-    :ok
+    Repo.one(
+      from identity in UpstreamIdentity,
+        where: identity.id == ^identity_id,
+        select: %{credential_epoch: fragment("?->'credential_epoch'", identity.metadata), redemption: fragment("?->'saved_reset_redemption'", identity.metadata)},
+        lock: "FOR KEY SHARE"
+    )
   end
 
   defp advisory_lock_evidence_identity(identity_id) do
@@ -472,7 +481,7 @@ defmodule CodexPooler.Upstreams.Quota.Windows.EvidenceStore do
       optional_string(window.raw_metered_feature) == optional_string(evidence.raw_metered_feature)
   end
 
-  defp merge_attrs(%Quota.AccountQuotaWindow{id: nil} = existing, attrs, evidence, timestamp) do
+  defp merge_attrs(%Quota.AccountQuotaWindow{id: nil} = existing, attrs, evidence, timestamp, _reset_context) do
     attrs
     |> put_timestamps(existing)
     |> put_accepted_positive_weekly_barrier(evidence, existing, timestamp)
@@ -483,39 +492,48 @@ defmodule CodexPooler.Upstreams.Quota.Windows.EvidenceStore do
          %Quota.AccountQuotaWindow{} = existing,
          attrs,
          %Evidence{} = evidence,
-         timestamp
+         timestamp,
+         reset_context
        ) do
     merged_attrs =
-      cond do
-        unproven_model_weekly_zero_observation?(evidence, existing) ->
-          rejected_snapshot_without_sync_attrs(existing, timestamp)
-
-        invalid_relative_weekly_observation?(evidence, existing, timestamp) ->
-          rejected_snapshot_without_sync_attrs(existing, timestamp)
-
-        non_candidate_weekly_zero_observation?(evidence, existing) ->
-          rejected_snapshot_attrs(existing, evidence, timestamp)
-
-        equivalent_account_anchor_maintenance?(evidence, existing, timestamp) ->
-          equivalent_account_anchor_attrs(existing, attrs, evidence, timestamp)
-
-        runtime_corroborated_weekly_restart?(evidence, existing, timestamp) ->
-          runtime_corroborated_weekly_restart_attrs(existing, attrs, evidence, timestamp)
-
-        unconfirmed_weekly_zero_observation?(evidence, existing, timestamp) ->
-          sliding_restart_attrs(existing, attrs, evidence, timestamp)
-
-        floating_model_weekly_attempt?(evidence, existing, timestamp) ->
-          floating_model_weekly_attrs(existing, attrs, evidence, timestamp)
-
-        true ->
-          merge_attrs_by_decision(existing, attrs, evidence, timestamp)
+      case AppliedResetProgress.decide(existing, evidence, timestamp, reset_context) do
+        {:accept, marker} -> existing |> accepted_snapshot_attrs(attrs, timestamp) |> AppliedResetProgress.put_accepted(marker)
+        {:hold, metadata} -> candidate_snapshot_attrs(existing, metadata, timestamp)
+        :ordinary -> merge_ordinary_attrs(AppliedResetProgress.discard_interrupted(existing, evidence, reset_context), attrs, evidence, timestamp)
       end
 
     merged_attrs
     |> maybe_upgrade_explicit_zero_capacity(evidence, existing, timestamp)
     |> put_accepted_positive_weekly_barrier(evidence, existing, timestamp)
     |> put_primary_idle_display(existing, evidence, timestamp)
+  end
+
+  defp merge_ordinary_attrs(existing, attrs, evidence, timestamp) do
+    cond do
+      unproven_model_weekly_zero_observation?(evidence, existing) ->
+        rejected_snapshot_without_sync_attrs(existing, timestamp)
+
+      invalid_relative_weekly_observation?(evidence, existing, timestamp) ->
+        rejected_snapshot_without_sync_attrs(existing, timestamp)
+
+      non_candidate_weekly_zero_observation?(evidence, existing) ->
+        rejected_snapshot_attrs(existing, evidence, timestamp)
+
+      equivalent_account_anchor_maintenance?(evidence, existing, timestamp) ->
+        equivalent_account_anchor_attrs(existing, attrs, evidence, timestamp)
+
+      runtime_corroborated_weekly_restart?(evidence, existing, timestamp) ->
+        runtime_corroborated_weekly_restart_attrs(existing, attrs, evidence, timestamp)
+
+      unconfirmed_weekly_zero_observation?(evidence, existing, timestamp) ->
+        sliding_restart_attrs(existing, attrs, evidence, timestamp)
+
+      floating_model_weekly_attempt?(evidence, existing, timestamp) ->
+        floating_model_weekly_attrs(existing, attrs, evidence, timestamp)
+
+      true ->
+        merge_attrs_by_decision(existing, attrs, evidence, timestamp)
+    end
   end
 
   # A confirmed idle primary is a display fact, not a new quota cycle. Keep
@@ -808,7 +826,6 @@ defmodule CodexPooler.Upstreams.Quota.Windows.EvidenceStore do
   # reset_after_seconds value below one week as proof.
   defp bounded_immediate_model_weekly_anchor?(
          %Evidence{
-           used_percent: %Decimal{} = incoming_percent,
            reset_at: %DateTime{} = incoming_reset,
            metadata: metadata,
            window_minutes: minutes
@@ -818,14 +835,11 @@ defmodule CodexPooler.Upstreams.Quota.Windows.EvidenceStore do
            reset_at: %DateTime{} = existing_reset
          }
        ) do
-    zero_percent?(incoming_percent) and
-      zero_percent?(existing_percent) and
+    zero_percent?(existing_percent) and
       bounded_immediate_countdown?(RelativeLiveness.countdown_timing(metadata), minutes * 60) and
       abs(DateTime.diff(incoming_reset, existing_reset, :second)) <=
         @usage_reset_forward_tolerance_seconds
   end
-
-  defp bounded_immediate_model_weekly_anchor?(_evidence, _existing), do: false
 
   defp bounded_immediate_countdown?(
          {:ok,
@@ -842,18 +856,14 @@ defmodule CodexPooler.Upstreams.Quota.Windows.EvidenceStore do
   defp bounded_immediate_countdown?(_timing, _seconds), do: false
 
   defp started_model_weekly_countdown?(%Evidence{
-         used_percent: %Decimal{} = used_percent,
          metadata: metadata,
          window_minutes: minutes
        }) do
-    zero_percent?(used_percent) and
-      started_model_weekly_countdown_timing?(
-        RelativeLiveness.countdown_timing(metadata),
-        minutes * 60
-      )
+    started_model_weekly_countdown_timing?(
+      RelativeLiveness.countdown_timing(metadata),
+      minutes * 60
+    )
   end
-
-  defp started_model_weekly_countdown?(_evidence), do: false
 
   defp started_model_weekly_countdown_timing?(
          {:ok,
@@ -1058,21 +1068,11 @@ defmodule CodexPooler.Upstreams.Quota.Windows.EvidenceStore do
   end
 
   defp anchored_restart_confirmed?(metadata, evidence, existing, timestamp) do
-    case parse_candidate(metadata) do
-      {:ok, candidate} ->
-        (fixed_forward_anchor_candidate?(candidate, evidence, existing, metadata, timestamp) or
-           exhausted_same_anchor_candidate?(
-             candidate,
-             evidence,
-             existing,
-             metadata,
-             timestamp
-           )) and
-          confirmation_span_reached?(candidate, evidence)
+    {:ok, candidate} = parse_candidate(metadata)
 
-      :none ->
-        false
-    end
+    (fixed_forward_anchor_candidate?(candidate, evidence, existing, metadata, timestamp) or
+       exhausted_same_anchor_candidate?(candidate, evidence, existing, metadata, timestamp)) and
+      confirmation_span_reached?(candidate, evidence)
   end
 
   defp fixed_forward_anchor_candidate?(candidate, evidence, existing, metadata, timestamp) do
@@ -1219,14 +1219,10 @@ defmodule CodexPooler.Upstreams.Quota.Windows.EvidenceStore do
   end
 
   defp exhausted_same_anchor_confirmed?(metadata, evidence, existing, timestamp) do
-    case parse_candidate(metadata) do
-      {:ok, candidate} ->
-        exhausted_same_anchor_candidate?(candidate, evidence, existing, metadata, timestamp) and
-          confirmation_span_reached?(candidate, evidence)
+    {:ok, candidate} = parse_candidate(metadata)
 
-      :none ->
-        false
-    end
+    exhausted_same_anchor_candidate?(candidate, evidence, existing, metadata, timestamp) and
+      confirmation_span_reached?(candidate, evidence)
   end
 
   defp log_cycle_decision(decision, reason, _existing, evidence, metadata) do
@@ -1283,15 +1279,14 @@ defmodule CodexPooler.Upstreams.Quota.Windows.EvidenceStore do
   end
 
   defp bounded_idle_zero_forward_anchor?(
-         %Evidence{reset_at: %DateTime{} = incoming_reset, used_percent: %Decimal{} = incoming} =
+         %Evidence{reset_at: %DateTime{} = incoming_reset} =
            evidence,
          %Quota.AccountQuotaWindow{
            reset_at: %DateTime{} = existing_reset,
            used_percent: %Decimal{} = existing
          } = window
        ) do
-    zero_percent?(incoming) and
-      zero_percent?(existing) and
+    zero_percent?(existing) and
       anchored_forward_weekly_cycle?(evidence, window) and
       DateTime.diff(incoming_reset, existing_reset, :second) <=
         @usage_reset_reanchor_min_shift_seconds
@@ -1345,8 +1340,6 @@ defmodule CodexPooler.Upstreams.Quota.Windows.EvidenceStore do
 
     abs(delta_reset - delta_observed) <= @weekly_restart_sliding_tolerance_seconds
   end
-
-  defp sliding_live_reset?(_candidate, _evidence), do: false
 
   defp unproven_model_weekly_zero_observation?(
          %Evidence{
@@ -1427,7 +1420,9 @@ defmodule CodexPooler.Upstreams.Quota.Windows.EvidenceStore do
       newer_observation?(evidence.observed_at, existing.observed_at) and
       (positive_percent?(existing_percent) or
          not same_cycle_sync_refresh?(evidence, existing, timestamp)) and
-      not runtime_weekly_restart_corroborated?(evidence, existing, timestamp)
+      not runtime_corroborated_weekly_restart?(evidence, existing, timestamp) and
+      not (anchored_forward_weekly_cycle?(evidence, existing) and
+             runtime_weekly_restart_corroborated?(evidence, existing, timestamp))
   end
 
   defp unconfirmed_weekly_zero_observation?(_evidence, _existing, _timestamp), do: false
@@ -1459,11 +1454,22 @@ defmodule CodexPooler.Upstreams.Quota.Windows.EvidenceStore do
 
   defp merge_attrs_by_decision(existing, attrs, evidence, timestamp) do
     case confirmed_snapshot_decision(evidence, existing, timestamp) do
-      :incoming -> accepted_snapshot_attrs(existing, attrs, timestamp)
-      :same_cycle -> same_cycle_snapshot_attrs(existing, attrs, evidence, timestamp)
-      {:candidate, metadata} -> candidate_snapshot_attrs(existing, metadata, timestamp)
-      :existing -> rejected_snapshot_attrs(existing, evidence, timestamp)
-      :continue -> merge_attrs_by_quality(existing, attrs, evidence, timestamp)
+      :incoming ->
+        accepted_snapshot_attrs(existing, attrs, timestamp)
+
+      :same_cycle ->
+        existing
+        |> same_cycle_snapshot_attrs(attrs, evidence, timestamp)
+        |> PinnedCreditReset.record(existing, evidence, @usage_reset_reanchor_min_shift_seconds)
+
+      {:candidate, metadata} ->
+        candidate_snapshot_attrs(existing, metadata, timestamp)
+
+      :existing ->
+        rejected_snapshot_attrs(existing, evidence, timestamp)
+
+      :continue ->
+        merge_attrs_by_quality(existing, attrs, evidence, timestamp)
     end
   end
 
@@ -1484,10 +1490,7 @@ defmodule CodexPooler.Upstreams.Quota.Windows.EvidenceStore do
         merge_usage_with_existing_reset_attrs(existing, attrs, evidence, timestamp)
 
       incoming_updates_usage_with_existing_capacity?(evidence, existing) ->
-        merge_usage_with_existing_capacity_attrs(existing, attrs, evidence, timestamp)
-
-      incoming_usage_advances_runtime_reset?(evidence, existing, timestamp) ->
-        merge_usage_reset_with_existing_percent_attrs(existing, attrs, timestamp)
+        merge_ordinary_usage_capacity(existing, attrs, evidence, timestamp)
 
       incoming_relative_usage_extends_existing_reset?(evidence, existing, timestamp) ->
         merge_weak_usage_with_existing_reset_attrs(existing, attrs, timestamp)
@@ -1622,8 +1625,7 @@ defmodule CodexPooler.Upstreams.Quota.Windows.EvidenceStore do
          %Evidence{used_percent: %Decimal{} = incoming_percent, metadata: metadata},
          %Quota.AccountQuotaWindow{used_percent: %Decimal{} = existing_percent}
        ) do
-    positive_percent?(incoming_percent) and
-      Decimal.compare(incoming_percent, existing_percent) == :lt and
+    Decimal.compare(incoming_percent, existing_percent) == :lt and
       provider_status_safe?(metadata)
   end
 
@@ -1858,8 +1860,6 @@ defmodule CodexPooler.Upstreams.Quota.Windows.EvidenceStore do
     )
   end
 
-  defp runtime_weekly_restart_corroborated?(_evidence, _existing, _timestamp), do: false
-
   defp runtime_corroborated_weekly_restart?(
          %Evidence{used_percent: %Decimal{}, metadata: metadata} = evidence,
          %Quota.AccountQuotaWindow{used_percent: %Decimal{}} = existing,
@@ -1897,6 +1897,8 @@ defmodule CodexPooler.Upstreams.Quota.Windows.EvidenceStore do
     abs(DateTime.diff(left, right, :second)) <= @account_snapshot_reset_tolerance_seconds
   end
 
+  defp reset_times_equivalent?(_left, _right), do: false
+
   # A same-cycle reset can drift earlier than the stored reset by countdown
   # rounding, fetch latency, or the provider interleaving two claims of the
   # same window whose resets differ by minutes. Any claim whose reset falls
@@ -1918,9 +1920,6 @@ defmodule CodexPooler.Upstreams.Quota.Windows.EvidenceStore do
        when is_integer(window_minutes) and window_minutes > 0 do
     window_minutes * 60 + @usage_reset_forward_tolerance_seconds
   end
-
-  defp same_cycle_backward_tolerance_seconds(_window_minutes),
-    do: @usage_reset_forward_tolerance_seconds
 
   defp accepted_snapshot_attrs(existing, attrs, timestamp) do
     metadata =
@@ -2170,20 +2169,23 @@ defmodule CodexPooler.Upstreams.Quota.Windows.EvidenceStore do
          {:ok, window},
          %Evidence{source: source} = evidence,
          existing,
-         identity_id
+         identity_id,
+         reset_context
        )
        when source in @runtime_quota_sources do
-    if runtime_pressure_accepted?(window, existing) do
-      clear_matching_provider_candidates(evidence, identity_id)
+    ordinary_pressure? = runtime_pressure_accepted?(window, existing)
+
+    if ordinary_pressure? or AppliedResetProgress.check_runtime?(reset_context, evidence) do
+      clear_matching_provider_candidates(evidence, identity_id, ordinary_pressure?)
     end
 
     {:ok, window}
   end
 
-  defp clear_provider_candidates_after_runtime(result, _evidence, _existing, _identity_id),
+  defp clear_provider_candidates_after_runtime(result, _evidence, _existing, _identity_id, _reset_context),
     do: result
 
-  defp clear_matching_provider_candidates(evidence, identity_id) do
+  defp clear_matching_provider_candidates(evidence, identity_id, ordinary_pressure?) do
     {scope, family, model, upstream_model, quota_key, kind, minutes} =
       Evidence.logical_window_key(evidence)
 
@@ -2207,7 +2209,14 @@ defmodule CodexPooler.Upstreams.Quota.Windows.EvidenceStore do
 
     Enum.each(provider_rows, fn provider ->
       metadata = provider.metadata || %{}
-      cleared_metadata = maybe_clear_runtime_compatible_candidate(metadata, evidence)
+
+      cleared_metadata =
+        case AppliedResetProgress.runtime_action(metadata, evidence) do
+          :keep -> metadata
+          :clear -> metadata |> AppliedResetProgress.clear() |> clear_candidate()
+          :ordinary when ordinary_pressure? -> maybe_clear_runtime_compatible_candidate(metadata, evidence)
+          :ordinary -> metadata
+        end
 
       if cleared_metadata != provider.metadata do
         provider
@@ -2226,7 +2235,8 @@ defmodule CodexPooler.Upstreams.Quota.Windows.EvidenceStore do
     case parse_candidate(metadata) do
       {:ok, candidate} ->
         if runtime_compatible_with_candidate?(evidence, candidate) and
-             runtime_not_older_than_candidate?(evidence, candidate) do
+             runtime_not_older_than_candidate?(evidence, candidate) and
+             not runtime_preserves_weekly_zero_candidate?(metadata, evidence, candidate) do
           clear_candidate(metadata)
         else
           metadata
@@ -2235,6 +2245,26 @@ defmodule CodexPooler.Upstreams.Quota.Windows.EvidenceStore do
       :none ->
         clear_candidate(metadata)
     end
+  end
+
+  # A matching runtime zero supports the pending provider reset; it must not
+  # erase the provider's observation span. Positive or denying runtime evidence
+  # still invalidates it. Only subsequent Usage API observations can accept it.
+  defp runtime_preserves_weekly_zero_candidate?(%{"credential_epoch" => epoch} = metadata, %Evidence{quota_key: "account", quota_scope: "account", quota_family: "account", window_kind: "secondary", window_minutes: 10_080, model: nil, upstream_model: nil, metadata: runtime_metadata} = evidence, candidate)
+       when is_integer(epoch) and epoch > 0 and is_map(runtime_metadata) do
+    Map.get(runtime_metadata, "credential_epoch", epoch) == epoch and zero_candidate?(candidate) and
+      zero_percent?(evidence.used_percent) and candidate_provider_status_safe?(metadata) and
+      runtime_zero_not_denied?(evidence, runtime_metadata) and
+      candidate_valid?(candidate, evidence.observed_at) and
+      abs(DateTime.diff(evidence.reset_at, candidate.reset_at, :second)) <= @restart_corroboration_reset_tolerance_seconds
+  end
+
+  defp runtime_preserves_weekly_zero_candidate?(_metadata, _evidence, _candidate), do: false
+
+  defp runtime_zero_not_denied?(evidence, metadata) do
+    evidence.source != "codex_rate_limit_error" and is_nil(metadata["rate_limit_reached_type"]) and
+      is_nil(metadata["rate_limit_error_code"]) and metadata["rate_limit_allowed"] != false and
+      metadata["rate_limit_reached"] != true
   end
 
   defp runtime_compatible_with_candidate?(
@@ -2282,21 +2312,16 @@ defmodule CodexPooler.Upstreams.Quota.Windows.EvidenceStore do
          %Quota.AccountQuotaWindow{} = existing,
          timestamp
        ) do
-    cond do
-      usage_api_supersedes_runtime_rollback?(evidence, existing, timestamp) ->
-        true
+    if runtime_percent_rollback?(evidence, existing, timestamp) do
+      false
+    else
+      case zero_percent_only_merge_decision(evidence, existing, timestamp) do
+        {:ok, decision} ->
+          decision
 
-      runtime_percent_rollback?(evidence, existing, timestamp) ->
-        false
-
-      true ->
-        case zero_percent_only_merge_decision(evidence, existing, timestamp) do
-          {:ok, decision} ->
-            decision
-
-          :continue ->
-            quality_supersedes?(evidence, existing, timestamp)
-        end
+        :continue ->
+          quality_supersedes?(evidence, existing, timestamp)
+      end
     end
   end
 
@@ -2307,30 +2332,13 @@ defmodule CodexPooler.Upstreams.Quota.Windows.EvidenceStore do
         {:ok, same_evidence_identity?(evidence, existing)}
 
       weak_zero_percent_evidence?(evidence) and
-        stronger_current_quota_information?(existing, timestamp) and
-          not newer_usage_reset_supersedes?(evidence, existing) ->
+          stronger_current_quota_information?(existing, timestamp) ->
         {:ok, false}
 
       true ->
         :continue
     end
   end
-
-  defp usage_api_supersedes_runtime_rollback?(
-         %Evidence{source: "codex_usage_api", used_percent: %Decimal{} = incoming_percent} =
-           evidence,
-         %Quota.AccountQuotaWindow{source: source, used_percent: %Decimal{} = existing_percent} =
-           existing,
-         timestamp
-       )
-       when source in @runtime_quota_sources do
-    rollback_guarded_quota_identity?(evidence) and same_evidence_identity?(evidence, existing) and
-      Evidence.current_freshness_state(evidence, timestamp) == "fresh" and
-      Decimal.compare(incoming_percent, existing_percent) != :lt
-  end
-
-  defp usage_api_supersedes_runtime_rollback?(_evidence, _existing, _timestamp),
-    do: false
 
   defp runtime_percent_rollback?(
          %Evidence{source: source, used_percent: %Decimal{} = incoming_percent} = evidence,
@@ -2371,19 +2379,6 @@ defmodule CodexPooler.Upstreams.Quota.Windows.EvidenceStore do
   end
 
   defp confirmed_provider_cycle_matches?(_evidence, _existing, _timestamp), do: false
-
-  defp incoming_usage_advances_runtime_reset?(
-         %Evidence{source: "codex_usage_api"} = evidence,
-         %Quota.AccountQuotaWindow{source: source} = existing,
-         timestamp
-       )
-       when source in @runtime_quota_sources do
-    same_evidence_identity?(evidence, existing) and weak_zero_percent_evidence?(evidence) and
-      stronger_current_quota_information?(existing, timestamp) and
-      newer_usage_reset_supersedes?(evidence, existing)
-  end
-
-  defp incoming_usage_advances_runtime_reset?(_evidence, _existing, _timestamp), do: false
 
   defp incoming_weak_usage_extends_existing_reset?(
          %Evidence{source: "codex_usage_api", reset_at: %DateTime{} = incoming_reset} =
@@ -2433,7 +2428,6 @@ defmodule CodexPooler.Upstreams.Quota.Windows.EvidenceStore do
     higher_precedence_rate_limit_event_supersedes?(evidence, existing) or
       (not reset_bearing_rollback?(evidence, existing, timestamp) and
          (resetless_weekly_rate_limit_supersedes?(evidence, existing) ||
-            newer_usage_reset_supersedes?(evidence, existing) ||
             incoming_quality >= existing_quality))
   end
 
@@ -2491,27 +2485,6 @@ defmodule CodexPooler.Upstreams.Quota.Windows.EvidenceStore do
     evidence.source == existing.source and weak_zero_percent_evidence?(existing) and
       stronger_quota_information?(evidence)
   end
-
-  defp newer_usage_reset_supersedes?(
-         %Evidence{
-           source: "codex_usage_api",
-           source_precision: source_precision,
-           reset_at: %DateTime{} = reset_at,
-           observed_at: %DateTime{} = observed_at
-         } = evidence,
-         %Quota.AccountQuotaWindow{
-           source: "codex_response_headers",
-           reset_at: %DateTime{} = existing_reset_at,
-           observed_at: %DateTime{} = existing_observed_at
-         } = existing
-       )
-       when source_precision in ["observed", "authoritative"] do
-    same_evidence_identity?(evidence, existing) and
-      DateTime.compare(observed_at, existing_observed_at) == :gt and
-      DateTime.compare(reset_at, existing_reset_at) == :gt
-  end
-
-  defp newer_usage_reset_supersedes?(_evidence, _existing), do: false
 
   defp resetless_weekly_rate_limit_supersedes?(
          %Evidence{
@@ -2811,6 +2784,16 @@ defmodule CodexPooler.Upstreams.Quota.Windows.EvidenceStore do
     |> Map.put(:credits, credits)
   end
 
+  defp merge_ordinary_usage_capacity(existing, attrs, evidence, timestamp) do
+    if PinnedCreditReset.older_than_pin?(attrs, existing) do
+      window_attrs(existing)
+    else
+      existing
+      |> merge_usage_with_existing_capacity_attrs(attrs, evidence, timestamp)
+      |> PinnedCreditReset.record(existing, evidence, @usage_reset_reanchor_min_shift_seconds)
+    end
+  end
+
   defp merge_usage_with_existing_capacity_attrs(
          %Quota.AccountQuotaWindow{} = existing,
          attrs,
@@ -2896,26 +2879,6 @@ defmodule CodexPooler.Upstreams.Quota.Windows.EvidenceStore do
     })
   end
 
-  defp merge_usage_reset_with_existing_percent_attrs(
-         %Quota.AccountQuotaWindow{} = existing,
-         attrs,
-         timestamp
-       ) do
-    active_limit = preserved_active_limit(existing, Map.get(attrs, :active_limit), attrs)
-    credits = preserved_credits(existing, Map.get(attrs, :credits))
-
-    attrs
-    |> Map.put(:active_limit, active_limit)
-    |> Map.put(:credits, credits)
-    |> Map.put(
-      :used_percent,
-      runtime_usage_percent(existing, Map.get(attrs, :used_percent))
-    )
-    |> Map.put(:metadata, Map.merge(existing.metadata || %{}, Map.get(attrs, :metadata, %{})))
-    |> Map.put_new(:created_at, existing.created_at || timestamp)
-    |> Map.put(:updated_at, timestamp)
-  end
-
   defp refresh_existing_attrs(%Quota.AccountQuotaWindow{} = existing, attrs, timestamp) do
     existing
     |> window_attrs()
@@ -2931,9 +2894,6 @@ defmodule CodexPooler.Upstreams.Quota.Windows.EvidenceStore do
   defp latest_datetime(%DateTime{} = existing, %DateTime{} = incoming) do
     if DateTime.compare(incoming, existing) == :gt, do: incoming, else: existing
   end
-
-  defp latest_datetime(nil, %DateTime{} = incoming), do: incoming
-  defp latest_datetime(existing, _incoming), do: existing
 
   defp latest_reset_at(%DateTime{} = existing, %DateTime{} = incoming) do
     if DateTime.compare(incoming, existing) == :lt, do: existing, else: incoming
@@ -3008,6 +2968,9 @@ defmodule CodexPooler.Upstreams.Quota.Windows.EvidenceStore do
     end
   end
 
+  defp codex_usage_active_limit(existing, nil, nil),
+    do: preserved_active_limit(existing, nil)
+
   defp codex_usage_active_limit(_existing, incoming, _used_percent), do: incoming
 
   defp max_positive_integer(left, right)
@@ -3044,11 +3007,6 @@ defmodule CodexPooler.Upstreams.Quota.Windows.EvidenceStore do
        when is_integer(active_limit) and active_limit > 0 do
     valid_existing_credits(existing.credits, active_limit)
   end
-
-  defp usage_credits(_existing, _evidence, active_limit, incoming)
-       when is_integer(active_limit) and active_limit > 0 and is_integer(incoming) and
-              incoming >= 0 and incoming <= active_limit,
-       do: incoming
 
   defp usage_credits(_existing, _evidence, active_limit, incoming)
        when not (is_integer(active_limit) and active_limit > 0) and is_integer(incoming) and
@@ -3091,12 +3049,6 @@ defmodule CodexPooler.Upstreams.Quota.Windows.EvidenceStore do
   defp highest_used_percent(nil, %Decimal{} = incoming), do: incoming
   defp highest_used_percent(existing, _incoming), do: existing
 
-  defp runtime_usage_percent(%Quota.AccountQuotaWindow{quota_scope: scope} = existing, incoming)
-       when scope in ["model", "upstream_model"],
-       do: highest_used_percent(existing.used_percent, incoming)
-
-  defp runtime_usage_percent(_existing, incoming), do: incoming
-
   defp positive_credits?(%{credits: credits}) when is_integer(credits), do: credits > 0
   defp positive_credits?(_evidence_or_window), do: false
 
@@ -3132,8 +3084,6 @@ defmodule CodexPooler.Upstreams.Quota.Windows.EvidenceStore do
 
   defp observed_rank(%Quota.AccountQuotaWindow{observed_at: %DateTime{} = observed_at}),
     do: DateTime.to_unix(observed_at, :microsecond)
-
-  defp observed_rank(_evidence_or_window), do: 0
 
   defp information_quality_rank(%{active_limit: active_limit})
        when is_integer(active_limit) and active_limit > 0,

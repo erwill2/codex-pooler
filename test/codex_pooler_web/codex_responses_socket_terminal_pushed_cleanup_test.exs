@@ -22,40 +22,77 @@ defmodule CodexPoolerWeb.CodexResponsesSocketTerminalPushedCleanupTest do
   alias CodexPooler.Gateway.Persistence.{CodexSession, SessionContinuity}
   alias CodexPooler.Gateway.Transports.Websocket.ActivityRegistry
   alias CodexPooler.Gateway.Websocket, as: Gateway
+  alias CodexPooler.Gateway.Websocket.DeliveryReceiptHandoff
   alias CodexPooler.Gateway.Websocket.DirectCleanup
   alias CodexPoolerWeb.CodexResponsesSocket
 
   @moduletag capture_log: true
   @timeout_ms 15_000
 
-  @tag slow: "the socket's 250 ms pre-cleanup drain, its cleanup, then the task's own settlement inside the post-cleanup drain"
-  test "a direct task whose terminal the socket already pushed settles its own turn when the socket closes" do
+  for close_reason <- [:closed, :timeout] do
+    @tag slow: "the socket's 250 ms pre-cleanup drain, its cleanup, then the task's own settlement inside the post-cleanup drain"
+    test "a direct task whose terminal the socket already pushed settles its own turn on #{close_reason}" do
+      fixture = fixture()
+      {task, state} = cleanup_fixture(fixture)
+      monitor = Process.monitor(task)
+      test_pid = self()
+      handler_id = {__MODULE__, make_ref()}
+
+      # The socket's cleanup runs in a supervised task that reports when it is
+      # done; only then does the fake settle, so an interrupt of the cleanup
+      # would have landed first.
+      :ok =
+        :telemetry.attach(
+          handler_id,
+          [:codex_pooler, :gateway, :websocket_control, :cleanup_finished],
+          fn _event, _measurements, %{caller: caller}, _config -> if caller == test_pid, do: send(task, :settle) end,
+          nil
+        )
+
+      on_exit(fn -> :telemetry.detach(handler_id) end)
+
+      assert :ok = CodexResponsesSocket.terminate(unquote(close_reason), state)
+      assert_receive {:DOWN, ^monitor, :process, ^task, _reason}, @timeout_ms
+
+      request = Repo.reload!(fixture.request)
+      assert {request.status, request.last_error_code} == {"failed", "owner_task_exception"}
+      refute Map.has_key?(request.request_metadata, "downstream_interruption")
+
+      assert Repo.aggregate(from(e in LedgerEntry, where: e.request_id == ^fixture.request.id and e.entry_kind == "settlement" and e.amount_status == "recorded"), :count) == 1
+    end
+  end
+
+  test "a retired native task cannot replace a later task's state or emit its terminal" do
     fixture = fixture()
-    {task, state} = cleanup_fixture(fixture)
-    monitor = Process.monitor(task)
-    test_pid = self()
-    handler_id = {__MODULE__, make_ref()}
 
-    # The socket's cleanup runs in a supervised task that reports when it is
-    # done; only then does the fake settle, so an interrupt of the cleanup
-    # would have landed first.
-    :ok =
-      :telemetry.attach(
-        handler_id,
-        [:codex_pooler, :gateway, :websocket_control, :cleanup_finished],
-        fn _event, _measurements, %{caller: caller}, _config -> if caller == test_pid, do: send(task, :settle) end,
-        nil
-      )
+    old_task =
+      spawn(fn ->
+        receive do
+          :stop -> :ok
+        end
+      end)
 
-    on_exit(fn -> :telemetry.detach(handler_id) end)
+    current_task =
+      spawn(fn ->
+        receive do
+          :stop -> :ok
+        end
+      end)
 
-    assert :ok = CodexResponsesSocket.terminate(:closed, state)
-    assert_receive {:DOWN, ^monitor, :process, ^task, _reason}, @timeout_ms
+    on_exit(fn ->
+      send(old_task, :stop)
+      send(current_task, :stop)
+    end)
 
-    request = Repo.reload!(fixture.request)
-    assert {request.status, request.last_error_code} == {"failed", "owner_task_exception"}
-
-    assert Repo.aggregate(from(e in LedgerEntry, where: e.request_id == ^fixture.request.id and e.entry_kind == "settlement" and e.amount_status == "recorded"), :count) == 1
+    registry = start_supervised!({ActivityRegistry, name: nil})
+    state = %{opts: RequestOptions.for_websocket(%{}), codex_session: fixture.session, tasks: MapSet.new([current_task]), task_monitors: %{}, queued_response_payloads: :queue.new(), response_task_activities: %{}, response_task_activity_registry: registry, direct_cleanup_receipts: %{}, downstream_delivery_evidence: %{current_task => %{frames: 1, terminal_class: nil, pushed_at: nil, skipped?: false}}}
+    before_request = Repo.reload!(fixture.request)
+    before_attempt = Repo.reload!(fixture.attempt)
+    result = {:response_task_failure, {:error, %{status: 499, code: :client_disconnected, message: "request failed", param: nil}}}
+    assert {:ok, ^state} = CodexResponsesSocket.handle_info({:codex_response_done, old_task, result}, state)
+    assert Repo.reload!(fixture.request) == before_request
+    assert Repo.reload!(fixture.attempt) == before_attempt
+    assert Process.alive?(current_task)
   end
 
   defp cleanup_fixture(fixture) do
@@ -83,6 +120,7 @@ defmodule CodexPoolerWeb.CodexResponsesSocketTerminalPushedCleanupTest do
          send(parent, {:codex_response_done, self(), {:response_task_failure, {:error, error}}})
 
          receive do
+           {:websocket_response_delivery_ack, ^token, _outcome, envelope} -> :ok = DeliveryReceiptHandoff.settle(envelope)
            {:websocket_response_delivery_ack, ^token, _outcome} -> :ok
          after
            @timeout_ms -> :ok

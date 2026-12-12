@@ -22,7 +22,6 @@ defmodule CodexPooler.Gateway.Transports.Streaming.StreamProtocol.ErrorCodes do
   @invalid_previous_response_id_message "Invalid `previous_response_id`."
   @stream_incomplete_code "stream_incomplete"
   @previous_response_not_found_code "previous_response_not_found"
-  @previous_response_not_found_message "Previous response was not found. Retrying the full request."
   @server_error_code "server_error"
   @rate_limit_exceeded_code "rate_limit_exceeded"
   @terminal_default_code "upstream_websocket_terminal_failure"
@@ -47,13 +46,11 @@ defmodule CodexPooler.Gateway.Transports.Streaming.StreamProtocol.ErrorCodes do
     "invalid_api_key",
     "invalid_authentication",
     "context_length_exceeded",
-    # The three spend/credit codes are the final quota error `insufficient_quota`
-    # is (rust-v0.156.0 `QuotaExceeded`): a `response.incomplete` naming one is
-    # a failed turn, not an ordinary incomplete. Like `insufficient_quota` they
-    # stay out of the health-neutral list, so the account that cannot serve is
-    # demoted (findings#258 row 258-24).
+    # A spend or credit limit on a response.incomplete is a failed turn.
+    # Like insufficient_quota, it demotes the account that cannot serve.
     "insufficient_quota",
     "credit_balance_exhausted",
+    "api_key_spend_limit_exceeded",
     "organization_spend_limit_exceeded",
     "project_spend_limit_exceeded",
     "usage_not_included",
@@ -117,20 +114,20 @@ defmodule CodexPooler.Gateway.Transports.Streaming.StreamProtocol.ErrorCodes do
     "unsupported_parameter",
     "unsupported_value",
     "usage_limit_exceeded",
-    "usage_limit_reached"
+    "usage_limit_reached",
+    # The provider expires a physical socket while the assignment can still serve.
+    "websocket_connection_limit_reached"
   ]
-  # The `response.failed` codes the latest released Codex client treats as
-  # final instead of resending the compaction (rust-v0.156.0
-  # `codex-api/src/sse/responses.rs` `process_responses_event` and
-  # `protocol/src/error.rs` `retry_delay`). Since 0.156.0 `slow_down` is a
-  # retried rate limit and the three spend/credit codes are a final quota
-  # error; a 0.155.1 client still resends after those three and the Pooler
-  # refuses that resend as a terminal predecessor.
+  # Codex keeps a compaction final on these response.failed codes. Since
+  # 0.172.0, API key, project and organization spend limits each identify the
+  # exhausted scope. Older clients that resend a final predecessor meet the
+  # same Pooler retry fence.
   @codex_response_failed_non_retryable_codes [
     "flex_unavailable",
     "context_length_exceeded",
     "insufficient_quota",
     "credit_balance_exhausted",
+    "api_key_spend_limit_exceeded",
     "organization_spend_limit_exceeded",
     "project_spend_limit_exceeded",
     "usage_not_included",
@@ -268,6 +265,39 @@ defmodule CodexPooler.Gateway.Transports.Streaming.StreamProtocol.ErrorCodes do
   def health_neutral_error_code?(code) when code in @health_neutral_error_codes, do: true
   def health_neutral_error_code?(_code), do: false
 
+  # Keep request-local refusals out of the shared code vocabularies: those also
+  # control wrapped authentication/account projections. Only the original
+  # carrier can prove this classification; normalization can invent its shape.
+  @spec request_local_terminal?(String.t() | nil, map()) :: boolean()
+  def request_local_terminal?(event_type, decoded) when is_map(decoded) do
+    with %{"code" => code} <- request_local_error(event_type, decoded),
+         true <- request_local_diagnostic_agrees?(decoded, code) do
+      request_local_terminal_status?(code, original_status(decoded))
+    else
+      _other -> false
+    end
+  end
+
+  def request_local_terminal?(_event_type, _decoded), do: false
+
+  defp request_local_error("error", %{"error" => %{} = error}), do: error
+  defp request_local_error("response.failed", %{"response" => %{"error" => %{} = error}}), do: error
+  defp request_local_error(_event_type, _decoded), do: nil
+
+  # Diagnostics remain nested-first. Conflicting maps cannot give authority to
+  # a different normalized failure, even if the client selects the top error.
+  defp request_local_diagnostic_agrees?(%{"response" => %{"error" => %{} = error}}, code), do: error["code"] == code
+  defp request_local_diagnostic_agrees?(%{"error" => %{} = error}, code), do: error["code"] == code
+  defp request_local_diagnostic_agrees?(_decoded, _code), do: false
+
+  defp original_status(%{"status" => status}), do: status
+  defp original_status(decoded), do: Map.get(decoded, "status_code", :absent)
+
+  defp request_local_terminal_status?(code, status) when code in ["budget_reached", "content_policy_violation"], do: status === :absent or status === 400
+  defp request_local_terminal_status?("inference_hook_denied", status), do: status === :absent or status === 403
+  defp request_local_terminal_status?(code, status) when code in ["invalid_access_program", "unsupported_access_program", "access_program_not_enabled"], do: status === :absent
+  defp request_local_terminal_status?(_code, _status), do: false
+
   @doc """
   True for a provider refusal the upstream websocket sent as its wrapped error
   frame (`{"type": "error", "status": 4xx, ...}`, whose integer `status` the
@@ -335,9 +365,6 @@ defmodule CodexPooler.Gateway.Transports.Streaming.StreamProtocol.ErrorCodes do
   def previous_response_miss_code?(code) when code in @previous_response_miss_codes, do: true
 
   def previous_response_miss_code?(_code), do: false
-
-  @spec previous_response_not_found_message() :: String.t()
-  def previous_response_not_found_message, do: @previous_response_not_found_message
 
   @spec decoded_string(map(), String.t()) :: String.t() | nil
   def decoded_string(decoded, key) when is_map(decoded) do

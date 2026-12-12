@@ -11,6 +11,8 @@ defmodule CodexPoolerWeb.Runtime.AnchoredOwnerDrainSupport do
   alias CodexPooler.InstanceSettings
   alias CodexPooler.Repo
   alias CodexPoolerWeb.CodexResponsesSocket
+  alias CodexPoolerWeb.Runtime.BackendCodexWebsocketOwnerForwardingSupport
+  alias CodexPoolerWeb.Runtime.WebsocketCleanupFence
   alias Ecto.Adapters.SQL.Sandbox
 
   @budget 15_000
@@ -63,8 +65,13 @@ defmodule CodexPoolerWeb.Runtime.AnchoredOwnerDrainSupport do
       )
 
     setup = gateway_setup(upstream)
+    socket = self()
 
     on_exit(fn ->
+      BackendCodexWebsocketOwnerForwardingSupport.stop_pool_owners!(setup.pool)
+      :ok = WebsocketCleanupFence.await_session_cleanups!()
+      :ok = WebsocketCleanupFence.await_socket_receipts!(socket, @budget)
+
       Sandbox.unboxed_run(Repo, fn ->
         CodexPooler.PoolerFixtures.delete_committed_pools!([setup.pool.id])
         Repo.delete!(setup.identity)

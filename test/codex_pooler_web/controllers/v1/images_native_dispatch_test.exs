@@ -51,6 +51,60 @@ defmodule CodexPoolerWeb.V1.ImagesNativeDispatchTest do
     assert SettlementPresentation.cost(settlement).usd == nil
   end
 
+  for operation <- ["generations", "edits"], shape <- [:url_only, :mixed_url] do
+    @operation operation
+    @shape shape
+    test "native #{@operation} rejects #{@shape} results without downloading and settles known usage once", %{conn: conn} do
+      download = start_upstream({:json, 200, %{"unexpected" => true}})
+      url = FakeUpstream.url(download) <> "/private-image.png?signature=synthetic-private"
+      valid = %{"b64_json" => Base.encode64(png())}
+      data = if @shape == :url_only, do: [%{"url" => url}], else: [valid, %{"url" => url}]
+      usage = %{"input_tokens" => 7, "output_tokens" => 13, "total_tokens" => 20}
+      upstream = start_upstream({:json, 200, %{"created" => 1, "data" => data, "usage" => usage}})
+      setup = gateway_setup(upstream)
+      payload = %{"model" => "gpt-image-2", "prompt" => "synthetic image"}
+
+      payload =
+        if @operation == "edits" do
+          file = Path.join(System.tmp_dir!(), "native-invalid-image-#{System.unique_integer([:positive])}.png")
+          on_exit(fn -> File.rm(file) end)
+          File.write!(file, png())
+          Map.put(payload, "image", %Plug.Upload{path: file, filename: "source.png", content_type: "image/png"})
+        else
+          payload
+        end
+
+      response = conn |> auth(setup) |> post("/v1/images/#{@operation}", payload)
+
+      assert json_response(response, 502) == %{
+               "error" => %{
+                 "code" => "image_generation_failed",
+                 "message" => "upstream request failed",
+                 "type" => "server_error"
+               }
+             }
+
+      assert FakeUpstream.count(download) == 0
+      assert [captured] = FakeUpstream.requests(upstream)
+      assert captured.path == "/backend-api/codex/images/#{@operation}"
+      assert [request] = Repo.all(Request)
+      assert request.status == "failed"
+      assert request.usage_status == "usage_known"
+      assert request.response_status_code == 502
+      assert [attempt] = Repo.all(Attempt)
+      assert attempt.status == "failed"
+      assert attempt.usage_status == "usage_known"
+      assert attempt.upstream_status_code == 200
+      assert [settlement] = Repo.all(from(e in LedgerEntry, where: e.request_id == ^request.id and e.entry_kind == "settlement"))
+      assert {settlement.input_tokens, settlement.output_tokens, settlement.total_tokens} == {7, 13, 20}
+
+      for metadata <- [request.request_metadata, attempt.response_metadata] do
+        refute inspect(metadata) =~ url
+        refute inspect(metadata) =~ valid["b64_json"]
+      end
+    end
+  end
+
   for mode <- ["full", "lite"], operation <- ["generations", "edits"] do
     @usage_mode mode
     @usage_operation operation
@@ -78,7 +132,7 @@ defmodule CodexPoolerWeb.V1.ImagesNativeDispatchTest do
         updated_at: now
       })
 
-      payload = %{"model" => "gpt-image-2.5-flare", "prompt" => "synthetic image"}
+      payload = %{"model" => "gpt-image-2.6-flare", "prompt" => "synthetic image"}
 
       payload =
         if @usage_operation == "edits" do
@@ -153,17 +207,17 @@ defmodule CodexPoolerWeb.V1.ImagesNativeDispatchTest do
       operation <- ["generations", "edits"],
       {model, quality, size} <- [
         {"gpt-image-2", "medium", "1536x1024"},
-        {"gpt-image-2.5-flare", "xhigh", "1536x864"},
-        {"gpt-image-2.5-sunburst", "max", "1536x864"},
-        {"gpt-image-2.5-flare-2026-09-08", "max", "3840x2160"},
-        {"gpt-image-2.5-sunburst-2026-09-08", "xhigh", "3840x2160"}
+        {"gpt-image-2.6-flare", "xhigh", "1536x864"},
+        {"gpt-image-2.6-sunburst", "max", "1536x864"},
+        {"gpt-image-2.6-flare", "max", "3840x2160"},
+        {"gpt-image-2.6-sunburst", "xhigh", "3840x2160"}
       ] do
     @image_model model
     @quality quality
     @size size
     @mode mode
     @operation operation
-    test "#{@image_model} #{@operation} uses native image service with #{@mode} assignment", %{
+    test "#{@image_model} #{@operation} at #{@quality} #{@size} uses native image service with #{@mode} assignment", %{
       conn: conn
     } do
       upstream =
@@ -230,6 +284,13 @@ defmodule CodexPoolerWeb.V1.ImagesNativeDispatchTest do
       if @operation == "edits" do
         assert [%{"image_url" => "data:image/png;base64," <> encoded}] = captured.json["images"]
         assert Base.decode64!(encoded) == png()
+        expected = %{"version" => 1, "basis" => "fixed_per_image_allowance", "image_count" => 1, "image_tokens" => 1_600, "tokens_per_image" => 1_600}
+        assert request.request_metadata["reservation"]["image_estimate"] == expected
+        reservation = Repo.one!(from(e in LedgerEntry, where: e.request_id == ^request.id and e.entry_kind == "reservation"))
+        assert reservation.details["image_estimate"] == expected
+        assert reservation.input_tokens > 1_600
+      else
+        refute Map.has_key?(request.request_metadata["reservation"], "image_estimate")
       end
 
       assert [attempt] = Repo.all(Attempt)

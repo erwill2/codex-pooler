@@ -1,6 +1,8 @@
 defmodule CodexPoolerWeb.Admin.OperatorForm do
   @moduledoc false
 
+  use Gettext, backend: CodexPoolerWeb.Gettext
+
   import Phoenix.Component, only: [to_form: 2]
 
   alias CodexPooler.Accounts
@@ -117,13 +119,53 @@ defmodule CodexPoolerWeb.Admin.OperatorForm do
     }
   end
 
-  @spec edit_attrs(map()) :: map()
-  def edit_attrs(params) do
+  @lifecycle_fields ~w(role pool_ids password_change_required)
+
+  @doc """
+  The role, Pool assignments and password requirement of an edit form built from stored state,
+  kept by the page as the snapshot its editor was opened on (see `edit_attrs/2`).
+  """
+  @spec lifecycle_base(Phoenix.HTML.Form.t()) :: map()
+  def lifecycle_base(%Phoenix.HTML.Form{params: params}) do
+    %{
+      "role" => params["role"],
+      "pool_ids" => params |> pool_ids_value() |> Enum.sort(),
+      "password_change_required" => checkbox_value(params["password_change_required"])
+    }
+  end
+
+  @doc """
+  The attributes of an operator edit. The editor posts the role, every Pool checkbox and the
+  password requirement with any save, so with the snapshot the editor was opened on, a value still
+  equal to it was not edited and is left out: the operator keeps what is stored now, including a
+  Pool assignment revoked or a role changed since the editor was opened. An edited Pool list is
+  sent with the snapshot's list as `pool_ids_base`, which `Accounts.update_operator/4` uses to
+  apply only the Pools ticked or unticked in the editor.
+  """
+  @spec edit_attrs(map(), map() | nil) :: map()
+  def edit_attrs(params, base \\ nil) do
     params
     |> profile_attrs()
     |> Map.put("password_change_required", checkbox_value(params["password_change_required"]))
     |> Map.merge(lifecycle_attrs(params))
+    |> drop_unedited_lifecycle(base)
   end
+
+  defp drop_unedited_lifecycle(attrs, %{} = base) do
+    attrs
+    |> Map.reject(fn {field, value} -> field in @lifecycle_fields and Map.has_key?(base, field) and comparable(value) == Map.fetch!(base, field) end)
+    |> put_pool_ids_base(base)
+  end
+
+  defp drop_unedited_lifecycle(attrs, _base), do: attrs
+
+  # An edited Pool list travels with the list it was edited from, so the update applies the ticks
+  # and unticks to the operator's current assignments instead of replacing them.
+  defp put_pool_ids_base(%{"pool_ids" => _edited} = attrs, %{"pool_ids" => base_pool_ids}), do: Map.put(attrs, "pool_ids_base", base_pool_ids)
+  defp put_pool_ids_base(attrs, _base), do: attrs
+
+  defp comparable(pool_ids) when is_list(pool_ids), do: Enum.sort(pool_ids)
+  defp comparable(value), do: value
 
   @spec create_attrs(map()) :: map()
   def create_attrs(params) do
@@ -160,8 +202,8 @@ defmodule CodexPoolerWeb.Admin.OperatorForm do
   def reset_operation(_operation), do: :reset
 
   @spec temporary_password_success(:reactivate | :reset) :: String.t()
-  def temporary_password_success(:reactivate), do: "Operator reactivated"
-  def temporary_password_success(:reset), do: "Operator password reset"
+  def temporary_password_success(:reactivate), do: gettext("Operator reactivated")
+  def temporary_password_success(:reset), do: gettext("Operator password reset")
 
   @spec temporary_password_receipt(map(), String.t()) :: temporary_password_receipt()
   def temporary_password_receipt(result, label) do

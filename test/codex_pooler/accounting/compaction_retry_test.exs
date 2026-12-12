@@ -360,6 +360,7 @@ defmodule CodexPooler.Accounting.CompactionRetryTest do
         "context_length_exceeded",
         "insufficient_quota",
         "credit_balance_exhausted",
+        "api_key_spend_limit_exceeded",
         "organization_spend_limit_exceeded",
         "project_spend_limit_exceeded",
         "usage_not_included",
@@ -385,6 +386,35 @@ defmodule CodexPooler.Accounting.CompactionRetryTest do
                  where: link.predecessor_request_id == ^predecessor.id
              )
     end
+  end
+
+  test "a verified session budget terminal cannot create a compaction successor" do
+    {setup, predecessor, opts} = predecessor!("budget_reached", 0)
+    attempt = Repo.get_by!(Attempt, request_id: predecessor.id)
+    update!(attempt, response_metadata: %{"stream_terminal_type" => "response.failed", "session_budget_terminal" => true})
+    counts = row_counts()
+
+    assert {:error, :terminal_predecessor} = Accounting.claim_compaction_retry_successor(setup.auth, setup.model, %{}, opts)
+    assert row_counts() == counts
+  end
+
+  for code <- ~w(inference_hook_denied content_policy_violation invalid_access_program unsupported_access_program access_program_not_enabled) do
+    test "verified #{code} cannot create a native compaction successor" do
+      {setup, predecessor, opts} = predecessor!(unquote(code), 0)
+      attempt = Repo.get_by!(Attempt, request_id: predecessor.id)
+      update!(attempt, response_metadata: %{"stream_terminal_type" => "response.failed", "request_policy_terminal" => true})
+      counts = row_counts()
+      assert {:error, :terminal_predecessor} = Accounting.claim_compaction_retry_successor(setup.auth, setup.model, %{}, opts)
+      assert row_counts() == counts
+    end
+  end
+
+  test "a budget code without the verified terminal carrier keeps the prior retry policy" do
+    {setup, predecessor, opts} = predecessor!("budget_reached", 0)
+    attempt = Repo.get_by!(Attempt, request_id: predecessor.id)
+    update!(attempt, response_metadata: %{"stream_terminal_type" => "response.failed", "rejection_upstream_status" => 401})
+
+    assert {:ok, _claim} = Accounting.claim_compaction_retry_successor(setup.auth, setup.model, %{}, opts)
   end
 
   # The connection-bound guard refused an anchored compaction before sending
@@ -710,6 +740,23 @@ defmodule CodexPooler.Accounting.CompactionRetryTest do
     current_receipt = put_in(stale_receipt.owner_binding.downstream_epoch, 2)
     assert :ok = DirectCleanup.interrupt(current_receipt, "client_disconnected")
     assert Repo.get!(Request, first.request.id).status == "failed"
+  end
+
+  test "image allowance survives successor creation and reclaim without accepting a new estimate" do
+    {setup, _predecessor, opts} = predecessor!("client_disconnected", 0)
+    opts = live_owner!(setup, opts)
+    payload = %{"input" => [%{"role" => "user", "content" => [%{"type" => "input_image", "image_url" => "https://example.com/image.png"}]}]}
+    assert {:ok, first} = Accounting.claim_compaction_retry_successor(setup.auth, setup.model, payload, forwarding_opts(opts, 1))
+    assert first.estimate.image_estimate.image_count == 1
+    assert first.estimate.image_estimate.image_tokens == 1_600
+    assert first.request.request_metadata["reservation"]["image_estimate"] == first.reservation.details["image_estimate"]
+    counts = row_counts()
+    incoming = opts |> forwarding_opts(2) |> Map.put(:reservation_estimate, %{input_tokens: 99, output_tokens: 99})
+    assert {:ok, reclaimed} = Accounting.claim_compaction_retry_successor(setup.auth, setup.model, %{}, incoming)
+    assert reclaimed.estimate == first.estimate
+    assert reclaimed.reservation == first.reservation
+    assert reclaimed.request.request_metadata["reservation"] == first.request.request_metadata["reservation"]
+    assert row_counts() == counts
   end
 
   test "reclaimed authority fences an old worker before its first attempt" do

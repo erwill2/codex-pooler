@@ -110,6 +110,7 @@ defmodule CodexPooler.Gateway.Transports.Streaming.StreamProtocolTest do
             "slow_down",
             "insufficient_quota",
             "credit_balance_exhausted",
+            "api_key_spend_limit_exceeded",
             "organization_spend_limit_exceeded",
             "project_spend_limit_exceeded"
           ] do
@@ -139,14 +140,15 @@ defmodule CodexPooler.Gateway.Transports.Streaming.StreamProtocolTest do
     test "keeps the released client terminal retry policy explicit" do
       # Mirrors the latest released Codex client
       # (`codex-api/src/sse/responses.rs` `process_responses_event` and
-      # `protocol/src/error.rs` `retry_delay`): `slow_down` became a retried
-      # rate limit and the three spend/credit codes became a final quota error.
+      # `protocol/src/error.rs` `retry_delay`): `slow_down` allows a retry,
+      # while credit and scoped spend limits stop the turn.
       retryable = ["server_error", "upstream_terminal_failure", "rate_limit_exceeded", "slow_down"]
 
       terminal = [
         "context_length_exceeded",
         "insufficient_quota",
         "credit_balance_exhausted",
+        "api_key_spend_limit_exceeded",
         "organization_spend_limit_exceeded",
         "project_spend_limit_exceeded",
         "usage_not_included",
@@ -186,6 +188,7 @@ defmodule CodexPooler.Gateway.Transports.Streaming.StreamProtocolTest do
       for code <- [
             "insufficient_quota",
             "credit_balance_exhausted",
+            "api_key_spend_limit_exceeded",
             "organization_spend_limit_exceeded",
             "project_spend_limit_exceeded"
           ] do
@@ -196,6 +199,58 @@ defmodule CodexPooler.Gateway.Transports.Streaming.StreamProtocolTest do
 
       assert StreamProtocol.ErrorCodes.health_neutral_error_code?("slow_down")
       assert StreamProtocol.ErrorCodes.incomplete_failure_reason?("slow_down")
+    end
+
+    test "session budget evidence requires an exact final carrier and status" do
+      error = %{"code" => "budget_reached", "message" => "synthetic budget"}
+
+      for type <- ["error", "response.failed"], status <- [:absent, 400] do
+        event = if type == "error", do: %{"type" => type, "error" => error}, else: %{"type" => type, "response" => %{"error" => error}}
+        event = if status == :absent, do: event, else: Map.put(event, "status", status)
+        assert {:ok, %{request_local_terminal?: true}} = StreamProtocol.terminal_failure(CodexPooler.JSON.encode!(event))
+      end
+
+      for status <- [nil, false, "400", 400.0, 401, 403, 429, 500] do
+        event = %{"type" => "error", "status" => status, "status_code" => 400, "error" => error}
+        assert {:ok, failure} = StreamProtocol.terminal_failure(CodexPooler.JSON.encode!(event))
+        refute Map.has_key?(failure, :request_local_terminal?)
+      end
+
+      refute StreamProtocol.ErrorCodes.request_local_terminal?("response.incomplete", %{"error" => error})
+      refute StreamProtocol.ErrorCodes.request_local_terminal?("error", %{"status_code" => nil, "error" => error})
+      assert StreamProtocol.ErrorCodes.request_local_terminal?("error", %{"status_code" => 400, "error" => error})
+      refute StreamProtocol.ErrorCodes.request_local_terminal?("error", %{"error" => %{"type" => "budget_reached"}})
+      refute StreamProtocol.ErrorCodes.request_local_terminal?("error", %{"code" => "budget_reached"})
+
+      for nested <- [%{"type" => "budget_reached"}, %{"type" => "insufficient_quota"}, %{"code" => "insufficient_quota"}] do
+        refute StreamProtocol.ErrorCodes.request_local_terminal?("response.failed", %{"response" => %{"error" => nested}, "error" => error})
+      end
+
+      refute StreamProtocol.ErrorCodes.codex_response_failed_classified_code?("budget_reached")
+      refute StreamProtocol.ErrorCodes.health_neutral_error_code?("budget_reached")
+    end
+
+    test "request policy authority is explicit, carrier-scoped and status-scoped" do
+      for {code, allowed_status} <- [{"content_policy_violation", 400}, {"inference_hook_denied", 403}, {"invalid_access_program", :absent}, {"unsupported_access_program", :absent}, {"access_program_not_enabled", :absent}], type <- ["error", "response.failed"] do
+        error = %{"code" => code}
+        event = if type == "error", do: %{"type" => type, "error" => error}, else: %{"type" => type, "response" => %{"error" => error}}
+
+        for status <- [:absent, nil, false, "400", 400.0, 400, 401, 403, 429, 500] do
+          source = if status == :absent, do: event, else: Map.put(event, "status", status)
+          assert StreamProtocol.ErrorCodes.request_local_terminal?(type, source) == (status === :absent or status === allowed_status)
+        end
+
+        refute StreamProtocol.ErrorCodes.request_local_terminal?("response.incomplete", event)
+        refute StreamProtocol.ErrorCodes.request_local_terminal?(type, %{"type" => type, "error" => %{"type" => code}})
+      end
+
+      error = %{"code" => "inference_hook_denied"}
+      refute StreamProtocol.ErrorCodes.request_local_terminal?("response.failed", %{"error" => error, "response" => %{"error" => %{"code" => "server_error"}}})
+      refute StreamProtocol.ErrorCodes.request_local_terminal?("error", %{"error" => %{"code" => "server_error"}, "response" => %{"error" => error}})
+
+      for response <- [nil, false, "scalar", []] do
+        refute StreamProtocol.ErrorCodes.request_local_terminal?("response.failed", %{"error" => error, "response" => response})
+      end
     end
 
     test "classifies workspace credit depletion response.incomplete as failed" do
@@ -1487,8 +1542,7 @@ defmodule CodexPooler.Gateway.Transports.Streaming.StreamProtocolTest do
                |> CodexPooler.JSON.decode!()
 
       assert error["code"] == "stream_incomplete"
-      assert error["message"] ==
-               "Previous response was not found. Retrying the full request."
+      assert error["message"] == "upstream stream incomplete"
       assert response["error"]["code"] == "stream_incomplete"
     end
 
@@ -1514,8 +1568,7 @@ defmodule CodexPooler.Gateway.Transports.Streaming.StreamProtocolTest do
                |> CodexPooler.JSON.decode!()
 
       assert error["code"] == "stream_incomplete"
-      assert error["message"] ==
-               "Previous response was not found. Retrying the full request."
+      assert error["message"] == "upstream stream incomplete"
       assert response["error"]["code"] == "stream_incomplete"
     end
 
@@ -1709,6 +1762,60 @@ defmodule CodexPooler.Gateway.Transports.Streaming.StreamProtocolTest do
       assert websocket_error_frame_headers(frame) == %{
                "x-codex-primary-reset-at" => "2026-05-25T13:00:00Z"
              }
+    end
+
+    test "accepts bounded unsigned seconds and HTTP dates as retry advice" do
+      for {value, expected} <- [
+            {0, "0"},
+            {30, "30"},
+            {" 0030 ", "30"},
+            {"18446744073709551615", "18446744073709551615"},
+            {"Wed, 28 Sep 2050 12:00:00 GMT", "Wed, 28 Sep 2050 12:00:00 GMT"}
+          ] do
+        assert websocket_error_frame_headers(wrapped_error_frame(%{"status" => 429, "headers" => %{"Retry-After" => value}})) == %{"retry-after" => expected}
+      end
+    end
+
+    test "rejects malformed, control-bearing, non-scalar and oversized retry advice" do
+      for value <- ["", "later", "-1", "+1", "1.5", 1.5, true, nil, ["30"], %{"seconds" => 30}, "18446744073709551616", String.duplicate("0", 129), "30\r\n", "30\t", "30\u0000"] do
+        assert websocket_error_frame_headers(wrapped_error_frame(%{"status" => 429, "headers" => %{"Retry-After" => value}})) == %{}
+      end
+    end
+
+    test "uses outer retry advice when nested headers have no usable value" do
+      for nested <- [nil, %{}, %{"retry-after" => "later"}, %{"retry-after" => String.duplicate("0", 129)}, %{"authorization" => "synthetic-nested-secret"}] do
+        for type <- ["error", "response.failed", "response.incomplete"] do
+          error = %{"code" => "usage_limit_reached", "headers" => nested}
+          frame = %{"type" => type, "status" => 429, "error" => error, "response" => %{"error" => error}, "headers" => %{"Retry-After" => "30", "cookie" => "synthetic-outer-secret"}}
+          assert websocket_error_frame_headers(frame) == %{"retry-after" => "30"}
+        end
+      end
+    end
+
+    test "prefers valid nested retry advice without admitting other nested headers" do
+      for path <- [["error"], ["response", "error"]] do
+        error = %{"code" => "usage_limit_reached", "headers" => %{"Retry-After" => 7, "authorization" => "synthetic-secret", "x-request-id" => "nested-request"}}
+        frame = %{"type" => "response.failed", "headers" => %{"retry-after" => "30", "x-request-id" => "outer-request"}, "response" => %{}}
+        frame = put_in(frame, path, error)
+        assert websocket_error_frame_headers(frame) == %{"retry-after" => "7", "x-request-id" => "outer-request"}
+      end
+    end
+
+    test "native 429 advice reaches the client-parsed error without dropping existing controls" do
+      error = %{"code" => "rate_limit_exceeded", "headers" => %{"retry-after" => "later", "authorization" => "synthetic-secret"}}
+      frame = %{"type" => "response.failed", "status" => 429, "response" => %{"status" => "failed", "error" => error}, "headers" => %{"retry-after" => "30", "openai-model" => "gpt-safe", "x-reasoning-included" => "true"}}
+      data = CodexPooler.JSON.encode!(frame)
+      native = StreamProtocol.canonicalize_native_codex_responses_json_message(data) |> CodexPooler.JSON.decode!()
+      assert get_in(native, ["response", "error", "headers"]) == %{"retry-after" => "30"}
+      assert native["headers"] == frame["headers"]
+      refute inspect(native) =~ "synthetic-secret"
+      assert {_wire, ^native} = StreamProtocol.canonicalize_native_codex_responses_json_message(data, frame)
+
+      # The shared HTTP SSE canonicalizer keeps its existing outer-header drop.
+      wrapped = %{"type" => "error", "status" => 429, "error" => %{"code" => "rate_limit_exceeded"}, "headers" => %{"retry-after" => "30"}} |> CodexPooler.JSON.encode!()
+      common = StreamProtocol.canonicalize_codex_responses_json_message(wrapped) |> CodexPooler.JSON.decode!()
+      refute Map.has_key?(common, "headers")
+      refute Map.has_key?(common["response"]["error"], "headers")
     end
   end
 

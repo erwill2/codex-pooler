@@ -95,6 +95,13 @@ defmodule CodexPooler.Gateway.Runtime.Streaming.CompactionResultCollectorTest do
     end
   end
 
+  test "the compact collector retains verified budget terminal evidence without changing its wire error" do
+    body = websocket_body([provider_failure_event("response.failed", "budget_reached", "input", "private")])
+    assert {:provider_failure, %{request_local_terminal?: true} = failure} = CompactionResultCollector.collect_websocket_body(body)
+    assert failure.upstream_code == "budget_reached"
+    assert %{"type" => "response.failed", "response" => %{"error" => %{"code" => "budget_reached"}}} = CompactionResultCollector.provider_failure_websocket_event(failure)
+  end
+
   test "websocket body sanitizes malformed provider codes and params without raw leakage" do
     raw_code = "provider code with spaces and private data"
     raw_param = "input[99999].private"
@@ -260,6 +267,9 @@ defmodule CodexPooler.Gateway.Runtime.Streaming.CompactionResultCollectorTest do
     assert log =~ "param_state=accepted"
     assert log =~ "param=input"
     assert log =~ "elapsed_ms="
+    assert log =~ "compaction_invalid_reason=invalid_after_provider_failure"
+    assert log =~ "provider_terminal_type=response.failed"
+    assert log =~ "upstream_error_code=server_error"
     refute log =~ raw_message
   end
 
@@ -277,7 +287,25 @@ defmodule CodexPooler.Gateway.Runtime.Streaming.CompactionResultCollectorTest do
 
     assert log =~ "source_stage=collector_invalid"
     assert log =~ "reason_code=compaction_result_too_large"
+    assert log =~ "compaction_invalid_reason=compaction_result_too_large"
+    refute log =~ "provider_terminal_type="
+    refute log =~ "upstream_error_code="
     refute log =~ "reason_code=missing_terminal"
+  end
+
+  test "collector log hashes malformed provider codes without provider text" do
+    code = "synthetic invalid code\nwith-control"
+    body = websocket_body([provider_failure_event("response.failed", code, "input", "private-provider-message")]) <> "data: unfinished"
+
+    log =
+      capture_log(fn ->
+        assert {:error, %{compaction_invalid_reason: "invalid_after_provider_failure"}} = CompactionResultCollector.collect_websocket_body(body)
+      end)
+
+    assert log =~ "provider_terminal_type=response.failed"
+    assert log =~ ~r/upstream_error_code=sha256_[0-9a-f]{12}/
+    refute log =~ code
+    refute log =~ "private-provider-message"
   end
 
   test "the collector reason vocabulary is closed and unlisted terms degrade to the generic value" do

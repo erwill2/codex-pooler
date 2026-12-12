@@ -7,12 +7,14 @@ defmodule CodexPooler.Upstreams.Auth.TokenRefreshTest do
   alias CodexPooler.FakeUpstream
   alias CodexPooler.Jobs
   alias CodexPooler.Jobs.TokenRefreshWorker
+  alias CodexPooler.Pools.Pool
   alias CodexPooler.Repo
   alias CodexPooler.Upstreams
   alias CodexPooler.Upstreams.Assignments.PoolAssignments
   alias CodexPooler.Upstreams.Auth.{CodexAuth, TokenRefreshMetadata}
   alias CodexPooler.Upstreams.Lifecycle.CredentialFencing
   alias CodexPooler.Upstreams.Lifecycle.IdentityLifecycle
+  alias CodexPooler.Upstreams.Reconciliation.PoolReconciliation
   alias CodexPooler.Upstreams.Schemas.PoolUpstreamAssignment
   alias CodexPooler.Upstreams.Schemas.UpstreamIdentity
   alias Ecto.Adapters.SQL.Sandbox
@@ -645,6 +647,271 @@ defmodule CodexPooler.Upstreams.Auth.TokenRefreshTest do
                Secrets.decrypt_active_secret(identity, "access_token")
     end
 
+    @tag :refresh_usage_overlap
+    test "usage HTTP success preserves a live refresh and refuses duplicate provider dispatch" do
+      usage_ref = make_ref()
+      refresh_ref = make_ref()
+
+      usage_payload = %{
+        "plan_type" => "pro",
+        "rate_limit" => %{
+          "primary_window" => %{"used_percent" => 10, "limit_window_seconds" => 18_000, "reset_after_seconds" => 3600}
+        }
+      }
+
+      response = %{"access_token" => secret("access", "overlap-new"), "expires_in" => 3600}
+
+      upstream =
+        start_path_upstream(%{
+          "/backend-api/wham/usage" => FakeUpstream.barrier_json_response(usage_payload, notify: self(), release_ref: usage_ref),
+          "/oauth/token" => FakeUpstream.barrier_json_response(response, notify: self(), release_ref: refresh_ref)
+        })
+
+      identity = refreshable_identity_fixture("active", %{"base_url" => FakeUpstream.url(upstream)})
+      store_secret!(identity, "access_token", secret("access", "overlap-old"))
+      store_secret!(identity, "refresh_token", secret("refresh", "overlap"))
+      assignment = active_assignment_for_identity!(identity)
+      parent = self()
+      supervisor = start_supervised!(Task.Supervisor)
+
+      usage =
+        Task.Supervisor.async_nolink(supervisor, fn ->
+          Sandbox.allow(Repo, parent, self())
+          PoolReconciliation.refresh_quota_from_usage(identity, assignment)
+        end)
+
+      usage_monitor = Process.monitor(usage.pid)
+      assert_receive {:fake_upstream_timeout_barrier, :before_headers, usage_handler, ^usage_ref}, @detection_timeout_ms
+      assert Repo.reload!(identity).status == "active"
+
+      first =
+        Task.Supervisor.async_nolink(supervisor, fn ->
+          Sandbox.allow(Repo, parent, self())
+          TokenRefresh.refresh_access_token(identity)
+        end)
+
+      refresh_monitor = Process.monitor(first.pid)
+      assert_receive {:fake_upstream_timeout_barrier, :before_headers, refresh_handler, ^refresh_ref}, @detection_timeout_ms
+      claim = Repo.reload!(identity).metadata["token_refresh"]
+      send(usage_handler, {:fake_upstream_release_timeout, usage_ref})
+      assert {:ok, completed_usage} = Task.await(usage, @detection_timeout_ms)
+      assert_receive {:DOWN, ^usage_monitor, :process, _, :normal}, @detection_timeout_ms
+      usage_status = completed_usage.status
+      assert completed_usage.metadata["token_refresh"] == claim
+
+      # A wrongly admitted duplicate must finish too, without trapping cleanup at a barrier.
+      FakeUpstream.set_mode(upstream, {:path_json, %{"/oauth/token" => {200, response}}})
+      duplicate = TokenRefresh.refresh_access_token(identity)
+      refresh_requests = Enum.count(FakeUpstream.requests(upstream), &(&1.path == "/oauth/token"))
+      send(refresh_handler, {:fake_upstream_release_timeout, refresh_ref})
+      first_result = Task.await(first, @detection_timeout_ms)
+      assert_receive {:DOWN, ^refresh_monitor, :process, _, :normal}, @detection_timeout_ms
+
+      assert refresh_requests == 1
+      assert {:ok, %{status: :active}} = first_result
+      assert match?({:error, :refresh_in_progress, _}, duplicate)
+      assert usage_status == "refreshing"
+      assert Repo.reload!(identity).status == "active"
+      assert {:ok, %{status: :active}} = TokenRefresh.refresh_access_token(identity)
+      assert Enum.count(FakeUpstream.requests(upstream), &(&1.path == "/oauth/token")) == 2
+    end
+
+    @tag :refresh_usage_overlap
+    test "usage success cannot resurrect an identity after terminal refresh rejection" do
+      usage_ref = make_ref()
+
+      usage_payload = %{
+        "plan_type" => "pro",
+        "rate_limit" => %{
+          "primary_window" => %{"used_percent" => 10, "limit_window_seconds" => 18_000, "reset_after_seconds" => 3600}
+        }
+      }
+
+      upstream =
+        start_path_upstream(%{
+          "/backend-api/wham/usage" =>
+            FakeUpstream.barrier_json_response(usage_payload,
+              notify: self(),
+              release_ref: usage_ref
+            ),
+          "/oauth/token" => {400, %{"error" => "invalid_grant"}}
+        })
+
+      identity = refreshable_identity_fixture("active", %{"base_url" => FakeUpstream.url(upstream)})
+      store_secret!(identity, "access_token", secret("access", "reauth-overlap"))
+      store_secret!(identity, "refresh_token", secret("refresh", "reauth-overlap"))
+      assignment = active_assignment_for_identity!(identity)
+      parent = self()
+      supervisor = start_supervised!(Task.Supervisor)
+
+      usage =
+        Task.Supervisor.async_nolink(supervisor, fn ->
+          Sandbox.allow(Repo, parent, self())
+          PoolReconciliation.refresh_quota_from_usage(identity, assignment)
+        end)
+
+      usage_monitor = Process.monitor(usage.pid)
+      assert_receive {:fake_upstream_timeout_barrier, :before_headers, usage_handler, ^usage_ref}, @detection_timeout_ms
+
+      assert {:ok, %{status: :reauth_required}} =
+               TokenRefresh.refresh_access_token(identity, trigger_kind: "unit_test")
+
+      rejected_identity = Repo.reload!(identity)
+      rejected_assignment = Repo.reload!(assignment)
+      assert rejected_identity.status == "reauth_required"
+      assert %DateTime{} = rejected_identity.disabled_at
+      assert rejected_assignment.health_status == "disabled"
+      assert rejected_assignment.eligibility_status == "ineligible"
+
+      send(usage_handler, {:fake_upstream_release_timeout, usage_ref})
+      assert {:error, :quota_refresh_superseded} = Task.await(usage, @detection_timeout_ms)
+      assert_receive {:DOWN, ^usage_monitor, :process, _, :normal}, @detection_timeout_ms
+
+      persisted_identity = Repo.reload!(identity)
+      persisted_assignment = Repo.reload!(assignment)
+      assert persisted_identity.status == "reauth_required"
+      assert %DateTime{} = persisted_identity.disabled_at
+      assert persisted_assignment.health_status == "disabled"
+      assert persisted_assignment.eligibility_status == "ineligible"
+    end
+
+    @tag :refresh_usage_overlap
+    test "terminal refresh rejection invalidates recovered usage recovery and newly allocated probes" do
+      usage_ref = make_ref()
+      usage_payload = %{"plan_type" => "pro", "rate_limit" => %{"primary_window" => %{"used_percent" => 10, "limit_window_seconds" => 18_000, "reset_after_seconds" => 3600}}}
+
+      upstream =
+        start_path_upstream(%{
+          "/backend-api/wham/usage" => FakeUpstream.barrier_json_response(usage_payload, notify: self(), release_ref: usage_ref),
+          "/oauth/token" => {400, %{"error" => "invalid_grant"}}
+        })
+
+      identity = refreshable_identity_fixture("active", %{"base_url" => FakeUpstream.url(upstream)})
+      store_secret!(identity, "access_token", secret("access", "recovered-overlap"))
+      store_secret!(identity, "refresh_token", secret("refresh", "recovered-overlap"))
+      assignment = active_assignment_for_identity!(identity)
+      recovery_timestamp = DateTime.utc_now()
+
+      recovery_metadata =
+        identity.metadata
+        |> Map.put("provider_auth_recovery", %{
+          "status" => "awaiting_fresh_quota",
+          "updated_at" => DateTime.to_iso8601(recovery_timestamp)
+        })
+
+      recovering_identity =
+        identity
+        |> UpstreamIdentity.changeset(%{
+          status: "reauth_required",
+          disabled_at: recovery_timestamp,
+          metadata: recovery_metadata
+        })
+        |> Repo.update!()
+
+      assert {:ok, _recovered, recovery_fence} = CredentialFencing.allocate_usage_probe(recovering_identity)
+
+      assert {:ok, :applied, recovered_identity, :recovered} =
+               CredentialFencing.apply_usage_success(
+                 recovering_identity,
+                 recovery_fence,
+                 fn _locked_identity -> {:ok, :recovered} end
+               )
+
+      assert recovered_identity.status == "active"
+      assert recovered_identity.metadata["provider_auth_recovery"]["status"] == "recovered"
+
+      parent = self()
+      supervisor = start_supervised!(Task.Supervisor)
+
+      usage =
+        Task.Supervisor.async_nolink(supervisor, fn ->
+          Sandbox.allow(Repo, parent, self())
+          PoolReconciliation.refresh_quota_from_usage(recovered_identity, assignment)
+        end)
+
+      usage_monitor = Process.monitor(usage.pid)
+      assert_receive {:fake_upstream_timeout_barrier, :before_headers, usage_handler, ^usage_ref}, @detection_timeout_ms
+      assert {:ok, %{status: :reauth_required}} = TokenRefresh.refresh_access_token(recovered_identity, trigger_kind: "unit_test")
+
+      terminal = Repo.reload!(recovered_identity)
+      assert terminal.status == "reauth_required"
+      assert is_nil(terminal.metadata["provider_auth_recovery"])
+
+      assert {:ok, _current, fresh_fence} = CredentialFencing.allocate_usage_probe(terminal)
+
+      assert {:ok, :superseded, _still_terminal, nil} =
+               CredentialFencing.apply_usage_success(terminal, fresh_fence, fn _locked -> flunk("terminal probe applied") end)
+
+      send(usage_handler, {:fake_upstream_release_timeout, usage_ref})
+      assert {:error, :quota_refresh_superseded} = Task.await(usage, @detection_timeout_ms)
+      assert_receive {:DOWN, ^usage_monitor, :process, _, :normal}, @detection_timeout_ms
+
+      pool = Repo.get!(Pool, assignment.pool_id)
+      assert {:ok, job} = Jobs.enqueue_account_reconciliation(pool, assignment)
+      assert %{success: 1, discard: 0} = Oban.drain_queue(queue: :jobs)
+      assert Repo.get!(Oban.Job, job.id).state == "completed"
+    end
+
+    @tag :refresh_usage_overlap
+    test "delayed usage rejection cannot recreate recovery after terminal refresh rejection" do
+      upstream = start_path_upstream(%{"/oauth/token" => {400, %{"error" => "invalid_grant"}}})
+      identity = refreshable_identity_fixture("active", %{"base_url" => FakeUpstream.url(upstream)})
+      store_secret!(identity, "access_token", secret("access", "delayed-rejection"))
+      store_secret!(identity, "refresh_token", secret("refresh", "delayed-rejection"))
+      _assignment = active_assignment_for_identity!(identity)
+
+      assert {:ok, _identity, fence} = CredentialFencing.allocate_usage_probe(identity)
+      assert {:ok, %{status: :reauth_required}} = TokenRefresh.refresh_access_token(identity, trigger_kind: "unit_test")
+
+      terminal = Repo.reload!(identity)
+      assert terminal.status == "reauth_required"
+      assert is_nil(terminal.metadata["provider_auth_recovery"])
+
+      assert {:ok, :superseded, still_terminal} = CredentialFencing.mark_definitive_rejection(terminal, fence)
+      assert still_terminal.status == "reauth_required"
+      assert is_nil(still_terminal.metadata["provider_auth_recovery"])
+
+      assert {:ok, :superseded, _still_terminal, nil} =
+               CredentialFencing.apply_usage_success(terminal, fence, fn _locked -> flunk("delayed usage success applied") end)
+    end
+
+    test "usage success preserves paused monitoring state and disabled timestamp" do
+      identity = refreshable_identity_fixture("paused")
+      disabled_at = DateTime.utc_now()
+
+      paused_identity =
+        identity
+        |> UpstreamIdentity.changeset(%{disabled_at: disabled_at})
+        |> Repo.update!()
+
+      assert {:ok, _allocated, fence} = CredentialFencing.allocate_usage_probe(paused_identity)
+
+      assert {:ok, :applied, updated, :persisted} =
+               CredentialFencing.apply_usage_success(paused_identity, fence, fn _locked -> {:ok, :persisted} end)
+
+      assert updated.status == "paused"
+      assert updated.disabled_at == disabled_at
+    end
+
+    @tag :refresh_usage_overlap
+    test "usage success restores active for stale or malformed refresh attempts" do
+      for refresh <- [
+            active_attempt_metadata() |> Map.put("started_at", DateTime.to_iso8601(DateTime.add(DateTime.utc_now(), -120))),
+            active_attempt_metadata() |> Map.put("started_at", "invalid"),
+            active_attempt_metadata() |> Map.put("generation", nil),
+            %{"status" => "succeeded"}
+          ] do
+        identity = refreshable_identity_fixture("refreshing", %{"token_refresh" => refresh})
+        assert {:ok, _allocated, fence} = CredentialFencing.allocate_usage_probe(identity)
+
+        assert {:ok, :applied, updated, :persisted} =
+                 CredentialFencing.apply_usage_success(identity, fence, fn _locked -> {:ok, :persisted} end)
+
+        assert updated.status == "active"
+        assert updated.metadata["token_refresh"] == refresh
+      end
+    end
+
     test "concurrent refreshes for one identity produce one provider request and one in-progress result" do
       refresh_token = secret("refresh", "single-flight")
       new_access_token = secret("access", "single-flight")
@@ -770,34 +1037,39 @@ defmodule CodexPooler.Upstreams.Auth.TokenRefreshTest do
       assert FakeUpstream.count(upstream) == 2
     end
 
-    test "active non-stale attempt returns in-progress without decrypting secrets or provider I/O" do
-      upstream =
-        start_path_upstream(%{
-          "/oauth/token" => {200, %{"access_token" => secret("access", "unused")}}
-        })
+    for status <- ~w(active refresh_due refresh_failed refreshing) do
+      @tag :refresh_usage_overlap
+      test "#{status} non-stale attempt returns in-progress without decrypting secrets or provider I/O" do
+        status = unquote(status)
 
-      metadata = active_attempt_metadata()
+        upstream =
+          start_path_upstream(%{
+            "/oauth/token" => {200, %{"access_token" => secret("access", "unused")}}
+          })
 
-      identity =
-        refreshable_identity_fixture("refreshing", %{
-          "base_url" => FakeUpstream.url(upstream),
-          "token_refresh" => metadata
-        })
+        metadata = active_attempt_metadata()
 
-      assert {:error, :refresh_in_progress, in_progress} =
-               TokenRefresh.refresh_access_token(identity, trigger_kind: "direct_retry")
+        identity =
+          refreshable_identity_fixture(status, %{
+            "base_url" => FakeUpstream.url(upstream),
+            "token_refresh" => metadata
+          })
 
-      assert in_progress == %{
-               attempt_id: metadata["attempt_id"],
-               generation: metadata["generation"],
-               started_at: metadata["started_at"],
-               stale_after_ms: metadata["stale_after_ms"]
-             }
+        assert {:error, :refresh_in_progress, in_progress} =
+                 TokenRefresh.refresh_access_token(identity, trigger_kind: "direct_retry")
 
-      persisted = Repo.get!(UpstreamIdentity, identity.id)
-      assert persisted.status == "refreshing"
-      assert persisted.metadata["token_refresh"] == metadata
-      assert FakeUpstream.count(upstream) == 0
+        assert in_progress == %{
+                 attempt_id: metadata["attempt_id"],
+                 generation: metadata["generation"],
+                 started_at: metadata["started_at"],
+                 stale_after_ms: metadata["stale_after_ms"]
+               }
+
+        persisted = Repo.get!(UpstreamIdentity, identity.id)
+        assert persisted.status == status
+        assert persisted.metadata["token_refresh"] == metadata
+        assert FakeUpstream.count(upstream) == 0
+      end
     end
 
     test "custom receive timeout reaches Codex OAuth refresh request" do

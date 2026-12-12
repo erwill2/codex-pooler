@@ -13,6 +13,7 @@ defmodule CodexPoolerWeb.Admin.UpstreamsLive do
   alias CodexPoolerWeb.Admin.NotificationCenterHooks
   alias CodexPoolerWeb.Admin.PoolEventSubscriptions
   alias CodexPoolerWeb.Admin.PoolFilterComponents
+  alias CodexPoolerWeb.Admin.PoolForm
   alias CodexPoolerWeb.Admin.PoolWizardComponents
   alias CodexPoolerWeb.Admin.ProviderCreditsWorkflow
   alias CodexPoolerWeb.Admin.UpstreamAccountsReadModel
@@ -20,6 +21,7 @@ defmodule CodexPoolerWeb.Admin.UpstreamsLive do
   alias CodexPoolerWeb.Admin.UpstreamAuthJsonImport
   alias CodexPoolerWeb.Admin.UpstreamFilterForm
   alias CodexPoolerWeb.Admin.UpstreamPageComponents
+  alias CodexPoolerWeb.Admin.UsageCapWorkflow
 
   alias CodexPoolerWeb.Admin.UpstreamsLive.{
     AccountLifecycleWorkflow,
@@ -40,7 +42,7 @@ defmodule CodexPoolerWeb.Admin.UpstreamsLive do
     socket =
       socket
       |> assign(
-        page_title: "Upstreams",
+        page_title: gettext("Upstreams"),
         can_manage_pools?: false,
         pools: [],
         pool_options: [],
@@ -88,8 +90,9 @@ defmodule CodexPoolerWeb.Admin.UpstreamsLive do
         mailer_configured?: Mailer.configured?()
       )
       |> assign(PoolEditorWorkflow.initial_assigns())
-      |> assign(InviteWorkflow.initial_assigns())
+      |> assign(InviteWorkflow.initial_assigns(socket.assigns.locale.tag))
       |> assign(ProviderCreditsWorkflow.initial_assigns())
+      |> assign(UsageCapWorkflow.initial_assigns())
       |> allow_upload(:auth_json,
         accept: ~w(.json),
         max_entries: 1,
@@ -116,7 +119,7 @@ defmodule CodexPoolerWeb.Admin.UpstreamsLive do
   end
 
   @impl true
-  def handle_info({Events, %{topics: topics, reason: "upstream_account_provider_credits_policy_updated"}}, socket) do
+  def handle_info({Events, %{topics: topics, reason: reason}}, socket) when reason in ["upstream_account_provider_credits_policy_updated", "upstream_account_usage_cap_policy_updated"] do
     if "upstreams" in topics, do: {:noreply, reload_upstreams(socket)}, else: {:noreply, socket}
   end
 
@@ -154,7 +157,7 @@ defmodule CodexPoolerWeb.Admin.UpstreamsLive do
     # patch to the page without their parameters.
     url_dialog_lost? = url_dialog_lost?(socket)
     socket = if url_dialog_lost?, do: push_patch(socket, to: upstreams_path(socket)), else: socket
-    {:noreply, if(closed? or url_dialog_lost?, do: put_flash(socket, :info, "Your Pool access changed"), else: socket)}
+    {:noreply, if(closed? or url_dialog_lost?, do: put_flash(socket, :info, gettext("Your Pool access changed")), else: socket)}
   end
 
   def handle_info(:refresh_saved_reset_status_tick, socket) do
@@ -308,6 +311,19 @@ defmodule CodexPoolerWeb.Admin.UpstreamsLive do
     {:noreply, push_patch(socket, to: upstreams_path(socket))}
   end
 
+  def handle_event("save_pool", %{"wizard_step" => step, "pool_edit" => attrs}, socket) when is_map(attrs) do
+    with %{id: pool_id} <- socket.assigns.editing_pool,
+         {:ok, pool} <- PoolEditorWorkflow.find_editable_pool(socket.assigns.current_scope, pool_id) do
+      form = PoolForm.edit_form(pool, Map.put(attrs, "id", pool_id))
+      socket = assign(socket, :pool_edit_form, form)
+      handle_event("pool_wizard_step", %{"step" => step}, socket)
+    else
+      _ -> {:noreply, socket}
+    end
+  end
+
+  def handle_event("save_pool", %{"wizard_step" => _step}, socket), do: {:noreply, socket}
+
   def handle_event("save_pool", %{"pool_edit" => pool_params}, socket) do
     {:noreply,
      PoolEditorWorkflow.save(socket, pool_params, fn socket, pool ->
@@ -333,8 +349,8 @@ defmodule CodexPoolerWeb.Admin.UpstreamsLive do
     {:noreply, push_patch(socket, to: upstreams_path(socket))}
   end
 
-  def handle_event("validate_invite", %{"invite" => invite_params}, socket) do
-    {:noreply, InviteWorkflow.validate(socket, invite_params)}
+  def handle_event("validate_invite", %{"invite" => invite_params} = params, socket) do
+    {:noreply, InviteWorkflow.validate(socket, invite_params, params["_target"])}
   end
 
   def handle_event("create_invite", %{"invite" => invite_params}, socket) do
@@ -415,6 +431,7 @@ defmodule CodexPoolerWeb.Admin.UpstreamsLive do
          socket
          |> close_saved_reset_policy_dialog()
          |> ProviderCreditsWorkflow.close()
+         |> UsageCapWorkflow.close()
          |> assign(
            renaming_account: account,
            rename_account_form: rename_account_form(identity)
@@ -422,7 +439,7 @@ defmodule CodexPoolerWeb.Admin.UpstreamsLive do
          |> defer_upstreams_reload()}
 
       nil ->
-        {:noreply, put_flash(socket, :error, "Upstream account was not found")}
+        {:noreply, put_flash(socket, :error, gettext("Upstream account was not found"))}
     end
   end
 
@@ -466,10 +483,27 @@ defmodule CodexPoolerWeb.Admin.UpstreamsLive do
     {:noreply, ProviderCreditsWorkflow.save(socket, Map.get(params, "provider_credits_policy"), &reload_upstreams/1)}
   end
 
+  def handle_event("open_usage_cap_policy", %{"id" => identity_id}, socket) do
+    socket = socket |> close_account_workflow_dialogs() |> reload_upstreams()
+    {:noreply, UsageCapWorkflow.open(socket, find_account(socket.assigns.upstream_accounts, identity_id))}
+  end
+
+  def handle_event("cancel_usage_cap_policy", _params, socket) do
+    {:noreply, socket |> UsageCapWorkflow.close() |> flush_deferred_upstreams_reload()}
+  end
+
+  def handle_event("validate_usage_cap_policy", params, socket) do
+    {:noreply, UsageCapWorkflow.validate(socket, Map.get(params, "usage_cap_policy"))}
+  end
+
+  def handle_event("save_usage_cap_policy", params, socket) do
+    {:noreply, UsageCapWorkflow.save(socket, Map.get(params, "usage_cap_policy"), &reload_upstreams/1)}
+  end
+
   def handle_event("open_saved_reset_policy", %{"id" => identity_id}, socket) do
     case find_account(socket.assigns.upstream_accounts, identity_id) do
       nil ->
-        {:noreply, put_flash(socket, :error, "Upstream account was not found")}
+        {:noreply, put_flash(socket, :error, gettext("Upstream account was not found"))}
 
       account ->
         {:noreply,
@@ -545,7 +579,7 @@ defmodule CodexPoolerWeb.Admin.UpstreamsLive do
          )}
 
       _missing_or_deleted ->
-        {:noreply, put_flash(socket, :error, "Upstream account is not available to assign")}
+        {:noreply, put_flash(socket, :error, gettext("Upstream account is not available to assign"))}
     end
   end
 
@@ -572,22 +606,22 @@ defmodule CodexPoolerWeb.Admin.UpstreamsLive do
              socket
              |> close_assign_pool_dialog()
              |> reload_upstreams()
-             |> put_flash(:info, "#{account.label} was assigned to #{pool.name}")}
+             |> put_flash(:info, gettext("%{account} was assigned to %{pool}", account: account.label, pool: pool.name))}
 
           {:error, reason} ->
             {:noreply, put_flash(socket, :error, assignment_error_message(reason))}
         end
 
       {nil, _pool} ->
-        {:noreply, put_flash(socket, :error, "Upstream account was not found")}
+        {:noreply, put_flash(socket, :error, gettext("Upstream account was not found"))}
 
       {_account, nil} ->
-        {:noreply, put_flash(socket, :error, "Target Pool was not found")}
+        {:noreply, put_flash(socket, :error, gettext("Target Pool was not found"))}
     end
   end
 
   def handle_event("assign_pool_account", _params, socket) do
-    {:noreply, put_flash(socket, :error, "Select an available Pool")}
+    {:noreply, put_flash(socket, :error, gettext("Select an available Pool"))}
   end
 
   def handle_event("cancel_saved_reset_redemption", _params, socket) do
@@ -619,7 +653,7 @@ defmodule CodexPoolerWeb.Admin.UpstreamsLive do
         end
 
       nil ->
-        {:noreply, put_flash(socket, :error, "Upstream account was not found")}
+        {:noreply, put_flash(socket, :error, gettext("Upstream account was not found"))}
     end
   end
 
@@ -645,7 +679,7 @@ defmodule CodexPoolerWeb.Admin.UpstreamsLive do
          )}
 
       nil ->
-        {:noreply, put_flash(socket, :error, "Upstream account was not found")}
+        {:noreply, put_flash(socket, :error, gettext("Upstream account was not found"))}
     end
   end
 
@@ -700,6 +734,8 @@ defmodule CodexPoolerWeb.Admin.UpstreamsLive do
     <AdminComponents.admin_shell
       flash={@flash}
       current_scope={@current_scope}
+      locale={@locale}
+      locale_preference={@locale_preference}
       active_nav={:upstreams}
       alert_notification_center={@alert_notification_center}
       openai_status_aggregate={@openai_status_aggregate}
@@ -733,6 +769,7 @@ defmodule CodexPoolerWeb.Admin.UpstreamsLive do
         creating_invite={@creating_invite}
         invite_form={@invite_form}
         invite_form_valid?={@invite_form_valid?}
+        invite_locale_source={@invite_locale_source}
         last_invite={@last_invite}
         mailer_configured?={@mailer_configured?}
         pool_options={@dialog_pool_options}
@@ -766,6 +803,8 @@ defmodule CodexPoolerWeb.Admin.UpstreamsLive do
         saved_reset_policy_form={@saved_reset_policy_form}
         editing_provider_credits_policy={@editing_provider_credits_policy}
         provider_credits_policy_form={@provider_credits_policy_form}
+        editing_usage_cap_policy={@editing_usage_cap_policy}
+        usage_cap_policy_form={@usage_cap_policy_form}
         confirming_saved_reset_redemption={@confirming_saved_reset_redemption}
         account_panel_views={@account_panel_views}
         upstream_accounts={@upstream_accounts}
@@ -877,6 +916,7 @@ defmodule CodexPoolerWeb.Admin.UpstreamsLive do
       account_panel_views: prune_account_panel_views(socket.assigns.account_panel_views, upstream_accounts)
     )
     |> ProviderCreditsWorkflow.refresh(upstream_accounts)
+    |> UsageCapWorkflow.refresh(upstream_accounts)
     |> sync_saved_reset_status_timer()
   end
 
@@ -899,11 +939,12 @@ defmodule CodexPoolerWeb.Admin.UpstreamsLive do
   defp start_upstreams_reload(socket, generation) do
     scope = socket.assigns.current_scope
     params = socket.assigns.filter_values
+    locale = Gettext.get_locale()
 
     socket
     |> assign(upstreams_reload_running?: true, upstreams_reload_rerun?: false)
     |> start_async({:upstreams_reload, generation}, fn ->
-      upstreams_page_state(scope, params)
+      Gettext.with_locale(locale, fn -> upstreams_page_state(scope, params) end)
     end)
   end
 
@@ -1091,24 +1132,24 @@ defmodule CodexPoolerWeb.Admin.UpstreamsLive do
   end
 
   defp saved_reset_status_targets(socket) do
-    if unrelated_upstream_dialog_open?(socket) do
-      []
-    else
-      editing_id = get_in(socket.assigns, [:editing_saved_reset_policy, :identity, Access.key(:id)])
+    editing_id = get_in(socket.assigns, [:editing_saved_reset_policy, :identity, Access.key(:id)])
+    unrelated_dialog? = unrelated_upstream_dialog_open?(socket)
 
-      socket.assigns.upstream_accounts
-      |> Enum.filter(fn account ->
-        account.identity.id == editing_id or socket.assigns[:quota_observations_open?] == true or
-          get_in(account, [:saved_reset_operation, :active?]) == true
-      end)
-      |> Enum.map(& &1.identity.id)
-    end
+    socket.assigns.upstream_accounts
+    |> Enum.filter(fn account ->
+      account.deletion_state in [:in_progress, :failed] or
+        (not unrelated_dialog? and
+           (account.identity.id == editing_id or socket.assigns[:quota_observations_open?] == true or
+              SavedResetOperationProjection.monitor?(account.saved_reset_operation)))
+    end)
+    |> Enum.map(& &1.identity.id)
   end
 
   defp unrelated_upstream_dialog_open?(socket) do
     socket.assigns.importing_auth_json or socket.assigns.oauth_linking or socket.assigns.creating_invite or
       not is_nil(socket.assigns.editing_pool) or not is_nil(socket.assigns.renaming_account) or
-      not is_nil(socket.assigns.deleting_account) or not is_nil(socket.assigns.editing_provider_credits_policy)
+      not is_nil(socket.assigns.deleting_account) or not is_nil(socket.assigns.editing_provider_credits_policy) or
+      not is_nil(socket.assigns.editing_usage_cap_policy)
   end
 
   defp request_saved_reset_status(socket), do: request_saved_reset_status(socket, saved_reset_status_targets(socket), false)
@@ -1140,12 +1181,15 @@ defmodule CodexPoolerWeb.Admin.UpstreamsLive do
     preferences = DateTimeDisplay.preferences_for_user(scope.user)
     cursors = Map.new(socket.assigns.upstream_accounts, &{&1.identity.id, &1.saved_reset_refresh_cursor})
     running = %{generation: generation, page_generation: socket.assigns.upstreams_reload_generation, identity_ids: identity_ids, forced?: forced?, cursors: Map.take(cursors, identity_ids)}
+    locale = Gettext.get_locale()
 
     socket
     |> assign(saved_reset_status_running: running, saved_reset_status_rerun: nil)
     |> start_async({:saved_reset_status, generation}, fn ->
-      pools = Pools.list_visible_pools(scope)
-      UpstreamAccountsReadModel.list_visible_accounts(scope, filtered_pools(pools, filters), filters, preferences)
+      Gettext.with_locale(locale, fn ->
+        pools = Pools.list_visible_pools(scope)
+        UpstreamAccountsReadModel.list_visible_accounts(scope, filtered_pools(pools, filters), filters, preferences)
+      end)
     end)
   end
 
@@ -1173,6 +1217,7 @@ defmodule CodexPoolerWeb.Admin.UpstreamsLive do
           not MapSet.member?(targets, id) -> [current]
           current.saved_reset_refresh_cursor != running.cursors[id] -> [current]
           not Map.has_key?(fresh, id) -> []
+          fresh[id].deletion_state != current.deletion_state -> [fresh[id]]
           UpstreamAccountsReadModel.newer_saved_reset_refresh_cursor?(fresh[id].saved_reset_refresh_cursor, current.saved_reset_refresh_cursor) -> [fresh[id]]
           true -> [current]
         end
@@ -1230,7 +1275,7 @@ defmodule CodexPoolerWeb.Admin.UpstreamsLive do
     decorate = fn account ->
       operation = SavedResetOperationProjection.observe(account.saved_reset_operation, paused?: paused?, connected?: connected?)
 
-      account |> Map.put(:saved_reset_operation, operation) |> Map.put(:saved_reset_status_refreshing?, running != nil and account.identity.id in running.identity_ids)
+      account |> Map.put(:saved_reset_operation, operation) |> Map.put(:saved_reset_status_refreshing?, running != nil and account.identity.id in running.identity_ids) |> Map.put(:deletion_updates_paused?, paused?)
     end
 
     assigns
@@ -1295,19 +1340,19 @@ defmodule CodexPoolerWeb.Admin.UpstreamsLive do
     pools
     |> Enum.map(&{pool_name(&1), &1.id})
     |> case do
-      [] -> [{"No active Pools available", ""}]
+      [] -> [{gettext("No active Pools available"), ""}]
       options -> options
     end
   end
 
-  defp pool_name(nil), do: "Unknown Pool"
+  defp pool_name(nil), do: gettext("Unknown Pool")
   defp pool_name(pool), do: pool.name
 
   defp dialog_pool_options(pools) do
     pools
     |> Enum.map(&{pool_name(&1), &1.id})
     |> case do
-      [] -> [{"No active Pools available", ""}]
+      [] -> [{gettext("No active Pools available"), ""}]
       options -> options
     end
   end
@@ -1321,6 +1366,7 @@ defmodule CodexPoolerWeb.Admin.UpstreamsLive do
     |> close_assign_pool_dialog()
     |> close_saved_reset_policy_dialog()
     |> ProviderCreditsWorkflow.close()
+    |> UsageCapWorkflow.close()
   end
 
   defp close_lost_account_dialogs(socket) do
@@ -1332,10 +1378,21 @@ defmodule CodexPoolerWeb.Admin.UpstreamsLive do
     |> close_if(lost?.(socket.assigns.renaming_account), &close_rename_account_dialog/1)
     |> close_if(lost?.(socket.assigns.deleting_account), &AccountLifecycleWorkflow.close_delete/1)
     |> close_if(provider_credits_control_lost?(socket), &ProviderCreditsWorkflow.close/1)
+    |> close_if(usage_cap_control_lost?(socket), &UsageCapWorkflow.close/1)
     |> close_if(lost?.(socket.assigns.editing_saved_reset_policy), &close_saved_reset_policy_dialog/1)
     |> close_if(lost?.(socket.assigns.confirming_saved_reset_redemption), &assign(&1, :confirming_saved_reset_redemption, nil))
     |> close_if(socket.assigns.oauth_linking and (lost?.(socket.assigns.oauth_link_target_account) or no_pools?), &OAuthWorkflow.close/1)
     |> close_if(socket.assigns.importing_auth_json and no_pools?, &AuthJsonWorkflow.close/1)
+  end
+
+  defp usage_cap_control_lost?(socket) do
+    case socket.assigns.editing_usage_cap_policy do
+      %{identity: %{id: identity_id}} ->
+        not Enum.any?(socket.assigns.upstream_accounts, &(&1.identity.id == identity_id and &1.can_manage_provider_credits?))
+
+      nil ->
+        false
+    end
   end
 
   defp provider_credits_control_lost?(socket) do
@@ -1378,7 +1435,7 @@ defmodule CodexPoolerWeb.Admin.UpstreamsLive do
        when is_binary(message) and message != "",
        do: message
 
-  defp assignment_error_message(_reason), do: "Upstream account could not be assigned"
+  defp assignment_error_message(_reason), do: gettext("Upstream account could not be assigned")
 
   defp close_rename_account_dialog(socket) do
     assign(socket,

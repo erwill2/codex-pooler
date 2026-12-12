@@ -36,6 +36,20 @@ defmodule CodexPoolerWeb.Browser.ObservatoryLoginControllerTest do
     refute Map.has_key?(conn.assigns, :current_scope)
   end
 
+  test "Chinese locale translates Observatory login and rejected key feedback", %{conn: conn} do
+    conn = conn |> put_locale("zh-CN") |> get(@login_path)
+    html = html_response(conn, 200)
+
+    assert html =~ "观测台"
+    assert html =~ "访问密钥"
+    assert html =~ "继续"
+
+    conn = post_login(recycle(conn), @endpoint, %{"observatory" => %{"api_key" => "invalid-key"}})
+    html = html_response(conn, 422)
+
+    assert html =~ "API 密钥无效或不可用。"
+  end
+
   test "observatory login is a dedicated GET route and dashboard routes remain absent" do
     routes =
       CodexPoolerWeb.Router
@@ -168,14 +182,17 @@ defmodule CodexPoolerWeb.Browser.ObservatoryLoginControllerTest do
   end
 
   test "operator browser state is irrelevant to the Observatory exchange", %{conn: conn} do
-    %{user: user, token: operator_token} = bootstrap_owner_fixture()
+    %{user: user} = bootstrap_owner_fixture()
     %{api_key: api_key, raw_key: raw_key} = active_api_key_fixture()
     enable_dashboard_access!(api_key)
 
     conn =
       conn
-      |> log_in_user(user, operator_token)
-      |> get(@login_path)
+      |> post(~p"/login", %{"user" => %{"email" => user.email, "password" => valid_user_password(), "remember_device" => "true"}})
+
+    operator_token = get_session(conn, :user_token)
+    assert conn.resp_cookies["_codex_pooler_remember_device"].max_age > 0
+    conn = get(conn, @login_path)
 
     refute Map.has_key?(conn.assigns, :current_scope)
 
@@ -188,6 +205,7 @@ defmodule CodexPoolerWeb.Browser.ObservatoryLoginControllerTest do
     assert redirected_to(conn) == "/observatory"
     assert get_session(conn, :user_token) == nil
     assert get_session(conn, :live_socket_id) == nil
+    assert conn.resp_cookies["_codex_pooler_remember_device"].max_age == 0
     assert Accounts.get_user_by_session_token(operator_token)
   end
 end

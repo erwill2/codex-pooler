@@ -32,7 +32,7 @@ defmodule CodexPooler.Accounting.ClientRetry do
   @task_exception_code "owner_task_exception"
   # `post_relay_cut_code?/1`: codes whose failure happened after the relay of
   # the turn's output to the client had begun.
-  @post_relay_cut_codes ~w(owner_drained client_disconnected upstream_stream_error stream_idle_timeout owner_task_exception dead_execution_recovered absent_instance_recovered)
+  @post_relay_cut_codes ~w(owner_drained client_disconnected upstream_stream_error stream_idle_timeout upstream_response_too_large owner_task_exception dead_execution_recovered absent_instance_recovered)
   @pre_attempt_phase_key PreAttemptRelease.detail_key()
   @turn_interrupted_phase PreAttemptRelease.turn_interrupted()
   @stream_error_code "upstream_stream_error"
@@ -677,24 +677,50 @@ defmodule CodexPooler.Accounting.ClientRetry do
   @doc false
   @spec admission_linked_session_ids(Request.t(), map()) :: [Ecto.UUID.t()]
   def admission_linked_session_ids(%Request{} = request, scope) do
-    ancestry = discover_admission_ancestry(request, scope, 0)
+    ancestry = discover_admission_ancestry(request, scope)
     original = hd(ancestry)
-    Enum.flat_map(tl(ancestry), &admission_request_session_ids(&1.id)) ++ discover_linked_sessions(original, original, scope, 0)
+    # Discovery needs the same session set, not one round trip per ancestor.
+    # Admission still locks and revalidates the current rows after discovery.
+    ancestor_ids = Enum.map(tl(ancestry), & &1.id)
+    ancestor_sessions = if ancestor_ids == [], do: [], else: Repo.all(from turn in CodexTurn, where: turn.request_id in ^ancestor_ids, select: turn.codex_session_id)
+    ancestor_sessions ++ discover_linked_sessions(original, original, scope, 0)
   end
 
-  defp discover_admission_ancestry(request, _scope, depth) when depth >= @max_chain_depth, do: [request]
+  defp discover_admission_ancestry(request, scope) do
+    first =
+      from candidate in admission_requests(scope),
+        join: link in RequestClientRetryLink,
+        on: link.predecessor_request_id == candidate.id,
+        where: link.successor_request_id == ^request.id,
+        select: %{id: candidate.id, depth: 1}
 
-  defp discover_admission_ancestry(request, scope, depth) do
-    predecessor = Repo.one(from candidate in admission_requests(scope), join: link in RequestClientRetryLink, on: link.predecessor_request_id == candidate.id, where: link.successor_request_id == ^request.id, select: candidate)
+    previous =
+      from candidate in admission_requests(scope),
+        join: link in RequestClientRetryLink,
+        on: link.predecessor_request_id == candidate.id,
+        join: ancestry in "admission_ancestry",
+        on: ancestry.id == link.successor_request_id,
+        where: ancestry.depth < ^@max_chain_depth,
+        select: %{id: candidate.id, depth: ancestry.depth + 1}
 
-    case predecessor do
-      %Request{} ->
-        ancestry = discover_admission_ancestry(predecessor, scope, depth + 1)
-        if admission_link_claim?(hd(ancestry), predecessor, request, scope), do: ancestry ++ [request], else: [request]
+    candidates = union_all(first, ^previous)
 
-      nil ->
-        [request]
-    end
+    predecessors =
+      Request
+      |> recursive_ctes(true)
+      |> with_cte("admission_ancestry", as: ^candidates)
+      |> join(:inner, [candidate], ancestry in "admission_ancestry", on: candidate.id == ancestry.id)
+      |> order_by([_candidate, ancestry], desc: ancestry.depth)
+      |> Repo.all()
+
+    # Each discovery gets a fresh statement snapshot. Keep the supplied seed
+    # and the root-dependent unwind validation; locked admission revalidates
+    # current links, claims and sessions independently of this advisory read.
+    [oldest | successors] = predecessors ++ [request]
+
+    Enum.reduce(successors, [oldest], fn successor, ancestry ->
+      if admission_link_claim?(hd(ancestry), List.last(ancestry), successor, scope), do: ancestry ++ [successor], else: [successor]
+    end)
   end
 
   defp discover_linked_sessions(_original, _request, _scope, depth) when depth > @max_chain_depth, do: []
@@ -723,11 +749,13 @@ defmodule CodexPooler.Accounting.ClientRetry do
   end
 
   defp admission_link_claim?(original, previous, successor, scope) do
-    admission_client_retry_claim?(original, previous, successor, scope) or
-      deterministic_failed_predecessor_claim(previous.correlation_id, previous.id) == {:ok, successor.correlation_id}
+    deterministic_failed_predecessor_claim(previous.correlation_id, previous.id) == {:ok, successor.correlation_id} or
+      admission_client_retry_claim?(original, previous, successor, scope)
   end
 
-  defp admission_client_retry_claim?(original, previous, successor, scope) do
+  # Both successor emitters use this namespace. Other claims cannot match,
+  # so they need no turn read to check the compaction variant.
+  defp admission_client_retry_claim?(original, previous, %{correlation_id: @successor_prefix <> _suffix} = successor, scope) do
     claims = [deterministic_successor_claim(original, previous.id)]
 
     claims =
@@ -741,6 +769,8 @@ defmodule CodexPooler.Accounting.ClientRetry do
       _invalid -> false
     end)
   end
+
+  defp admission_client_retry_claim?(_original, _previous, _successor, _scope), do: false
 
   defp admission_requests(scope) do
     from request in Request,
@@ -1959,10 +1989,10 @@ defmodule CodexPooler.Accounting.ClientRetry do
            transport: "websocket",
            replay_generation: 0,
            completed_at: %DateTime{},
-           response_metadata: %{"stream_terminal_type" => terminal_type}
+           response_metadata: %{"stream_terminal_type" => terminal_type} = metadata
          }
        ) do
-    if ErrorCodes.codex_compaction_terminal_retryable?(terminal_type, error),
+    if not (metadata["request_policy_terminal"] == true or (error == "budget_reached" and metadata["session_budget_terminal"] == true)) and ErrorCodes.codex_compaction_terminal_retryable?(terminal_type, error),
       do: {:ok, :provider_terminal},
       else: {:error, :terminal_predecessor}
   end
@@ -2004,9 +2034,10 @@ defmodule CodexPooler.Accounting.ClientRetry do
   end
 
   defp validate_retry_lifecycle(turn, request, nil) do
-    if verified_pre_attempt_drain?(turn, request) and
-         not Repo.exists?(from attempt in Attempt, where: attempt.request_id == ^request.id) and
-         released_without_settlement?(request.id) do
+    if verified_pre_attempt_disconnect?(turn, request) or
+         (verified_pre_attempt_drain?(turn, request) and
+            not Repo.exists?(from attempt in Attempt, where: attempt.request_id == ^request.id) and
+            released_without_settlement?(request.id)) do
       :ok
     else
       {:error, :terminal_predecessor}
@@ -2148,16 +2179,16 @@ defmodule CodexPooler.Accounting.ClientRetry do
 
   # The same owner crash, settled by the socket's response task instead of
   # the socket's crash cleanup: the task records the failure it was answered,
-  # 502 `owner_crashed`, on a failed turn. Whichever of the two reaches the
-  # rows first decides the shape; a plain crash landed here in about four
+  # 502 `owner_crashed`, on a canonically interrupted turn (failed in older
+  # rows). Whichever of the two reaches the rows first decides the shape; a plain crash landed here in about four
   # cases out of nine, and after an owner killed by a new socket's reuse check
   # (whose lease takeover leaves the crash cleanup stale) always
   # (findings#270 row 270-313). The client's resend met `409 duplicate_turn`
   # and its turn was lost. The executor's proven end admits it, as for the
-  # interrupted shape.
+  # 499 cleanup shape.
   defp verified_proven_owner_crash_failure?(
          %CodexTurn{
-           status: "failed",
+           status: turn_status,
            error_code: "owner_crashed",
            final_attempt_id: attempt_id,
            transport_kind: "websocket",
@@ -2180,7 +2211,7 @@ defmodule CodexPooler.Accounting.ClientRetry do
            completed_at: %DateTime{}
          } = attempt
        )
-       when is_binary(attempt_id),
+       when turn_status in ["interrupted", "failed"] and is_binary(attempt_id),
        do: ExecutionTerminalProofs.terminal?(attempt)
 
   defp verified_proven_owner_crash_failure?(_turn, _request, _attempt), do: false
@@ -2192,14 +2223,14 @@ defmodule CodexPooler.Accounting.ClientRetry do
 
   # The owner's node cut off by a partition: the socket's response task, whose
   # forward to the cut owner failed, settles the turn with that answer, 503
-  # `owner_unavailable` on a failed turn, when it reaches the rows before the
-  # socket's crash cleanup (which writes the interrupted shape above). The
+  # `owner_unavailable` on an interrupted turn (failed in older rows), when
+  # it reaches the rows before the socket's crash cleanup (which writes the interrupted shape above). The
   # client's resend met `409 duplicate_turn` and its turn was lost
   # (findings#270 row 270-349). The executor's proven end admits it, as for
   # the other two shapes.
   defp verified_proven_owner_unavailable_failure?(
          %CodexTurn{
-           status: "failed",
+           status: turn_status,
            error_code: "owner_unavailable",
            final_attempt_id: attempt_id,
            transport_kind: "websocket",
@@ -2222,7 +2253,7 @@ defmodule CodexPooler.Accounting.ClientRetry do
            completed_at: %DateTime{}
          } = attempt
        )
-       when is_binary(attempt_id),
+       when turn_status in ["interrupted", "failed"] and is_binary(attempt_id),
        do: ExecutionTerminalProofs.terminal?(attempt)
 
   defp verified_proven_owner_unavailable_failure?(_turn, _request, _attempt), do: false
@@ -2351,7 +2382,7 @@ defmodule CodexPooler.Accounting.ClientRetry do
           transport: "websocket",
           replay_generation: 0,
           completed_at: %DateTime{},
-          response_metadata: %{"quota_rejection_before_output" => true}
+          response_metadata: %{"quota_rejection_before_output" => true, "quota_rejection_proof_version" => 2}
         }
       )
       when is_binary(request_id) and is_binary(attempt_id) and
@@ -2836,7 +2867,8 @@ defmodule CodexPooler.Accounting.ClientRetry do
       )
   end
 
-  defp mailbox_settlement?(_turn, _request, _attempt), do: false
+  defp mailbox_settlement?(turn, request, attempt),
+    do: verified_dead_execution?(turn, request, attempt) and ExecutionTerminalProofs.terminal?(attempt)
 
   defp mailbox_witness_matches?(%Request{transport: "websocket", native_client_retry_digest: digest}, %{websocket: candidates}) when is_proper_list(candidates),
     do: Enum.any?(candidates, &secure_compare(digest, &1))
@@ -2928,6 +2960,24 @@ defmodule CodexPooler.Accounting.ClientRetry do
 
   defp verified_pre_attempt_drain?(_turn, _request), do: false
 
+  # Admission holds the request lock. Attempt creation takes that same lock
+  # and rejects terminal requests before dispatch, so an absent attempt cannot
+  # appear after this proof. Ordinary disconnects do not carry drain authority:
+  # their proof is the interrupted invisible turn and its exact released
+  # reservation, with no attempt, settlement or replay entitlement.
+  @doc false
+  @spec verified_pre_attempt_disconnect?(CodexTurn.t() | nil, Request.t()) :: boolean()
+  def verified_pre_attempt_disconnect?(
+        %CodexTurn{request_id: request_id, status: "interrupted", error_code: "client_disconnected", transport_kind: "websocket", final_attempt_id: nil, first_visible_output_at: nil, completed_at: %DateTime{}},
+        %Request{id: request_id, status: "failed", response_status_code: 499, last_error_code: "client_disconnected", transport: "websocket", endpoint: "/backend-api/codex/responses", usage_status: "usage_unknown", completed_at: %DateTime{}}
+      ) do
+    not Repo.exists?(from attempt in Attempt, where: attempt.request_id == ^request_id) and
+      not Repo.exists?(from entitlement in RequestReplayEntitlement, where: entitlement.request_id == ^request_id) and
+      released_without_settlement?(request_id, "client_disconnected")
+  end
+
+  def verified_pre_attempt_disconnect?(_turn, _request), do: false
+
   # The reason alone no longer carries the whole claim. `owner_drained` is a
   # caller-chosen error code, and any future path that releases a reservation
   # for that reason at a different boundary would have passed this predicate
@@ -2938,7 +2988,7 @@ defmodule CodexPooler.Accounting.ClientRetry do
   # a release written before icoretech/codex-pooler-findings#187 carries
   # `unrecorded` and is refused, which costs a resend admitted during the
   # deploy that lands it and nothing after.
-  defp released_without_settlement?(request_id) do
+  defp released_without_settlement?(request_id, reason \\ "owner_drained") do
     entries =
       Repo.all(
         from entry in LedgerEntry,
@@ -2954,7 +3004,7 @@ defmodule CodexPooler.Accounting.ClientRetry do
           attempt_id: nil,
           settled_cost_micros: %Decimal{},
           details: %{
-            "release_reason" => "owner_drained",
+            "release_reason" => ^reason,
             @pre_attempt_phase_key => @turn_interrupted_phase
           }
         } = release,
@@ -2962,11 +3012,24 @@ defmodule CodexPooler.Accounting.ClientRetry do
       ] ->
         release.usage_status == "usage_unknown" and
           release.details["reservation_source_event_id"] == reservation.source_event_id and
-          Decimal.equal?(release.settled_cost_micros, 0)
+          Decimal.equal?(release.settled_cost_micros, 0) and
+          (reason == "owner_drained" or complete_disconnect_release?(release, reservation, request_id))
 
       _incomplete_or_settled ->
         false
     end
+  end
+
+  defp complete_disconnect_release?(release, reservation, request_id) do
+    alias CodexPooler.Accounting.RequestLifecycle.LedgerEntries
+
+    fields = [:pool_id, :api_key_id, :model_id, :transport, :currency_code, :input_tokens, :cached_input_tokens, :output_tokens, :reasoning_tokens, :total_tokens, :request_count, :estimated_cost_micros]
+
+    release.amount_status == "recorded" and reservation.amount_status == "recorded" and
+      release.details["request_status"] == "failed" and
+      release.source_event_id == LedgerEntries.release_source_event_id(request_id) and
+      reservation.source_event_id == LedgerEntries.reservation_source_event_id(request_id) and
+      Map.take(release, fields) == Map.take(reservation, fields)
   end
 
   defp validate_original_claim(%Request{correlation_id: correlation_id}) do

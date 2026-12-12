@@ -19,8 +19,8 @@ defmodule CodexPoolerWeb.Admin.UpstreamCockpitLiveTest do
   alias CodexPooler.FakeUpstream
   alias CodexPooler.Gateway.Persistence.RoutingCircuitState
   alias CodexPooler.Jobs.AccountReconciliationWorker
-  alias CodexPooler.Jobs.TokenRefreshWorker
   alias CodexPooler.Jobs.SavedResetRedemptionWorker
+  alias CodexPooler.Jobs.TokenRefreshWorker
   alias CodexPooler.Pools
   alias CodexPooler.Quotas.Evidence
   alias CodexPooler.Repo
@@ -65,6 +65,29 @@ defmodule CodexPoolerWeb.Admin.UpstreamCockpitLiveTest do
     :ok
   end
 
+  @tag :circuit_recent_presentation
+  test "recently closed circuit history keeps list and cockpit routing ready", %{conn: conn, scope: scope} do
+    pool = pool_fixture(%{created_by_user_id: scope.user.id})
+    now = DateTime.utc_now()
+    %{identity: identity, assignment: assignment} = upstream_assignment_fixture(pool, %{assignment_metadata: %{"quota_priming" => %{"status" => "known"}}})
+    advertise_assignment_model!(pool, assignment, "sample-recovered-model")
+    insert_circuit_state!(pool, assignment, "sample-recovered-model", "proxy_http", status: "closed", opened_at: DateTime.add(now, -60, :second), last_failure_at: DateTime.add(now, -40, :second), closed_at: DateTime.add(now, -20, :second), last_success_at: DateTime.add(now, -20, :second))
+    upsert_fresh_quota!(identity, now)
+
+    [account] = UpstreamAccountsReadModel.list_visible_accounts(scope, [pool])
+    assert account.routing_readiness.label == "Routing ready"
+    assert [%{circuit_readiness: %{state: :recent, recent_lane_count: 1, recovering_lane_count: 0}}] = account.assignments
+    {:ok, list, _html} = live(conn, ~p"/admin/upstreams")
+    assert has_element?(list, "#upstream-account-#{identity.id}-pool-assignment-#{assignment.id}-route-circuit[title='Recently recovered; sample-recovered-model via proxy_http']")
+
+    {:ok, cockpit, _html} = live(conn, ~p"/admin/upstreams/#{identity.id}")
+    assert has_element?(cockpit, "#upstream-routing-verdict[data-tone='success']", "Routing ready")
+    assert has_element?(cockpit, "#upstream-assignment-#{assignment.id}-route[aria-valuenow='4']")
+    assert has_element?(cockpit, "#upstream-assignment-#{assignment.id}-route-circuit[title='Recently recovered; sample-recovered-model via proxy_http']")
+    render_async(list)
+    render_async(cockpit)
+  end
+
   @tag :cockpit_consistency
   test "usage availability circuit recovery and reset confirmation stay independent", %{
     conn: conn,
@@ -92,6 +115,7 @@ defmodule CodexPoolerWeb.Admin.UpstreamCockpitLiveTest do
           },
           "saved_reset_redemption" => %{
             "phase" => "consumed_pending_probe",
+            "included_window_descriptors" => [%{"window_kind" => "secondary", "window_minutes" => 10_080}],
             "consumed_at" => DateTime.to_iso8601(consumed_at),
             "deadline_at" => DateTime.add(consumed_at, 15, :minute) |> DateTime.to_iso8601()
           }
@@ -181,13 +205,9 @@ defmodule CodexPoolerWeb.Admin.UpstreamCockpitLiveTest do
              "#{card}-pool-assignment-#{assignment.id}-route-circuit[title='Circuit recovery in progress']"
            )
 
-    assert has_element?(
-             view,
-             "#saved-reset-operation-list-#{identity.id}[data-verification-state='candidate']"
-           )
-
-    refute has_element?(view, "#saved-reset-operation-list-#{identity.id} [data-role='saved-reset-serving-readiness']")
-    view |> element("#saved-reset-view-status-list-#{identity.id}") |> render_click()
+    refute has_element?(view, "#saved-reset-operation-list-#{identity.id}")
+    view |> element("#{card}-saved-reset-meter-open") |> render_click()
+    assert has_element?(view, "#saved-reset-operation-bank-#{identity.id}[data-verification-state='candidate']")
     assert has_element?(view, "#saved-reset-policy-dialog[open]")
     assert has_element?(view, "#saved-reset-operation-bank-#{identity.id} [data-role='saved-reset-serving-readiness']", account.routing_readiness.label)
     # The unconfirmed reset keeps the account from routing, so the bank prints the account's own reason under the label.
@@ -313,10 +333,15 @@ defmodule CodexPoolerWeb.Admin.UpstreamCockpitLiveTest do
         "quota refresh authentication unavailable"
       )
 
-      refute has_element?(view, "##{prefix}-reconciliation-recovery")
       assert has_element?(view, "##{prefix}-last-successful-refresh")
       assert has_element?(view, "##{prefix}-quota-evidence-age")
       refute has_element?(view, "##{prefix}-reauth-warning")
+
+      recovery_link = element(view, "##{prefix}-reconciliation-status a##{prefix}-reconciliation-recovery", "Relink account")
+      {:ok, relink_view, _html} = recovery_link |> render_click() |> follow_redirect(conn, ~p"/admin/upstreams/#{identity.id}?action=relink")
+      assert has_element?(relink_view, "#oauth-relink-dialog[open] h2", "Relink Projection Parity Codex")
+      assert has_element?(relink_view, "#oauth-relink-dialog [phx-click='start_oauth_relink_browser']")
+      assert has_element?(relink_view, "#oauth-relink-dialog [phx-click='start_oauth_relink_device']")
     end
 
     refute card_html =~ raw_provider_message
@@ -1050,6 +1075,12 @@ defmodule CodexPoolerWeb.Admin.UpstreamCockpitLiveTest do
     assert has_element?(view, "#oauth-relink-authorization-step", "Authorization page")
     assert has_element?(view, "#oauth-relink-callback-url")
     assert has_element?(view, "#oauth-relink-callback-step", "Callback URL")
+
+    for action <- ~w(authorization-open authorization-url-copy) do
+      [command] = view |> element("#oauth-relink-#{action}") |> render() |> LazyHTML.from_fragment() |> LazyHTML.attribute("phx-click")
+      assert [["focus", %{"to" => "#oauth-relink-callback-url"}]] = CodexPooler.JSON.decode!(command)
+    end
+
     assert has_element?(view, "#oauth-relink-submit-callback")
 
     authorization_url = oauth_relink_authorization_url_from_view(view)
@@ -1962,10 +1993,12 @@ defmodule CodexPoolerWeb.Admin.UpstreamCockpitLiveTest do
         plan_reported?: false,
         refresh_status: "not run",
         token_refresh_label: "token refresh not run",
+        token_refresh_value_label: "not run",
         refresh_job_state: nil,
         quota_refresh_status: "not run",
         auth_fresh_label: "auth imported not reported",
         auth_verified_label: "auth verified not reported",
+        auth_verified_value_label: "not reported",
         access_token_label: "access token expiry not reported",
         reauth_required?: false,
         reauth_reason_code: nil,
@@ -1974,6 +2007,7 @@ defmodule CodexPoolerWeb.Admin.UpstreamCockpitLiveTest do
         assignments: [],
         provider_credits_policy: %{allow_provider_credits: true},
         provider_credits_summary: unknown_provider_credits_summary(),
+        can_relink?: false,
         can_manage_provider_credits?: false,
         quota_limits: []
       })
@@ -2107,6 +2141,8 @@ defmodule CodexPoolerWeb.Admin.UpstreamCockpitLiveTest do
         secret_kind: "access_token",
         plaintext: runtime_secret("saved-reset-cockpit-access")
       })
+
+    assert {:ok, _} = QuotaWindows.record_evidence(identity, %{quota_key: "account", quota_scope: "account", quota_family: "account", window_kind: "secondary", window_minutes: 10_080, used_percent: Decimal.new("100"), reset_at: DateTime.add(now, 5, :day), observed_at: now, last_sync_at: now, source: "codex_usage_api", source_precision: "observed", freshness_state: "fresh"}, now)
 
     assert {:ok, cockpit} = UpstreamCockpitReadModel.load_visible(scope, identity.id)
     assert cockpit.saved_resets.label == "2 saved resets"
@@ -2668,10 +2704,12 @@ defmodule CodexPoolerWeb.Admin.UpstreamCockpitLiveTest do
         plan_reported?: false,
         refresh_status: "not run",
         token_refresh_label: "token refresh not run",
+        token_refresh_value_label: "not run",
         refresh_job_state: nil,
         quota_refresh_status: "not run",
         auth_fresh_label: "auth imported not reported",
         auth_verified_label: "auth verified not reported",
+        auth_verified_value_label: "not reported",
         access_token_label: "access token expiry not reported",
         reauth_required?: false,
         reauth_reason_code: nil,
@@ -2680,6 +2718,7 @@ defmodule CodexPoolerWeb.Admin.UpstreamCockpitLiveTest do
         assignments: [],
         provider_credits_policy: %{allow_provider_credits: true},
         provider_credits_summary: unknown_provider_credits_summary(),
+        can_relink?: false,
         can_manage_provider_credits?: false,
         quota_limits: []
       })
@@ -2704,7 +2743,7 @@ defmodule CodexPoolerWeb.Admin.UpstreamCockpitLiveTest do
     assert cockpit.header.disabled? == true
     assert cockpit.actions.pause.available? == false
     assert cockpit.actions.refresh_token.available? == false
-    assert cockpit.actions.delete.available? == false
+    assert cockpit.actions.delete.available? == true
 
     {:ok, view, _html} = live(conn, ~p"/admin/upstreams/#{identity.id}")
     assert has_element?(view, "#upstream-cockpit-header", "Disabled Codex")
@@ -5456,6 +5495,94 @@ defmodule CodexPoolerWeb.Admin.UpstreamCockpitLiveTest do
     assert has_element?(view, "#upstream-refresh-data-message", "Account data refreshed")
   end
 
+  for {key, kind, minutes, days} <- [{:weekly, "secondary", 10_080, 6}, {:primary_30d, "primary", 43_200, 29}], transition <- [:adopted, :expired] do
+    @tag quota_measurement_transition: transition
+    @tag quota_descriptor: key
+    test "finished receipt rereads #{key} measurement #{transition} in storage with disclosures closed", %{conn: conn, scope: scope, quota_measurement_transition: transition} do
+      %{identity: identity, now: now} = reset_status_fixture!(scope)
+      {:ok, fake} = FakeUpstream.start_link(:success)
+      on_exit(fn -> FakeUpstream.stop(fake) end)
+      set_reset_phase!(identity, "confirmed_by_quota", now)
+
+      update_identity_metadata!(identity, fn metadata ->
+        metadata
+        |> Map.merge(%{"usage_base_url" => FakeUpstream.url(fake), "base_url" => FakeUpstream.url(fake)})
+        |> put_in(["saved_reset_redemption", "status"], "succeeded")
+        |> put_in(["saved_reset_redemption", "finished_at"], DateTime.to_iso8601(now))
+      end)
+
+      window = Repo.get_by!(AccountQuotaWindow, upstream_identity_id: identity.id)
+      reset_at = DateTime.add(now, unquote(days), :day)
+
+      candidate =
+        cockpit_candidate_metadata(DateTime.add(now, -10, :second), now)
+        |> put_in(["__quota_confirmed_candidate_v1", "used_percent"], "7")
+        |> put_in(["__quota_confirmed_candidate_v1", "reset_at"], DateTime.to_iso8601(reset_at))
+
+      window = window |> Ecto.Changeset.change(used_percent: Decimal.new(99), window_kind: unquote(kind), window_minutes: unquote(minutes), reset_at: reset_at, metadata: candidate) |> Repo.update!()
+      {:ok, list, _html} = live(conn, ~p"/admin/upstreams")
+      {:ok, cockpit, _html} = live(conn, ~p"/admin/upstreams/#{identity.id}")
+      cockpit_row = "#upstream-quota-limit-#{unquote(key)}"
+      surfaces = [{list, "#upstream-account-#{identity.id}-limit-#{unquote(key)}"}, {cockpit, cockpit_row}]
+
+      for {view, row} <- surfaces do
+        render_async(view)
+        assert has_element?(view, row <> "-progress[value='1']")
+        assert has_element?(view, row <> "[data-measurement-pending='true']")
+        refute has_element?(view, row <> " [data-role='pending-quota-measurement']")
+        assert has_element?(view, row <> "-observations-dialog [data-role='pending-quota-measurement']", "93%")
+        refute has_element?(view, "dialog[open]")
+      end
+
+      timers = Enum.map(surfaces, fn {view, _row} -> reset_status_assigns(view).saved_reset_status_timer end)
+      assert Enum.map(timers, &is_reference/1) == [true, true]
+
+      # Change only the stored row. The next automatic tick must pick it up without a Pool event.
+      expected =
+        case transition do
+          :adopted ->
+            window |> Ecto.Changeset.change(metadata: %{}, used_percent: Decimal.new(7), observed_at: now, last_sync_at: now) |> Repo.update!()
+            93
+
+          :expired ->
+            render_hook(cockpit, "set_live_updates", %{"paused" => true})
+            elapsed = DateTime.add(now, -1, :second)
+            expired = put_in(candidate, ["__quota_confirmed_candidate_v1", "reset_at"], DateTime.to_iso8601(elapsed))
+            window |> Ecto.Changeset.change(reset_at: elapsed, metadata: expired) |> Repo.update!()
+            1
+        end
+
+      # Fast-forward only the already armed timers; exercise the same messages as Process.send_after/3.
+      for {{view, _row}, timer} <- Enum.zip(surfaces, timers) do
+        assert is_integer(Process.cancel_timer(timer))
+        message = if view == list, do: :refresh_saved_reset_status_tick, else: {:saved_reset_status_tick, reset_status_assigns(cockpit).saved_reset_status_timer_token}
+        send(view.pid, message)
+        render(view)
+        render_async(view)
+      end
+
+      if transition == :expired do
+        assert has_element?(cockpit, cockpit_row <> "[data-measurement-pending='true']")
+        render_hook(cockpit, "set_live_updates", %{"paused" => false})
+      end
+
+      render(cockpit)
+      render_async(cockpit)
+
+      for {view, row} <- surfaces do
+        assert reset_status_assigns(view).saved_reset_status_timer == nil
+        assert has_element?(view, row <> "-progress[value='#{expected}']")
+        refute has_element?(view, row <> "[data-measurement-pending='true']")
+        refute has_element?(view, row <> " [data-role='pending-quota-measurement']")
+        refute has_element?(view, row <> "-observations-dialog [data-role='pending-quota-measurement']")
+        refute has_element?(view, "dialog[open]")
+      end
+
+      assert FakeUpstream.requests(fake) == []
+      assert :ok = FakeUpstream.stop(fake)
+    end
+  end
+
   @tag :saved_reset_live_refresh
   test "cockpit open evidence follows queued, applied, candidate and confirmed stored facts", %{conn: conn, scope: scope} do
     fixture = reset_status_fixture!(scope)
@@ -5485,7 +5612,8 @@ defmodule CodexPoolerWeb.Admin.UpstreamCockpitLiveTest do
     publish_reset_status!(view, pool, identity)
     assert has_element?(view, "#{operation}[data-verification-state='candidate']")
     assert has_element?(view, "#upstream-quota-limit-weekly-progress[value='0']")
-    assert has_element?(view, "#upstream-quota-limit-weekly", "New quota report awaiting verification")
+    refute has_element?(view, "#upstream-quota-limit-weekly [data-role='pending-quota-measurement']")
+    assert has_element?(view, "#upstream-quota-limit-weekly-observations-dialog", "New quota report awaiting verification")
     set_reset_phase!(identity, "confirmed_by_quota", now)
     publish_reset_status!(view, pool, identity)
     assert has_element?(view, "#{operation}[data-verification-state='quota_confirmed']")
@@ -5628,6 +5756,125 @@ defmodule CodexPoolerWeb.Admin.UpstreamCockpitLiveTest do
     reset_status_evidence!("task-8-revoked", %{revoked: true, inaccessible_cockpit_removed: true, late_completion_invalidated: true, paused: true}, nil)
   end
 
+  for outcome <- [:release, :fail] do
+    @tag capture_log: true
+    @tag outcome: outcome
+    test "a revoked Pool's request data leaves the cockpit at once when the replacement read ends in #{outcome}", %{scope: scope, outcome: outcome} do
+      %{view: view, kept: kept, operator: operator, revoked_request: revoked_request, kept_request: kept_request} = shared_cockpit_with_requests!(scope)
+      assert has_element?(view, "#request-health-chart-plot[data-chart-total='2']")
+      assert render(view) =~ revoked_request.id
+
+      handler = block_cockpit_metrics!(view)
+      assert {:ok, _operator} = CodexPooler.Accounts.update_operator(scope, operator, %{"pool_ids" => [kept.id]})
+      assert_receive {^handler, task}, @detection_timeout_ms
+      on_exit(fn -> send(task, {handler, :release}) end)
+
+      narrowed = render(view)
+      refute narrowed =~ revoked_request.id
+      refute has_element?(view, "#request-health-chart-plot")
+      assert has_element?(view, "#request-health-loading-state")
+      assert has_element?(view, "#upstream-event-summary-loading-state")
+
+      :telemetry.detach(handler)
+      send(task, {handler, outcome})
+      await_cockpit_metrics!(view)
+      settled = render(view)
+      refute settled =~ revoked_request.id
+
+      case outcome do
+        :release ->
+          assert has_element?(view, "#request-health-chart-plot[data-chart-total='1']")
+          assert settled =~ kept_request.id
+
+        :fail ->
+          refute has_element?(view, "#request-health-chart-plot[data-chart-total='2']")
+          assert settled =~ "Could not refresh request metrics"
+      end
+    end
+  end
+
+  test "control: an access change that keeps every Pool of the account keeps the request snapshot while it reloads", %{scope: scope} do
+    %{view: view, kept: kept, revoked: revoked, operator: operator, revoked_request: revoked_request} = shared_cockpit_with_requests!(scope)
+    {:ok, other} = Pools.create_pool(scope, %{slug: "cockpit-scope-other-#{System.unique_integer([:positive])}", name: "Sample other Pool"})
+
+    handler = block_cockpit_metrics!(view)
+    assert {:ok, _operator} = CodexPooler.Accounts.update_operator(scope, operator, %{"pool_ids" => [kept.id, revoked.id, other.id]})
+    assert_receive {^handler, task}, @detection_timeout_ms
+    on_exit(fn -> send(task, {handler, :release}) end)
+
+    assert has_element?(view, "#request-health-chart-plot[data-chart-total='2']")
+    assert render(view) =~ revoked_request.id
+    :telemetry.detach(handler)
+    send(task, {handler, :release})
+    await_cockpit_metrics!(view)
+    assert has_element?(view, "#request-health-chart-plot[data-chart-total='2']")
+  end
+
+  defp shared_cockpit_with_requests!(scope) do
+    unique = System.unique_integer([:positive])
+    {:ok, kept} = Pools.create_pool(scope, %{slug: "cockpit-scope-kept-#{unique}", name: "Sample kept Pool"})
+    {:ok, revoked} = Pools.create_pool(scope, %{slug: "cockpit-scope-revoked-#{unique}", name: "Sample revoked Pool"})
+    %{identity: identity, assignment: kept_assignment} = upstream_assignment_fixture(kept)
+    now = DateTime.utc_now() |> DateTime.truncate(:microsecond)
+
+    revoked_assignment =
+      Repo.insert!(%CodexPooler.Upstreams.Schemas.PoolUpstreamAssignment{pool_id: revoked.id, upstream_identity_id: identity.id, assignment_label: "Second assignment", status: "active", health_status: "active", eligibility_status: "eligible", created_at: now, updated_at: now})
+
+    %{request: kept_request} = request_health_request_fixture(kept, kept_assignment, %{status: "failed", admitted_at: DateTime.add(now, -2, :minute)})
+    %{request: revoked_request} = request_health_request_fixture(revoked, revoked_assignment, %{status: "failed", admitted_at: DateTime.add(now, -1, :minute)})
+
+    %{user: operator} = operator_fixture(scope, %{"role" => "instance_admin", "password_change_required" => "false"})
+    operator_pool_assignment_fixture(operator, kept, created_by_user_id: scope.user.id)
+    operator_pool_assignment_fixture(operator, revoked, created_by_user_id: scope.user.id)
+    {:ok, %{token: token}} = CodexPooler.Accounts.login_user(%{"email" => operator.email, "password" => valid_user_password()})
+    {:ok, view, _html} = build_conn() |> log_in_user(operator, token) |> live(~p"/admin/upstreams/#{identity.id}")
+    await_cockpit_metrics!(view)
+
+    %{view: view, kept: kept, revoked: revoked, operator: operator, kept_request: kept_request, revoked_request: revoked_request}
+  end
+
+  # Holds every request-metrics read started by this view until the test answers it.
+  defp block_cockpit_metrics!(view) do
+    handler = {__MODULE__, :cockpit_scope_metrics, make_ref()}
+    test_pid = self()
+    view_pid = view.pid
+    on_exit(fn -> :telemetry.detach(handler) end)
+
+    :ok =
+      :telemetry.attach(
+        handler,
+        [:codex_pooler, :repo, :query],
+        fn _event, _measurements, metadata, _config ->
+          if metadata[:repo] == Repo and String.contains?(to_string(metadata[:query]), "percentile_disc") and view_pid in Process.get(:"$callers", []) and is_nil(Process.get(handler)) do
+            Process.put(handler, true)
+            send(test_pid, {handler, self()})
+
+            receive do
+              {^handler, :release} -> :ok
+              # Dynamic Repo is process-local: only this task's next real query fails.
+              {^handler, :fail} -> Repo.put_dynamic_repo(:cockpit_unavailable_test_repo)
+            after
+              5_000 -> :ok
+            end
+          end
+        end,
+        nil
+      )
+
+    handler
+  end
+
+  defp await_cockpit_metrics!(view, attempts \\ 500) do
+    _ = render_async(view, 5_000)
+    assigns = :sys.get_state(view.pid).socket.assigns
+
+    cond do
+      not assigns.cockpit_metrics_running? and not assigns.cockpit_metrics_rerun? -> :ok
+      attempts == 0 -> flunk("cockpit request metrics did not settle")
+      true -> await_cockpit_metrics!(view, attempts - 1)
+    end
+  end
+
   test "manual refresh computes request metrics outside the LiveView process", %{
     conn: conn,
     scope: scope
@@ -5751,6 +5998,45 @@ defmodule CodexPoolerWeb.Admin.UpstreamCockpitLiveTest do
            )
   end
 
+  test "cockpit rename validates typing, clearing and retyping before saving", %{conn: conn, scope: scope} do
+    {:ok, pool} = Pools.create_pool(scope, %{slug: "cockpit-rename-validation", name: "Sample Pool"})
+    %{identity: identity} = upstream_assignment_fixture(pool, %{account_label: "Original upstream"})
+    {:ok, view, _html} = live(conn, ~p"/admin/upstreams/#{identity.id}")
+
+    view |> element("#cockpit-rename-upstream-account-#{identity.id}") |> render_click()
+
+    view
+    |> form("#cockpit-rename-upstream-account-form", %{"rename" => %{"account_label" => "Updated upstream"}})
+    |> render_change()
+
+    assert Process.alive?(view.pid)
+    assert has_element?(view, "#cockpit-rename-upstream-account-form input[name='rename[account_label]'][value='Updated upstream']")
+    assert has_element?(view, "#cockpit-rename-upstream-account-dialog-eyebrow", "Upstream account · Original upstream")
+    assert Repo.get!(UpstreamIdentity, identity.id).account_label == "Original upstream"
+
+    view
+    |> form("#cockpit-rename-upstream-account-form", %{"rename" => %{"account_label" => ""}})
+    |> render_change()
+
+    assert Process.alive?(view.pid)
+    assert has_element?(view, "#cockpit-rename-upstream-account-dialog[open]")
+    assert has_element?(view, "#cockpit-rename-upstream-account-form", "can't be blank")
+    assert Repo.get!(UpstreamIdentity, identity.id).account_label == "Original upstream"
+
+    view
+    |> form("#cockpit-rename-upstream-account-form", %{"rename" => %{"account_label" => "Updated upstream"}})
+    |> render_change()
+
+    assert Process.alive?(view.pid)
+    refute has_element?(view, "#cockpit-rename-upstream-account-form", "can't be blank")
+
+    view |> form("#cockpit-rename-upstream-account-form") |> render_submit()
+
+    refute has_element?(view, "#cockpit-rename-upstream-account-dialog")
+    assert has_element?(view, "#upstream-cockpit-header", "Updated upstream")
+    assert Repo.get!(UpstreamIdentity, identity.id).account_label == "Updated upstream"
+  end
+
   @tag :cockpit_actions
   test "cockpit actions mutate account, refresh the read model, and keep secrets redacted", %{
     conn: conn,
@@ -5845,7 +6131,9 @@ defmodule CodexPoolerWeb.Admin.UpstreamCockpitLiveTest do
            )
 
     view |> element("#cockpit-rename-upstream-account-#{identity.id}") |> render_click()
-    assert has_element?(view, "#cockpit-rename-upstream-account-dialog[open]")
+    assert has_element?(view, "#cockpit-rename-upstream-account-dialog[open][aria-labelledby='cockpit-rename-upstream-account-dialog-title cockpit-rename-upstream-account-dialog-eyebrow']")
+    assert view |> element("#cockpit-rename-upstream-account-dialog-title") |> render() |> LazyHTML.from_fragment() |> LazyHTML.text() |> String.trim() == "Rename upstream account"
+    assert has_element?(view, "#cockpit-rename-upstream-account-dialog-eyebrow", "Upstream account · Action Target Codex")
     assert_admin_dialog_docs_link(view, "cockpit-rename-upstream-account-dialog-footer")
 
     view
@@ -6341,7 +6629,7 @@ defmodule CodexPoolerWeb.Admin.UpstreamCockpitLiveTest do
   end
 
   defp set_reset_phase!(identity, phase, now) do
-    update_identity_metadata!(identity, &Map.put(&1, "saved_reset_redemption", %{"status" => "redeeming", "phase" => phase, "generation" => 1, "consumed_at" => DateTime.to_iso8601(DateTime.add(now, -60, :second)), "deadline_at" => DateTime.to_iso8601(DateTime.add(now, 600, :second)), "result" => %{"applied" => true, "code" => "reset"}}))
+    update_identity_metadata!(identity, &Map.put(&1, "saved_reset_redemption", %{"status" => "redeeming", "phase" => phase, "included_window_descriptors" => [%{"window_kind" => "secondary", "window_minutes" => 10_080}], "generation" => 1, "consumed_at" => DateTime.to_iso8601(DateTime.add(now, -60, :second)), "deadline_at" => DateTime.to_iso8601(DateTime.add(now, 600, :second)), "result" => %{"applied" => true, "code" => "reset"}}))
   end
 
   defp publish_reset_status!(view, pool, identity) do

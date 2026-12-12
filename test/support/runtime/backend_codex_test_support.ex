@@ -1179,6 +1179,60 @@ defmodule CodexPoolerWeb.Runtime.BackendCodexTestSupport do
     {server, port}
   end
 
+  def capture_public_endpoint_ownership!(server) do
+    %{processes: processes, sockets: sockets} = capture_public_endpoint_identity!(server)
+
+    %{
+      processes: Enum.map(processes, &{&1, Process.monitor(&1)}),
+      sockets: Enum.map(sockets, &{&1, Port.monitor(&1)})
+    }
+  end
+
+  # Identities, unlike monitor references, can be checked from ExUnit's separate
+  # on_exit process. A replacement listener may already own the numeric TCP port.
+  def capture_public_endpoint_identity!(server) do
+    listener = ThousandIsland.Server.listener_pid(server)
+    assert is_pid(listener)
+    %{listener_sockets: sockets} = :sys.get_state(listener)
+    assert sockets != []
+    assert Enum.all?(sockets, fn {_id, socket} -> is_port(socket) end)
+    processes = [server | endpoint_child_pids(server)]
+    assert listener in processes
+
+    %{
+      processes: processes,
+      sockets: Enum.map(sockets, fn {_id, socket} -> socket end)
+    }
+  end
+
+  def assert_public_endpoint_identity_released!(%{processes: processes, sockets: sockets}) do
+    Enum.each(processes, fn pid -> refute Process.alive?(pid) end)
+    Enum.each(sockets, fn socket -> assert Port.info(socket) == nil end)
+    :ok
+  end
+
+  def assert_public_endpoint_released!(%{processes: processes, sockets: sockets}) do
+    for {pid, ref} <- processes do
+      refute Process.alive?(pid)
+      assert_receive {:DOWN, ^ref, :process, ^pid, _reason}, 15_000
+    end
+
+    for {socket, ref} <- sockets do
+      assert Port.info(socket) == nil
+      assert_receive {:DOWN, ^ref, :port, ^socket, _reason}, 15_000
+    end
+
+    :ok
+  end
+
+  defp endpoint_child_pids(server) do
+    Enum.flat_map(Supervisor.which_children(server), fn
+      {_id, child, :supervisor, _modules} when is_pid(child) -> [child | endpoint_child_pids(child)]
+      {_id, child, _type, _modules} when is_pid(child) -> [child]
+      _other -> []
+    end)
+  end
+
   def public_websocket_connect!(port, setup, turn_state, path \\ "/backend-api/codex/responses") do
     {conn, websocket, ref, _response_headers} =
       public_websocket_connect_with_headers!(port, setup, turn_state, path)
@@ -1309,6 +1363,61 @@ defmodule CodexPoolerWeb.Runtime.BackendCodexTestSupport do
     {conn, websocket}
   end
 
+  @doc "Keeps bytes Mint already read when it cannot rearm a closing websocket for another packet."
+  @spec stream_closing_websocket(Mint.HTTP.t(), term()) :: {:ok, Mint.HTTP.t(), [Mint.Types.response()]} | {:error, Mint.HTTP.t(), Mint.Types.error(), [Mint.Types.response()]} | :unknown
+  def stream_closing_websocket(conn, message) do
+    case Mint.WebSocket.stream(conn, message) do
+      {:error, conn, %Mint.TransportError{reason: reason}, [{:data, _ref, _data}] = received} when reason in [:einval, :closed] -> {:ok, conn, received}
+      result -> result
+    end
+  end
+
+  @doc """
+  Answers server Pings and preserves the other decoded frames in order.
+  A reader awaiting a Close can race the peer closing TCP before its Pong
+  write. It must still receive and check the actual websocket Close frame.
+  """
+  @spec answer_server_pings!(Mint.HTTP.t(), Mint.WebSocket.t(), reference(), list()) :: {Mint.HTTP.t(), Mint.WebSocket.t(), list()}
+  @spec answer_server_pings!(Mint.HTTP.t(), Mint.WebSocket.t(), reference(), list(), :open | :awaiting_close) :: {Mint.HTTP.t(), Mint.WebSocket.t(), list()}
+  def answer_server_pings!(conn, websocket, ref, frames, phase \\ :open) do
+    {conn, websocket, kept, _closed?} =
+      Enum.reduce(frames, {conn, websocket, [], false}, fn
+        {:ping, payload}, {_conn, _websocket, _kept, true} when is_binary(payload) ->
+          flunk("server Ping followed its Close frame")
+
+        {:ping, payload}, {conn, websocket, kept, false} when is_binary(payload) ->
+          assert {:ok, websocket, data} = Mint.WebSocket.encode(websocket, {:pong, payload})
+
+          conn =
+            case Mint.WebSocket.stream_request_body(conn, ref, data) do
+              {:ok, conn} -> conn
+              {:error, conn, %Mint.TransportError{reason: :closed}} when phase == :awaiting_close -> conn
+              {:error, _conn, reason} -> flunk("websocket Pong write failed: #{Exception.message(reason)}")
+            end
+
+          {conn, websocket, kept, false}
+
+        frame, {conn, websocket, kept, closed?} ->
+          {conn, websocket, [frame | kept], closed? or match?({:close, _, _}, frame)}
+      end)
+
+    {conn, websocket, Enum.reverse(kept)}
+  end
+
+  defp decode_control_aware_responses!(conn, websocket, ref, responses) do
+    {websocket, frames} =
+      Enum.reduce(responses, {websocket, []}, fn
+        {:data, ^ref, data}, {websocket, frames} ->
+          assert {:ok, websocket, decoded} = Mint.WebSocket.decode(websocket, data)
+          {websocket, Enum.reverse(decoded, frames)}
+
+        _response, acc ->
+          acc
+      end)
+
+    answer_server_pings!(conn, websocket, ref, Enum.reverse(frames))
+  end
+
   def public_websocket_send_fragmented_text!(conn, websocket, ref, first_fragment, final_fragment) do
     first_data = client_websocket_frame(false, :text, first_fragment)
     {:ok, conn} = Mint.WebSocket.stream_request_body(conn, ref, first_data)
@@ -1327,11 +1436,13 @@ defmodule CodexPoolerWeb.Runtime.BackendCodexTestSupport do
 
     case Mint.WebSocket.stream(conn, message) do
       {:ok, conn, responses} ->
-        case decode_public_websocket_close(websocket, ref, responses) do
-          {:ok, websocket, code, reason} ->
+        {conn, websocket, frames} = decode_control_aware_responses!(conn, websocket, ref, responses)
+
+        case Enum.find(frames, &match?({:close, _, _}, &1)) do
+          {:close, code, reason} ->
             {conn, websocket, code, reason}
 
-          {:cont, websocket} ->
+          nil ->
             public_websocket_receive_close!(conn, websocket, ref, timeout_ms)
         end
 
@@ -1367,11 +1478,11 @@ defmodule CodexPoolerWeb.Runtime.BackendCodexTestSupport do
 
     case Mint.WebSocket.stream(conn, message) do
       {:ok, conn, responses} ->
-        case decode_public_websocket_text(websocket, ref, responses) do
-          {:ok, websocket, text} ->
+        case decode_public_websocket_text_with_control!(conn, websocket, ref, responses) do
+          {:ok, conn, websocket, text} ->
             continue_public_websocket_receive(conn, websocket, ref, text)
 
-          {:cont, websocket} ->
+          {:cont, conn, websocket} ->
             public_websocket_receive_text!(conn, websocket, ref)
         end
 
@@ -1381,6 +1492,22 @@ defmodule CodexPoolerWeb.Runtime.BackendCodexTestSupport do
 
       :unknown ->
         public_websocket_receive_text!(conn, websocket, ref)
+    end
+  end
+
+  @doc "Decodes the whole Mint batch, answers Pings and queues additional text frames."
+  @spec decode_public_websocket_text_with_control!(Mint.HTTP.t(), Mint.WebSocket.t(), reference(), list()) :: {:ok, Mint.HTTP.t(), Mint.WebSocket.t(), binary()} | {:cont, Mint.HTTP.t(), Mint.WebSocket.t()}
+  def decode_public_websocket_text_with_control!(conn, websocket, ref, responses) do
+    {conn, websocket, frames} = decode_control_aware_responses!(conn, websocket, ref, responses)
+
+    case decoded_public_websocket_text(websocket, frames) do
+      {:ok, websocket, [text | queued_texts]} ->
+        enqueue_public_websocket_texts(ref, queued_texts)
+        {:ok, conn, websocket, text}
+
+      {:cont, websocket} ->
+        if {:done, ref} in responses, do: flunk("websocket closed before a response frame")
+        {:cont, conn, websocket}
     end
   end
 

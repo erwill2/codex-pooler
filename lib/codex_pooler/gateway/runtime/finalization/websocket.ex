@@ -191,7 +191,7 @@ defmodule CodexPooler.Gateway.Runtime.Finalization.Websocket do
           Map.put(
             finalization,
             :collected_provider_failure_event,
-            CompactionResultCollector.provider_failure_websocket_event(failure)
+            CompactionResultCollector.provider_failure_websocket_event(failure, Map.get(finalization, :compaction_audio_error_kind))
           )
 
         true ->
@@ -887,8 +887,13 @@ defmodule CodexPooler.Gateway.Runtime.Finalization.Websocket do
       Map.get(finalization, :upstream_error_code) ||
         StreamProtocol.terminal_error_code(body, terminal)
 
+    request_local_failure =
+      if Map.get(finalization, :request_local_terminal?) == true,
+        do: %{request_local_terminal?: true, upstream_code: upstream_code}
+
     health_code =
       cond do
+        not is_nil(request_local_failure) -> :neutral
         ErrorCodes.unknown_provider_refusal?(provider_refusal_status(body), upstream_code) -> :neutral
         Streaming.health_neutral_terminal_failure?(upstream_code, headers) -> upstream_code
         true -> StreamProtocol.terminal_error_code(body, terminal)
@@ -912,6 +917,7 @@ defmodule CodexPooler.Gateway.Runtime.Finalization.Websocket do
       )
       |> collected_compaction_diagnostics(finalization)
       |> Map.merge(provider_rejection_metadata(body, context.request_options))
+      |> Metadata.maybe_put_request_local_terminal(request_local_failure)
 
     settle_terminal_failure(
       context,
@@ -1157,7 +1163,7 @@ defmodule CodexPooler.Gateway.Runtime.Finalization.Websocket do
      error(
        status,
        code,
-       collected_provider_failure_message(failure),
+       collected_provider_failure_message(code),
        failure.upstream_error_param
      )}
   end
@@ -1176,18 +1182,13 @@ defmodule CodexPooler.Gateway.Runtime.Finalization.Websocket do
 
   defp collected_provider_failure_status(_failure), do: 502
 
-  defp collected_provider_failure_message(%{
-         code: "stream_incomplete",
-         upstream_code: upstream_code
-       })
-       when upstream_code in ["previous_response_not_found", "invalid_previous_response_id"],
-       do: ErrorCodes.previous_response_not_found_message()
-
-  defp collected_provider_failure_message(%{code: "stream_incomplete"}),
-    do: "upstream stream incomplete"
-
-  defp collected_provider_failure_message(_failure),
-    do: "upstream rejected the compact request"
+  defp collected_provider_failure_message(code) do
+    if code == "stream_incomplete" do
+      "upstream stream incomplete"
+    else
+      "upstream rejected the compact request"
+    end
+  end
 
   @spec finalize_failed(SelectedCandidateContext.t(), map()) ::
           {:ok, map()} | {:error, map()} | {:retry, term()}
@@ -1206,7 +1207,7 @@ defmodule CodexPooler.Gateway.Runtime.Finalization.Websocket do
     case AttemptSettlement.finalize_partial_stream_failure(
            reserved.request,
            attempt,
-           disconnected_model_usage(finalization),
+           response_usage(finalization, ""),
            SettlementAttrs.partial_stream_failure(
              context,
              499,
@@ -1415,7 +1416,7 @@ defmodule CodexPooler.Gateway.Runtime.Finalization.Websocket do
              attempt_metadata: metadata,
              before_finalize: fn ->
                SideEffects.observe_websocket_response(context, finalization)
-               record_failed_health(context, reason, code)
+               record_failed_health(context, finalization, code)
              end
            }) do
         {:stale_generation, finalized} -> {:ok, finalized}
@@ -1446,7 +1447,7 @@ defmodule CodexPooler.Gateway.Runtime.Finalization.Websocket do
            |> maybe_put_before_finalize(fn ->
              SideEffects.observe_websocket_response(context, finalization)
 
-             record_failed_health(context, reason, code, auth_exhaustion)
+             record_failed_health(context, finalization, code)
            end),
            context.request_options.runtime.session_owner_witness
          ) do
@@ -1490,16 +1491,24 @@ defmodule CodexPooler.Gateway.Runtime.Finalization.Websocket do
   defp failed_message(nil, reason), do: Metadata.safe_reason(reason)
   defp failed_message(_auth_exhaustion, _reason), do: ErrorCodes.upstream_unauthorized_message()
 
-  defp record_failed_health(context, _reason, _code, :follower), do: DispatchLifecycle.neutral_completion(context)
-
-  defp record_failed_health(context, reason, code, :exhausted) do
-    SideEffects.maybe_enqueue_gateway_reconciliation(context.reserved.request.pool_id, context.assignment)
-    record_failed_health(context, reason, code)
+  defp record_failed_health(context, finalization, code) do
+    if TransportFailureReason.peer_message_too_large?(Map.get(finalization, :transport_failure)) do
+      DispatchLifecycle.neutral_completion(context)
+    else
+      do_record_failed_health(context, finalization.reason, code, Map.get(finalization, :auth_exhaustion))
+    end
   end
 
-  defp record_failed_health(context, reason, code, nil), do: record_failed_health(context, reason, code)
+  defp do_record_failed_health(context, _reason, _code, :follower), do: DispatchLifecycle.neutral_completion(context)
 
-  defp record_failed_health(context, :upstream_websocket_closed_before_terminal = reason, code) do
+  defp do_record_failed_health(context, reason, code, :exhausted) do
+    SideEffects.maybe_enqueue_gateway_reconciliation(context.reserved.request.pool_id, context.assignment)
+    do_record_failed_health(context, reason, code)
+  end
+
+  defp do_record_failed_health(context, reason, code, nil), do: do_record_failed_health(context, reason, code)
+
+  defp do_record_failed_health(context, :upstream_websocket_closed_before_terminal = reason, code) do
     if native_full_history_compaction?(context.request_options) do
       DispatchLifecycle.neutral_completion(context)
     else
@@ -1507,7 +1516,7 @@ defmodule CodexPooler.Gateway.Runtime.Finalization.Websocket do
     end
   end
 
-  defp record_failed_health(context, reason, code),
+  defp do_record_failed_health(context, reason, code),
     do: Streaming.record_health_failure(reason, code, context)
 
   defp emit_settlement_outcome({:ok, finalized}, outcome, transports) do
@@ -1572,11 +1581,6 @@ defmodule CodexPooler.Gateway.Runtime.Finalization.Websocket do
   # A retained body from an older owner may have lost intermediate events.
   # It can still supply legacy usage/first-model facts, never collection provenance.
   defp response_usage(_finalization, body), do: Map.delete(ResponseUsage.from_websocket_body(body), :model_observation)
-
-  defp disconnected_model_usage(finalization) do
-    %{status: "usage_unknown", source: "websocket_usage_missing"}
-    |> Map.merge(Map.take(response_usage(finalization, ""), [:served_model, :model_observation]))
-  end
 
   defp elapsed_ms(started), do: max(System.monotonic_time(:millisecond) - started, 0)
 

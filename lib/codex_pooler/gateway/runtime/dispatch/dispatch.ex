@@ -347,27 +347,24 @@ defmodule CodexPooler.Gateway.Runtime.Dispatch do
         selection.attempt_metadata
       end
 
-    updates = [
+    context.model
+    |> payload_selection_updates(selection.assignment.id, context.request_options)
+    |> Keyword.merge(
       routing_attempt_metadata: routing_attempt_metadata,
-      supports_reasoning_summary_parameter?:
-        selected_supports_reasoning_summary_parameter?(
-          context.model,
-          selection.assignment
-        ),
       reserve_mode?: reserve_mode?,
       pool_upstream_assignment_id: selection.assignment.id
-    ]
+    )
+  end
 
-    case RequestOptions.model_serving_mode_snapshot(context.request_options) do
-      nil ->
-        Keyword.put(
-          updates,
-          :use_responses_lite?,
-          selected_uses_responses_lite?(context.model, selection.assignment)
-        )
+  @doc false
+  @spec payload_selection_updates(CodexPooler.Catalog.Model.t(), Ecto.UUID.t(), RequestOptions.t()) :: keyword()
+  def payload_selection_updates(model, assignment_id, request_options) do
+    metadata = ModelMetadata.selected_assignment_metadata(model, assignment_id)
+    updates = [supports_reasoning_summary_parameter?: ModelMetadata.supports_reasoning_summary_parameter?(metadata)]
 
-      _resolved_snapshot ->
-        updates
+    case RequestOptions.model_serving_mode_snapshot(request_options) do
+      nil -> Keyword.put(updates, :use_responses_lite?, ModelMetadata.bool_metadata(metadata, "use_responses_lite"))
+      _resolved_snapshot -> updates
     end
   end
 
@@ -376,57 +373,41 @@ defmodule CodexPooler.Gateway.Runtime.Dispatch do
       context.request_options.routing.requested_model ||
         (context.reserved.request && context.reserved.request.requested_model)
 
-    cond do
-      requested_model in ["gpt-reserve", "gpt_reserve"] ->
-        true
-
-      true ->
-        snapshot =
-          case Map.get(context, :route_state) do
-            %RouteState{} = route_state ->
-              RouteState.quota_snapshot_for_identity(route_state, selection.identity)
-
-            _ ->
-              snapshots =
-                RoutingQuotaSnapshot.load_by_identity_ids(
-                  [selection.identity.id],
-                  DateTime.utc_now()
-                )
-
-              Map.get(snapshots, selection.identity.id)
-          end
-
-        case snapshot do
-          %RoutingQuotaSnapshot{} = snapshot ->
-            eligibility =
-              QuotaWindows.routing_quota_eligibility_from_snapshot(
-                snapshot,
-                model: context.model.exposed_model_id,
-                upstream_model: context.model.upstream_model_id
-              )
-
-            eligibility.selection[:reserve_mode?] == true or
-              match?(
-                %{quota_key: key} when key in ["gpt_reserve", "gpt-reserve"],
-                eligibility.selection[:secondary]
-              )
-
-          _ ->
-            false
-        end
+    if requested_model in ["gpt-reserve", "gpt_reserve"] do
+      true
+    else
+      snapshot_in_reserve_mode?(load_reserve_snapshot(context, selection), context.model)
     end
   end
 
-  defp selected_uses_responses_lite?(model, assignment) do
-    metadata = ModelMetadata.selected_assignment_metadata(model, assignment.id)
-    ModelMetadata.bool_metadata(metadata, "use_responses_lite")
+  defp load_reserve_snapshot(context, selection) do
+    case Map.get(context, :route_state) do
+      %RouteState{} = route_state ->
+        RouteState.quota_snapshot_for_identity(route_state, selection.identity)
+
+      _ ->
+        [selection.identity.id]
+        |> RoutingQuotaSnapshot.load_by_identity_ids(DateTime.utc_now())
+        |> Map.get(selection.identity.id)
+    end
   end
 
-  defp selected_supports_reasoning_summary_parameter?(model, assignment) do
-    model
-    |> ModelMetadata.selected_assignment_metadata(assignment.id)
-    |> ModelMetadata.supports_reasoning_summary_parameter?()
+  defp snapshot_in_reserve_mode?(%RoutingQuotaSnapshot{} = snapshot, model) do
+    eligibility =
+      QuotaWindows.routing_quota_eligibility_from_snapshot(
+        snapshot,
+        model: model.exposed_model_id,
+        upstream_model: model.upstream_model_id
+      )
+
+    eligibility.selection[:reserve_mode?] == true or
+      match?(
+        %{quota_key: key} when key in ["gpt_reserve", "gpt-reserve"],
+        eligibility.selection[:secondary]
+      )
   end
+
+  defp snapshot_in_reserve_mode?(_snapshot, _model), do: false
 
   defp put_routing_circuit_admission(
          %SelectedCandidateContext{} = context,
@@ -520,6 +501,18 @@ defmodule CodexPooler.Gateway.Runtime.Dispatch do
 
   defp route_metadata_reload?(%SelectedCandidateContext{index: index}), do: index != 0
 
+  defp attempt_upstream_model_id(%SelectedCandidateContext{
+         request_options: %{routing: %{reserve_mode?: true}}
+       }),
+       do: "gpt-reserve"
+
+  defp attempt_upstream_model_id(%SelectedCandidateContext{model: %{upstream_model_id: id}})
+       when is_binary(id),
+       do: id
+
+  defp attempt_upstream_model_id(%SelectedCandidateContext{reserved: %{request: %{requested_model: id}}}),
+    do: id
+
   defp start_dispatch_attempt(
          %SelectedCandidateContext{} = context,
          %RoutingSelection{} = selection
@@ -533,13 +526,7 @@ defmodule CodexPooler.Gateway.Runtime.Dispatch do
       model: context.model,
       pricing_snapshot: Map.get(context.reserved, :pricing_snapshot),
       upstream_identity: context.identity,
-      upstream_model_id:
-        if(context.request_options.routing.reserve_mode?,
-          do: "gpt-reserve",
-          else:
-            (context.model && context.model.upstream_model_id) ||
-              context.reserved.request.requested_model
-        ),
+      upstream_model_id: attempt_upstream_model_id(context),
       response_metadata:
         (context.request_options.routing.routing_attempt_metadata || %{})
         |> Map.merge(ReplayPreparation.attempt_metadata(context))

@@ -273,7 +273,6 @@ defmodule CodexPoolerWeb.Runtime.BackendCodexWebsocketFirewallRevocationTest do
     setup = gateway_setup(start_upstream(FakeUpstream.json_response(%{"data" => []})))
     version_7 = advance_firewall_to_version_7!()
     peer = start_instance_settings_broadcast_peer!()
-    register_instance_settings_broadcast_peer_cleanup!(peer)
     port = start_public_endpoint!()
 
     {conn, websocket, ref} =
@@ -393,6 +392,7 @@ defmodule CodexPoolerWeb.Runtime.BackendCodexWebsocketFirewallRevocationTest do
       peer = %{distribution: distribution, node: peer_node, pid: peer_pid}
 
       try do
+        on_exit(fn -> stop_instance_settings_broadcast_peer!(peer) end)
         Process.unlink(peer_pid)
         after_peer_start.(peer)
         assert :ok = :erpc.call(peer_node, :code, :add_paths, [:code.get_path()])
@@ -451,8 +451,32 @@ defmodule CodexPoolerWeb.Runtime.BackendCodexWebsocketFirewallRevocationTest do
 
   defp stop_test_distribution!(distribution) do
     try do
-      if distribution.node_started? and Node.alive?() do
-        :ok = :net_kernel.stop()
+      if distribution.node_started? do
+        deadline = System.monotonic_time(:millisecond) + @detection_timeout_ms
+
+        stop_result =
+          if supervisor_pid = distribution.supervisor_pid do
+            monitor = Process.monitor(supervisor_pid)
+
+            # The owned supervisor can disappear before either this stop or the VM's node
+            # reset. Even :not_found is complete only after its DOWN and the actual reset.
+            result =
+              case Process.whereis(:net_sup) do
+                ^supervisor_pid -> :net_kernel.stop()
+                nil -> :ok
+                _replacement -> flunk("owned distribution supervisor was replaced")
+              end
+
+            assert_receive {:DOWN, ^monitor, :process, ^supervisor_pid, _reason},
+                           @detection_timeout_ms
+
+            result
+          else
+            :ok
+          end
+
+        await_test_distribution_stopped!(deadline)
+        assert stop_result in [:ok, {:error, :not_found}]
       end
     after
       restore_partition_guard(distribution.previous_partition_guard)
@@ -461,8 +485,18 @@ defmodule CodexPoolerWeb.Runtime.BackendCodexWebsocketFirewallRevocationTest do
     :ok
   end
 
-  defp register_instance_settings_broadcast_peer_cleanup!(peer) do
-    on_exit(fn -> stop_instance_settings_broadcast_peer!(peer) end)
+  defp await_test_distribution_stopped!(deadline) do
+    if not Node.alive?() and Node.self() == :nonode@nohost do
+      :ok
+    else
+      remaining = deadline - System.monotonic_time(:millisecond)
+      assert remaining > 0, "local distribution did not stop"
+
+      receive do
+      after
+        min(25, remaining) -> await_test_distribution_stopped!(deadline)
+      end
+    end
   end
 
   defp assert_public_websocket_queue_length!(server, expected_length) do
@@ -497,7 +531,7 @@ defmodule CodexPoolerWeb.Runtime.BackendCodexWebsocketFirewallRevocationTest do
             await_public_websocket_transport_barrier!(conn, websocket, ref, deadline)
 
           {:ok, conn, responses} ->
-            {websocket, pong?} = decode_transport_barrier_responses!(websocket, ref, responses)
+            {conn, websocket, pong?} = decode_transport_barrier_responses!(conn, websocket, ref, responses)
 
             if pong? do
               {conn, websocket}
@@ -510,10 +544,11 @@ defmodule CodexPoolerWeb.Runtime.BackendCodexWebsocketFirewallRevocationTest do
     end
   end
 
-  defp decode_transport_barrier_responses!(websocket, ref, responses) do
-    Enum.reduce(responses, {websocket, false}, fn
-      {:data, ^ref, response_data}, {websocket, pong?} ->
+  defp decode_transport_barrier_responses!(conn, websocket, ref, responses) do
+    Enum.reduce(responses, {conn, websocket, false}, fn
+      {:data, ^ref, response_data}, {conn, websocket, pong?} ->
         assert {:ok, websocket, frames} = Mint.WebSocket.decode(websocket, response_data)
+        {conn, websocket, frames} = answer_server_pings!(conn, websocket, ref, frames)
 
         unexpected_frames =
           Enum.reject(frames, fn
@@ -523,7 +558,7 @@ defmodule CodexPoolerWeb.Runtime.BackendCodexWebsocketFirewallRevocationTest do
 
         assert unexpected_frames == []
 
-        {websocket, pong? or {:pong, @websocket_transport_barrier_payload} in frames}
+        {conn, websocket, pong? or {:pong, @websocket_transport_barrier_payload} in frames}
 
       _response, state ->
         state
@@ -573,6 +608,7 @@ defmodule CodexPoolerWeb.Runtime.BackendCodexWebsocketFirewallRevocationTest do
 
         distribution = %{
           node_started?: true,
+          supervisor_pid: nil,
           previous_partition_guard: previous_partition_guard
         }
 
@@ -582,7 +618,9 @@ defmodule CodexPoolerWeb.Runtime.BackendCodexWebsocketFirewallRevocationTest do
           node_name =
             String.to_atom("websocket_settings_test_#{System.unique_integer([:positive])}")
 
-          assert {:ok, _pid} = :net_kernel.start([node_name, :shortnames])
+          assert {:ok, supervisor_pid} = :net_kernel.start([node_name, :shortnames])
+          distribution = %{distribution | supervisor_pid: supervisor_pid}
+          on_exit(fn -> stop_test_distribution!(distribution) end)
           distribution
         catch
           kind, reason ->
@@ -645,15 +683,16 @@ defmodule CodexPoolerWeb.Runtime.BackendCodexWebsocketFirewallRevocationTest do
   defp receive_public_websocket_frames_until_close!(conn, websocket, ref, frames \\ []) do
     receive do
       message ->
-        case Mint.WebSocket.stream(conn, message) do
+        case stream_closing_websocket(conn, message) do
           {:ok, conn, responses} ->
-            {websocket, frames, closed?} =
-              Enum.reduce(responses, {websocket, frames, false}, fn
-                {:data, ^ref, data}, {websocket, frames, closed?} ->
+            {conn, websocket, frames, closed?} =
+              Enum.reduce(responses, {conn, websocket, frames, false}, fn
+                {:data, ^ref, data}, {conn, websocket, frames, closed?} ->
                   {:ok, websocket, decoded} = Mint.WebSocket.decode(websocket, data)
+                  {conn, websocket, decoded} = answer_server_pings!(conn, websocket, ref, decoded, :awaiting_close)
                   decoded = Enum.reject(decoded, &metadata_control_frame?/1)
 
-                  {websocket, frames ++ decoded, closed? or Enum.any?(decoded, &match?({:close, _, _}, &1))}
+                  {conn, websocket, frames ++ decoded, closed? or Enum.any?(decoded, &match?({:close, _, _}, &1))}
 
                 _response, acc ->
                   acc

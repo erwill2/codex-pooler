@@ -292,7 +292,7 @@ defmodule CodexPooler.Gateway.Metadata.CanonicalModelSourceTest do
       metadata: source
     }
 
-    assert {:ok, payload} = CanonicalModelSource.project(source, model, %{}, %{}, "full")
+    assert {:ok, payload} = CanonicalModelSource.project(source, model, %{}, "full")
     assert payload["visibility"] == "list"
   end
 
@@ -314,7 +314,7 @@ defmodule CodexPooler.Gateway.Metadata.CanonicalModelSourceTest do
       metadata: source
     }
 
-    assert {:ok, payload} = CanonicalModelSource.project(source, model, %{}, %{}, "full")
+    assert {:ok, payload} = CanonicalModelSource.project(source, model, %{}, "full")
     assert payload["visibility"] == "list"
   end
 

@@ -50,7 +50,7 @@ defmodule CodexPooler.Alerts.Delivery.WebhookPayloadTest do
                "circuit_blocked_reasons" => ["open_cooldown", "probe_saturated"],
                "circuit_blocked_route_classes" => ["proxy_stream", "proxy_websocket"],
                "circuit_recency_seconds" => 900,
-               "model" => "gpt-6-sol",
+               "model" => "gpt-6.1-sol",
                "model_membership_resolved" => true,
                "non_serving_assignment_count" => 1,
                "quota_state" => "exhausted",
@@ -97,6 +97,22 @@ defmodule CodexPooler.Alerts.Delivery.WebhookPayloadTest do
     refute_forbidden_values(body)
   end
 
+  test "email language and renderer locale never change webhook JSON bytes" do
+    incident = incident_fixture()
+    channel = channel_fixture()
+    attempt = attempt_fixture(channel.id, incident.id)
+    Gettext.put_locale("en")
+    english = WebhookPayload.encode(incident, channel, attempt)
+
+    Gettext.put_locale("zh_CN")
+    chinese = WebhookPayload.encode(incident, %{channel | locale: "zh-CN"}, attempt)
+
+    assert chinese == english
+    assert chinese.body =~ ~s("severity":"critical")
+    assert chinese.body =~ ~s("rule_kind":"pool_no_usable_assignments")
+    refute chinese.body =~ "locale"
+  end
+
   test "safe evidence summary allowlist excludes unsafe values and unsupported shapes" do
     summary = WebhookPayload.safe_evidence_summary(unsafe_evidence())
 
@@ -107,7 +123,7 @@ defmodule CodexPooler.Alerts.Delivery.WebhookPayloadTest do
              "circuit_blocked_reasons" => ["open_cooldown", "probe_saturated"],
              "circuit_blocked_route_classes" => ["proxy_stream", "proxy_websocket"],
              "circuit_recency_seconds" => 900,
-             "model" => "gpt-6-sol",
+             "model" => "gpt-6.1-sol",
              "model_membership_resolved" => true,
              "non_serving_assignment_count" => 1,
              "quota_state" => "exhausted",
@@ -215,7 +231,7 @@ defmodule CodexPooler.Alerts.Delivery.WebhookPayloadTest do
         "proxy_websocket"
       ],
       "circuit_recency_seconds" => 900,
-      "model" => "gpt-6-sol",
+      "model" => "gpt-6.1-sol",
       "model_membership_resolved" => true,
       "non_serving_assignment_count" => 1,
       "quota_state" => "exhausted",

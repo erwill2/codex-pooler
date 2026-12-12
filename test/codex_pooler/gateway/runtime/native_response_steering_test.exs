@@ -8,7 +8,7 @@ defmodule CodexPooler.Gateway.Runtime.NativeResponseSteeringTest do
   import CodexPoolerWeb.Runtime.BackendCodexWebsocketSupport,
     only: [await_socket_connection_state!: 2, socket_connection_state!: 1, model_serving_scope: 0, set_model_serving_mode!: 3]
 
-  alias CodexPooler.Accounting.{Attempt, LedgerEntry, Request}
+  alias CodexPooler.Accounting.{Attempt, LedgerEntry, Request, RequestOutcome}
   alias CodexPooler.FakeUpstream
   alias CodexPooler.Gateway.Persistence.CodexTurn
   alias CodexPooler.Gateway.Runtime.NativeResponseSteering
@@ -17,6 +17,8 @@ defmodule CodexPooler.Gateway.Runtime.NativeResponseSteeringTest do
   alias CodexPooler.Platform.ExecutionRegistry
   alias CodexPooler.Platform.InstancePresence.Identity, as: InstanceIdentity
   alias CodexPooler.Repo
+  alias CodexPoolerWeb.Runtime.BackendCodexWebsocketOwnerForwardingSupport
+  alias CodexPoolerWeb.Runtime.DownstreamKeepaliveScenario
   alias CodexPoolerWeb.Runtime.WebsocketCleanupFence
 
   @moduletag capture_log: true
@@ -25,6 +27,117 @@ defmodule CodexPooler.Gateway.Runtime.NativeResponseSteeringTest do
   @original_usage %{"input_tokens" => 41, "output_tokens" => 23, "total_tokens" => 64}
   @successor_usage %{"input_tokens" => 110, "output_tokens" => 7, "total_tokens" => 117}
   @independent_usage %{"input_tokens" => 19, "output_tokens" => 3, "total_tokens" => 22}
+
+  for mode <- ["full", "lite"], forwarding <- [:off, :on] do
+    test "ordinary turns retain bounded steering state with mode=#{mode} forwarding=#{forwarding}" do
+      assert_bounded_ordinary_context!(unquote(mode), unquote(forwarding))
+    end
+  end
+
+  defp assert_bounded_ordinary_context!(mode, forwarding) do
+    fixture = start_fixture!(forwarding, :coalesced, mode: mode, catalog_size: 20, independent?: true)
+    assert_bounded_lane!(fixture.lane)
+    assert :ok = FakeUpstream.release_steerable(fixture.upstream, fixture.hold)
+    {client, frames} = receive_texts!(fixture.client, 1)
+    assert event_types(frames) == ["response.completed"]
+    [original] = await_rows!(fixture.setup, 1, &Enum.all?(&1, fn row -> row.status == "succeeded" end))
+    settled = await_lane!(fixture.lane, &(map_size(&1.prepared) == 0 and not is_nil(&1.original_result)))
+    assert settled.context.reserved.request.id == original.id
+    assert is_nil(settled.active)
+    assert_bounded_lane!(fixture.lane)
+    assert_usage!(original, @original_usage)
+    assert_complete_ledger!(original)
+
+    client = send_text!(client, create(fixture.setup, fixture.thread, Ecto.UUID.generate(), "synthetic independent input"))
+    {client, frames} = receive_texts!(client, 2)
+    assert event_types(frames) == ["response.created", "response.completed"]
+    settled_rows = await_rows!(fixture.setup, 2, &Enum.all?(&1, fn row -> row.status == "succeeded" end))
+    independent = Enum.find(settled_rows, &(&1.id != original.id))
+    assert await_lane!(fixture.lane, &(map_size(&1.prepared) == 0 and &1.context.reserved.request.id == independent.id))
+    assert_bounded_lane!(fixture.lane)
+    assert_usage!(independent, @independent_usage)
+    Enum.each(settled_rows, &assert_complete_ledger!/1)
+    assert :ok = FakeUpstream.verify!(fixture.upstream)
+    close_client!(client)
+  end
+
+  defp assert_bounded_lane!(lane) do
+    state = :sys.get_state(lane)
+    # flat_size counts the copied terms, independent of GC and heap slack.
+    assert :erts_debug.flat_size(state) * :erlang.system_info(:wordsize) < 1_048_576
+    assert map_size(state.context.route_state.visible_model_context) == 0
+    assert state.context.route_state.visible_models == []
+    assert is_map(state.context.route_state.reservation_snapshot_inputs)
+    assert state.context.route_state.candidates != []
+
+    Enum.each(state.prepared, fn {_key, entry} ->
+      assert map_size(entry.context.route_state.visible_model_context) == 0
+      assert entry.context.route_state.visible_models == []
+    end)
+  end
+
+  for row_locked? <- [false, true] do
+    @tag slow: "the real downstream read timeout closes an untracked direct steering successor"
+    test "the server idle timeout attributes only the active direct steering successor with row_locked=#{row_locked?}" do
+      assert_steering_idle_timeout!(unquote(row_locked?))
+    end
+  end
+
+  defp assert_steering_idle_timeout!(row_locked?) do
+    if row_locked?, do: BackendCodexWebsocketOwnerForwardingSupport.enter_peer_owner_topology!()
+    DownstreamKeepaliveScenario.put_settings!([websocket_idle_timeout_ms: @detection_timeout_ms], false)
+    fixture = start_fixture!(:off, :separate, committed?: row_locked?)
+    client = send_text!(fixture.client, steer(fixture.original_id))
+    {client, _initial} = release_frames!(fixture, client, 0..2)
+    state = await_socket_connection_state!(client.socket, &(is_map(Map.get(&1, :native_response_steering_active)) and MapSet.size(&1.tasks) == 0))
+    identity = state.native_response_steering_active.identity
+    lane = :sys.get_state(fixture.lane)
+    assert {:ok, _result} = lane.original_result
+    assert lane.active.reserved.request.id == identity.request_id
+    # The provider holds the successor terminal while the real client keeps answering pings.
+    assert_receive {:fake_upstream_frame_barrier, 3, _handler, _hold}, @detection_timeout_ms
+    lane_monitor = Process.monitor(fixture.lane)
+    lock = if row_locked?, do: DownstreamKeepaliveScenario.hold_session_row!(state.codex_session.id)
+    on_exit(fn -> if lock, do: send(lock.pid, :release) end)
+    arm_steering_idle_timeout!(client.socket)
+    turn = DownstreamKeepaliveScenario.read_turn!(Map.put(client, :sent_at, System.monotonic_time(:millisecond)), answer_pings?: true)
+    assert turn.end in [{:close, 1002}, :socket_closed]
+
+    if lock do
+      assert Process.alive?(lock.pid)
+      send(lock.pid, :release)
+      assert Task.await(lock, @detection_timeout_ms) == :ok
+    end
+
+    close_client!(turn.client)
+    assert_receive {:DOWN, ^lane_monitor, :process, _lane, _reason}, @detection_timeout_ms
+    settled = await_rows!(fixture.setup, 2, &Enum.all?(&1, fn row -> row.status in ["succeeded", "failed"] end))
+    successor = Enum.find(settled, &(&1.id == identity.request_id))
+    original = Enum.find(settled, &(&1.id != identity.request_id))
+    assert original.status == "succeeded"
+    refute Map.has_key?(original.request_metadata, "downstream_interruption")
+    assert successor.status == "failed"
+    assert successor.last_error_code == "client_disconnected"
+    assert successor.request_metadata["downstream_interruption"]["cause"] == "idle_timeout"
+    refute RequestOutcome.client_cancelled?(successor)
+    assert Repo.get!(Attempt, identity.attempt_id).response_metadata["downstream_interruption"] == successor.request_metadata["downstream_interruption"]
+    Enum.each(settled, &assert_complete_ledger!/1)
+  end
+
+  defp arm_steering_idle_timeout!(socket_pid) do
+    # Fixture readiness has its own read budget and keepalive cadence. This
+    # scenario measures idle attribution, not ping frequency; restore the
+    # logged setting and arm the real 1 s timer only after successor readiness.
+    DownstreamKeepaliveScenario.put_settings!([websocket_idle_timeout_ms: 1_000], false)
+
+    {%ThousandIsland.Socket{read_timeout: 1_000}, _handler_state} =
+      :sys.replace_state(socket_pid, fn {socket, handler_state} ->
+        assert self() == socket_pid
+        {:noreply, {socket, handler_state}} = ThousandIsland.Handler.handle_continuation({:continue, handler_state, {:persistent, 1_000}}, socket)
+        assert is_integer(Process.read_timer(socket.read_timer))
+        {socket, handler_state}
+      end)
+  end
 
   test "a queued independent prepare does not replace the producing request before grouped provider successor frames" do
     assert_queued_context!(:coalesced)
@@ -239,6 +352,10 @@ defmodule CodexPooler.Gateway.Runtime.NativeResponseSteeringTest do
         # Killing this exact owner makes the in-flight real GenServer.call exit.
         Process.exit(owner, :kill)
         assert_receive {:DOWN, ^owner_monitor, :process, ^owner, :killed}, @detection_timeout_ms
+        # The database commit precedes execution retirement. The lane's reply
+        # acknowledges both, while the suspended socket still cannot Close.
+        assert_receive {ref, :open_reply, {:error, :owner_unavailable}}, @detection_timeout_ms
+        assert ref == acquisition_probe.ref
         [_original, compensated] = await_rows!(fixture.setup, 2, &Enum.all?(&1, fn row -> row.completed_at != nil end))
         assert compensated.id == successor.id
         assert compensated.status == "failed"
@@ -249,8 +366,6 @@ defmodule CodexPooler.Gateway.Runtime.NativeResponseSteeringTest do
         assert Repo.get_by!(CodexTurn, request_id: successor.id).status not in ["accepted", "in_progress"]
         assert_complete_ledger!(compensated)
         assert ExecutionRegistry.status(settled_attempt.owner_execution_id, fixture.lane) == :dead
-        assert_receive {ref, :open_reply, {:error, :owner_unavailable}}, @detection_timeout_ms
-        assert ref == acquisition_probe.ref
         assert is_nil(:sys.get_state(fixture.lane).active)
         assert :ok = :sys.resume(client.socket)
       end)
@@ -383,8 +498,9 @@ defmodule CodexPooler.Gateway.Runtime.NativeResponseSteeringTest do
     expectations = [expected_request(response)]
     expectations = if Keyword.get(opts, :independent?, false), do: expectations ++ [expected_request(FakeUpstream.websocket_text_frames([created(independent_id), completed(independent_id, @independent_usage)]))], else: expectations
     upstream = start_upstream(FakeUpstream.strict_sequence(expectations))
-    setup = gateway_setup(upstream)
-    set_model_serving_mode!(model_serving_scope(), setup, "full")
+    setup = steering_gateway_setup!(upstream, Keyword.get(opts, :committed?, false))
+    set_model_serving_mode!(model_serving_scope(), setup, Keyword.get(opts, :mode, "full"))
+    seed_unselected_catalog!(setup, Keyword.get(opts, :catalog_size, 0))
     {_server, port} = start_public_endpoint_with_server!()
     # The listener's preinstalled fence owns teardown, including partial
     # connection setup. Keep release ahead of listener shutdown and never
@@ -429,6 +545,31 @@ defmodule CodexPooler.Gateway.Runtime.NativeResponseSteeringTest do
       end
 
     %{setup: setup, upstream: upstream, hold: hold, handler: handler, client: client, thread: thread, lane: state.native_response_steering, upstream_session: upstream_session, before_create: before_create, original_id: original_id, successor_id: successor_id, independent_id: independent_id, successor_frames: successor_frames, steering_frames: steering_frames}
+  end
+
+  defp steering_gateway_setup!(upstream, true) do
+    # Register cleanup before commit so a later socket/readiness failure cannot
+    # leak this graph from the row-lock scenario's auto-sandbox topology.
+    {:ok, setup} =
+      Repo.transaction(fn ->
+        setup = gateway_setup(upstream)
+        register_unboxed_pool_cleanup!(setup)
+        setup
+      end)
+
+    setup
+  end
+
+  defp steering_gateway_setup!(upstream, false), do: gateway_setup(upstream)
+
+  defp seed_unselected_catalog!(_setup, 0), do: :ok
+
+  defp seed_unselected_catalog!(setup, size) do
+    metadata = Map.put(setup.model.metadata, "synthetic_catalog_details", Enum.map(1..512, &%{"index" => &1, "label" => "synthetic model metadata"}))
+
+    Enum.each(1..size, fn index ->
+      model_fixture(setup.pool, %{exposed_model_id: "synthetic-unselected-#{index}", metadata: metadata})
+    end)
   end
 
   defp install_next_request_probe!(client) do

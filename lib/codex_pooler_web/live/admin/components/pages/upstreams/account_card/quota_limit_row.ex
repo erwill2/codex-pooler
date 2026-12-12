@@ -6,8 +6,10 @@ defmodule CodexPoolerWeb.Admin.UpstreamPageComponents.AccountCard.QuotaLimitRow 
   alias CodexPoolerWeb.Admin.UpstreamPageComponents.AccountCard.QuotaObservationsDialog
 
   attr :id, :string, required: true
+  attr :account_label, :string, required: true
   attr :limit, :map, required: true
 
+  @spec quota_limit_row(map()) :: Phoenix.LiveView.Rendered.t()
   def quota_limit_row(assigns) do
     ~H"""
     <div
@@ -23,7 +25,7 @@ defmodule CodexPoolerWeb.Admin.UpstreamPageComponents.AccountCard.QuotaLimitRow 
         id={pending_description_id(@id)}
         class="sr-only"
       >
-        {measurement_pending_label(@limit)}. {measurement_pending_detail(@limit)}
+        {gettext("%{label}. %{detail}", label: measurement_pending_label(@limit), detail: measurement_pending_detail(@limit))}
       </span>
       <button
         :if={Map.get(@limit, :observations, []) != []}
@@ -40,26 +42,39 @@ defmodule CodexPoolerWeb.Admin.UpstreamPageComponents.AccountCard.QuotaLimitRow 
         aria-haspopup="dialog"
         aria-controls={"#{@id}-observations-dialog"}
         phx-click={QuotaObservationsDialog.open("#{@id}-observations-dialog")}
-      ><span class="sr-only">Show quota observations</span></button>
+      ><span class="sr-only">{gettext("Show quota observations")}</span></button>
       <div class="flex min-w-0 items-center justify-between gap-3 text-xs">
         <span data-role="upstream-limit-title" class="min-w-0 truncate font-medium text-base-content">
           {@limit.label}
         </span>
         <span class={[quota_limit_percent_class(@limit), "shrink-0"]}>{@limit.percent_label}</span>
       </div>
-      <progress
-        id={"#{@id}-progress"}
-        data-role="upstream-limit-progress"
-        data-evidence-state={quota_limit_evidence_state(@limit)}
-        data-meter-state={quota_limit_meter_state(@limit)}
-        aria-label={quota_limit_progress_label(@limit)}
-        aria-describedby={if measurement_pending?(@limit), do: pending_description_id(@id)}
-        class={quota_limit_progress_class(@limit)}
-        value={if is_nil(@limit.percent), do: nil, else: @limit.percent_value}
-        max="100"
-      >
-        {@limit.percent_label}
-      </progress>
+      <div class="relative grid">
+        <progress
+          id={"#{@id}-progress"}
+          data-role="upstream-limit-progress"
+          data-evidence-state={quota_limit_evidence_state(@limit)}
+          data-meter-state={quota_limit_meter_state(@limit)}
+          aria-label={quota_limit_progress_label(@limit)}
+          aria-describedby={if measurement_pending?(@limit), do: pending_description_id(@id)}
+          class={quota_limit_progress_class(@limit)}
+          value={if is_nil(@limit.percent), do: nil, else: @limit.percent_value}
+          max="100"
+        >
+          {@limit.percent_label}
+        </progress>
+        <span
+          :if={usage_cap_percent(@limit)}
+          id={"#{@id}-usage-cap-marker"}
+          data-role="usage-cap-marker"
+          data-cap-percent={usage_cap_percent(@limit)}
+          class="pointer-events-none absolute -inset-y-0.5 w-0.5 -translate-x-1/2 rounded-full bg-base-content"
+          style={"left: #{100 - usage_cap_percent(@limit)}%"}
+          role="img"
+          aria-label={usage_cap_label(@limit)}
+          title={usage_cap_label(@limit)}
+        ></span>
+      </div>
       <div
         :if={quota_limit_details?(@limit)}
         class="flex items-center justify-between gap-3 text-[11px] text-base-content/60"
@@ -79,6 +94,7 @@ defmodule CodexPoolerWeb.Admin.UpstreamPageComponents.AccountCard.QuotaLimitRow 
           id={"#{@id}-reset"}
           data-countdown-at={countdown_at(@limit)}
           data-countdown-state={countdown_state(@limit)}
+          data-countdown-due-label={gettext("due")}
           phx-hook={countdown_hook(@limit)}
           class="inline-flex items-baseline gap-1"
           title={@limit.reset_title}
@@ -87,7 +103,7 @@ defmodule CodexPoolerWeb.Admin.UpstreamPageComponents.AccountCard.QuotaLimitRow 
           box center shifts per engine, the baseline doesn't. Bottom-on-
           baseline puts the 12px icon ~2px high of the glyph ink center. --%>
           <.icon name="hero-clock" class="size-3 translate-y-0.5" />
-          <span data-role="relative-countdown-value">{strip_in_prefix(@limit.reset_label)}</span>
+          <span data-role="relative-countdown-value">{Map.get(@limit, :reset_countdown_label, @limit.reset_label)}</span>
         </span>
       </div>
       <%!-- After a reset the bar keeps the last verified value until a usage report confirms the new cycle. The card states
@@ -100,15 +116,16 @@ defmodule CodexPoolerWeb.Admin.UpstreamPageComponents.AccountCard.QuotaLimitRow 
     <QuotaObservationsDialog.dialog
       :if={Map.get(@limit, :observations, []) != []}
       id={"#{@id}-observations-dialog"}
+      account_label={@account_label}
       limit={@limit}
     />
     """
   end
 
-  # The clock icon already says "time until"; the label's "in " prefix is
-  # redundant next to it.
-  defp strip_in_prefix("in " <> rest), do: rest
-  defp strip_in_prefix(label), do: label
+  defp usage_cap_percent(%{usage_cap_percent: cap}) when is_integer(cap) and cap in 1..99, do: cap
+  defp usage_cap_percent(_limit), do: nil
+
+  defp usage_cap_label(limit), do: gettext("Usage cap: %{percent}%", percent: usage_cap_percent(limit))
 
   defp countdown_at(%{reset_semantics: :anchored, reset_at: %DateTime{} = reset_at}),
     do: DateTime.to_iso8601(reset_at)
@@ -202,13 +219,13 @@ defmodule CodexPoolerWeb.Admin.UpstreamPageComponents.AccountCard.QuotaLimitRow 
   defp quota_limit_progress_label(limit) do
     cond do
       measurement_pending?(limit) ->
-        "#{limit.label} remaining #{limit.percent_label}; #{measurement_pending_detail(limit)}"
+        gettext("%{label} remaining %{percent}; %{detail}", label: limit.label, percent: limit.percent_label, detail: measurement_pending_detail(limit))
 
       Map.get(limit, :key) in [:primary_5h, :primary_30d, :weekly] ->
-        "#{limit.label} included Codex quota remaining #{limit.percent_label}"
+        gettext("%{label} included Codex quota remaining %{percent}", label: limit.label, percent: limit.percent_label)
 
       true ->
-        "#{limit.label} remaining #{limit.percent_label}"
+        gettext("%{label} remaining %{percent}", label: limit.label, percent: limit.percent_label)
     end
   end
 
@@ -244,9 +261,9 @@ defmodule CodexPoolerWeb.Admin.UpstreamPageComponents.AccountCard.QuotaLimitRow 
 
   defp quota_observations_trigger_label(limit) do
     if measurement_pending?(limit) do
-      "Show #{limit.label} quota observations; #{limit.percent_label} remaining; #{measurement_pending_detail(limit)}"
+      gettext("Show %{label} quota observations; %{percent} remaining; %{detail}", label: limit.label, percent: limit.percent_label, detail: measurement_pending_detail(limit))
     else
-      "Show #{limit.label} quota observations"
+      gettext("Show %{label} quota observations", label: limit.label)
     end
   end
 end

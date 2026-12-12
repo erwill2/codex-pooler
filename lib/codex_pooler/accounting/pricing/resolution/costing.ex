@@ -3,18 +3,30 @@ defmodule CodexPooler.Accounting.PricingResolution.Costing do
   Pricing reservation estimates, token estimates, and cost calculations.
   """
 
+  alias CodexPooler.Accounting.PricingResolution.InputEstimate
   alias CodexPooler.Catalog.PricingSnapshot
 
-  @reservation_strategy "json_bytes_div_4_ceil"
-  @default_price_bucket "default"
-  @long_context_price_bucket "long_context"
-  @long_context_input_token_threshold 272_000
   @default_output_reservation_tokens 512
   @opaque_context_output_reservation_tokens 2_048
 
-  @spec reservation_estimate(map(), struct() | nil, term(), map() | nil) :: {:ok, map()}
-  def reservation_estimate(payload, snapshot, policy, precomputed \\ nil) do
-    input_tokens = precomputed_input_tokens(precomputed) || estimate_input_tokens(payload)
+  # Request-log facts store rounded bigint micros. Ledger amounts round to nine
+  # decimal places first. At max_bigint + 0.4999999995 these two rounds
+  # carry into max_bigint + 1. Compare before quantizing a possibly large value.
+  @first_unsupported_micros Decimal.new("9223372036854775807.4999999995")
+
+  @spec projectable_micros?(Decimal.t() | nil) :: boolean()
+  def projectable_micros?(nil), do: true
+  def projectable_micros?(%Decimal{} = amount), do: Decimal.lt?(amount, @first_unsupported_micros)
+
+  @spec reservation_estimate(map(), struct() | nil, term(), map() | nil, InputEstimate.context()) :: {:ok, map()}
+  def reservation_estimate(payload, snapshot, policy, precomputed \\ nil, context \\ %{}) do
+    input =
+      case precomputed do
+        %{input_tokens: tokens} when is_integer(tokens) -> InputEstimate.precomputed(precomputed)
+        _ -> input_estimate(payload, context)
+      end
+
+    input_tokens = input.input_tokens
 
     output_tokens =
       precomputed_output_tokens(precomputed) || output_reservation_tokens(payload, snapshot, nil)
@@ -36,14 +48,23 @@ defmodule CodexPooler.Accounting.PricingResolution.Costing do
            output_tokens: output_tokens,
            reasoning_tokens: 0
          }),
-       strategy: @reservation_strategy
-     }}
+       strategy: input.strategy
+     }
+     |> Map.merge(Map.take(input, [:image_estimate]))}
   end
 
   @spec cost_micros(struct() | nil, map()) :: Decimal.t() | nil
   def cost_micros(nil, _usage), do: nil
 
-  def cost_micros(%PricingSnapshot{} = snapshot, usage) do
+  def cost_micros(%PricingSnapshot{cached_input_token_micros: nil} = snapshot, usage) do
+    if min(usage_value(usage, :cached_input_tokens), usage_value(usage, :input_tokens)) > 0,
+      do: nil,
+      else: priced_cost_micros(snapshot, usage)
+  end
+
+  def cost_micros(%PricingSnapshot{} = snapshot, usage), do: priced_cost_micros(snapshot, usage)
+
+  defp priced_cost_micros(snapshot, usage) do
     input_tokens = usage_value(usage, :input_tokens)
     cached_input_tokens = usage_value(usage, :cached_input_tokens)
     cache_write_tokens = reported_usage_value(usage, :cache_write_tokens)
@@ -68,12 +89,6 @@ defmodule CodexPooler.Accounting.PricingResolution.Costing do
     )
     |> Decimal.add(
       Decimal.mult(
-        Decimal.new(billable_cache_write),
-        snapshot.cache_write_token_micros || Decimal.new(0)
-      )
-    )
-    |> Decimal.add(
-      Decimal.mult(
         Decimal.new(billable_standard_output),
         snapshot.output_token_micros || Decimal.new(0)
       )
@@ -85,27 +100,34 @@ defmodule CodexPooler.Accounting.PricingResolution.Costing do
       )
     )
     |> Decimal.add(snapshot.request_base_micros || Decimal.new(0))
+    |> add_cache_write_cost(billable_cache_write, snapshot.cache_write_token_micros)
   end
 
-  @spec price_bucket(map()) :: String.t()
-  def price_bucket(payload) when is_map(payload) do
-    payload
-    |> estimate_input_tokens()
-    |> price_bucket_for_input_tokens()
+  defp add_cache_write_cost(amount, 0, _rate), do: amount
+  defp add_cache_write_cost(amount, _tokens, nil), do: amount
+
+  defp add_cache_write_cost(amount, tokens, rate) do
+    component = cache_write_cost(tokens, rate)
+    context = Decimal.Context.get()
+    # Other rates have nine fractional places. A reportable sum has at most
+    # 19 whole digits, but the cache-write rate keeps its entire stored scale.
+    precision = max(context.precision, 19 + max(9, Decimal.scale(component)))
+
+    Decimal.Context.with(%{context | precision: precision, emax: :infinity, emin: :infinity}, fn ->
+      Decimal.add(amount, component)
+    end)
   end
 
-  @spec price_bucket_for_input_tokens(term()) :: String.t()
-  def price_bucket_for_input_tokens(input_tokens)
-      when input_tokens > @long_context_input_token_threshold,
-      do: @long_context_price_bucket
-
-  def price_bucket_for_input_tokens(_input_tokens), do: @default_price_bucket
-
-  defp estimate_input_tokens(payload) do
-    payload
-    |> prompt_payload()
-    |> estimate_tokens()
+  @spec cache_write_cost(non_neg_integer(), Decimal.t()) :: Decimal.t()
+  def cache_write_cost(tokens, %Decimal{sign: sign, coef: coefficient, exp: exponent}) do
+    Decimal.new(sign, tokens * coefficient, exponent)
   end
+
+  @spec input_estimate(map(), InputEstimate.context()) :: InputEstimate.t()
+  def input_estimate(payload, context \\ %{}), do: InputEstimate.estimate(payload, context)
+
+  @spec estimate_input_tokens(map(), InputEstimate.context()) :: non_neg_integer()
+  def estimate_input_tokens(payload, context \\ %{}), do: input_estimate(payload, context).input_tokens
 
   defp output_reservation_tokens(payload, _snapshot, policy) do
     payload_cap =
@@ -117,11 +139,6 @@ defmodule CodexPooler.Accounting.PricingResolution.Costing do
     |> Enum.reject(&is_nil/1)
     |> Enum.max()
   end
-
-  defp precomputed_input_tokens(%{input_tokens: input_tokens}) when is_integer(input_tokens),
-    do: input_tokens
-
-  defp precomputed_input_tokens(_precomputed), do: nil
 
   defp precomputed_output_tokens(%{output_tokens: output_tokens}) when is_integer(output_tokens),
     do: output_tokens
@@ -197,30 +214,6 @@ defmodule CodexPooler.Accounting.PricingResolution.Costing do
       end
     end)
   end
-
-  defp prompt_payload(payload) do
-    Map.drop(payload, [
-      "model",
-      :model,
-      "stream",
-      :stream,
-      "max_tokens",
-      :max_tokens,
-      "max_output_tokens",
-      :max_output_tokens
-    ])
-  end
-
-  defp estimate_tokens(payload) when map_size(payload) == 0, do: 0
-
-  defp estimate_tokens(payload) do
-    payload
-    |> CodexPooler.JSON.encode!()
-    |> byte_size()
-    |> then(&ceil_div(&1, 4))
-  end
-
-  defp ceil_div(value, divisor), do: div(value + divisor - 1, divisor)
 
   defp get_int(map, keys),
     do: keys |> Enum.find_value(fn key -> Map.get(map, key) end) |> int_value()

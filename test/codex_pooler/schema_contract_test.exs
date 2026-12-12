@@ -540,10 +540,13 @@ defmodule CodexPooler.SchemaContractTest do
     assert column_type("pricing_snapshots", "input_token_micros") == "numeric(30,9)"
     assert column_type("pricing_snapshots", "request_base_micros") == "numeric(30,9)"
     assert column_type("ledger_entries", "estimated_cost_micros") == "numeric(30,9)"
-    assert column_type("daily_rollups", "settled_cost_micros") == "numeric(30,9)"
-    assert column_type("daily_rollups", "rounded_settled_cost_micros") == "numeric(30,0)"
-    assert column_type("hourly_model_usage_rollups", "estimated_cost_micros") == "numeric(30,9)"
-    assert column_type("hourly_model_usage_rollups", "settled_cost_micros") == "numeric(30,9)"
+    assert column_type("daily_rollups", "estimated_cost_micros") == "numeric(47,9)"
+    assert column_type("daily_rollups", "settled_cost_micros") == "numeric(47,9)"
+    assert column_type("daily_rollups", "rounded_settled_cost_micros") == "numeric(38,0)"
+    assert column_type("hourly_model_usage_rollups", "estimated_cost_micros") == "numeric(47,9)"
+    assert column_type("hourly_model_usage_rollups", "settled_cost_micros") == "numeric(47,9)"
+    assert column_type("api_key_usage_buckets", "effective_cost_micros") == "numeric(47,9)"
+    assert column_type("api_key_usage_buckets", "known_cost_micros") == "numeric(47,9)"
     assert column_type("account_quota_windows", "used_percent") == "numeric(6,3)"
 
     assert column_type("ledger_entries", "input_tokens") == "bigint"
@@ -643,7 +646,7 @@ defmodule CodexPooler.SchemaContractTest do
     assert fk_action("alert_incident_targets_rule_id_fkey") == {"c", "a"}
     assert fk_action("alert_incident_targets_pool_id_fkey") == {"c", "a"}
     assert fk_action("alert_delivery_attempts_incident_id_fkey") == {"c", "a"}
-    assert fk_action("alert_delivery_attempts_channel_id_fkey") == {"c", "a"}
+    assert fk_action("alert_delivery_attempts_channel_id_fkey") == {"n", "a"}
     assert fk_action("upstream_oauth_flows_pool_id_fkey") == {"c", "a"}
     assert fk_action("upstream_oauth_flows_upstream_identity_id_fkey") == {"n", "a"}
     assert fk_action("upstream_oauth_flows_requested_by_user_id_fkey") == {"a", "a"}
@@ -797,6 +800,10 @@ defmodule CodexPooler.SchemaContractTest do
     assert Map.take(attempt_columns, [
              "incident_id",
              "channel_id",
+             "channel_created_by_user_id",
+             "channel_display_name",
+             "channel_type",
+             "channel_deleted_at",
              "attempt_number",
              "max_attempts",
              "status",
@@ -808,7 +815,11 @@ defmodule CodexPooler.SchemaContractTest do
              "failure_metadata"
            ]) == %{
              "incident_id" => {"uuid", "NO"},
-             "channel_id" => {"uuid", "NO"},
+             "channel_id" => {"uuid", "YES"},
+             "channel_created_by_user_id" => {"uuid", "YES"},
+             "channel_display_name" => {"text", "YES"},
+             "channel_type" => {"text", "YES"},
+             "channel_deleted_at" => {"timestamp without time zone", "YES"},
              "attempt_number" => {"integer", "NO"},
              "max_attempts" => {"integer", "NO"},
              "status" => {"text", "NO"},
@@ -1163,7 +1174,11 @@ defmodule CodexPooler.SchemaContractTest do
   test "pool routing settings retain inert legacy column and its default" do
     columns = table_columns("pool_routing_settings")
 
-    assert columns["prompt_cache_affinity_enabled"] == {"boolean", "NO"}
+    for {field, default} <- [{"sticky_websocket_sessions", "true"}, {"sticky_http_sessions", "false"}, {"prompt_cache_affinity_enabled", "true"}] do
+      assert columns[field] == {"boolean", "NO"}
+      assert [[^default]] = Repo.query!("SELECT column_default FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'pool_routing_settings' AND column_name = $1", [field]).rows
+    end
+
     assert columns["request_compression_enabled"] == {"boolean", "NO"}
 
     assert [["true"]] =
@@ -1547,8 +1562,9 @@ defmodule CodexPooler.SchemaContractTest do
 
     assert UpstreamIdentity.__schema__(:type, :account_email) == :string
 
-    assert RoutingSettings.__schema__(:type, :prompt_cache_affinity_enabled) ==
-             :boolean
+    for field <- ~w(sticky_websocket_sessions sticky_http_sessions prompt_cache_affinity_enabled)a do
+      refute field in RoutingSettings.__schema__(:fields)
+    end
 
     refute :request_compression_enabled in RoutingSettings.__schema__(:fields)
 

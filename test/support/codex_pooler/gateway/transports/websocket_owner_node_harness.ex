@@ -4,6 +4,7 @@ defmodule CodexPooler.Gateway.Transports.WebsocketOwnerNodeHarness do
   alias CodexPooler.Gateway.OperationalSettings
   alias CodexPooler.Gateway.Persistence.SessionContinuity
   alias CodexPooler.Gateway.Runtime.Finalization.Interruption
+  alias CodexPooler.Gateway.Transports.Websocket.ActivityRegistry
   alias CodexPooler.Gateway.Transports.Websocket.UpstreamWebsocketSession.TerminalDiscriminator
   alias CodexPooler.Gateway.Transports.Websocket.WebsocketOwnerSession
 
@@ -167,6 +168,15 @@ defmodule CodexPooler.Gateway.Transports.WebsocketOwnerNodeHarness do
     }
   end
 
+  @spec set_upstream_connection_age(pid(), non_neg_integer()) :: :ok
+  def set_upstream_connection_age(upstream_pid, age_ms) do
+    :sys.replace_state(upstream_pid, fn state ->
+      %{state | connection_started_at_monotonic_ms: System.monotonic_time(:millisecond) - age_ms}
+    end)
+
+    :ok
+  end
+
   def stop_owner(codex_session_id, timeout_ms)
       when is_binary(codex_session_id) and is_integer(timeout_ms) and timeout_ms > 0 do
     case WebsocketOwnerSession.lookup(codex_session_id) do
@@ -209,6 +219,8 @@ defmodule CodexPooler.Gateway.Transports.WebsocketOwnerNodeHarness do
 
         {:ok, _task_supervisor} =
           Task.Supervisor.start_link(name: CodexPooler.Gateway.Transports.Websocket.WebsocketOwnerSession.TaskSupervisor)
+
+        {:ok, _activities} = ActivityRegistry.start_link([])
 
         {:ok, _abandoned_submissions} =
           Registry.start_link(keys: :unique, name: CodexPooler.Gateway.Transports.Websocket.AbandonedSubmissions.Registry)

@@ -183,9 +183,9 @@ defmodule CodexPooler.Accounting.UpstreamUsageReadModelTest do
   end
 
   test "representative usage recognizes workspace and consumer plan SKUs without substring matching" do
-    workspace_plans = ~w(team business ent26 enterprise enterprise_cbp_automation enterprise_cbp_usage_based self_serve_business_prolite self_serve_business_usage_based edu edu_plus edu_pro hc education)
+    workspace_plans = ~w(team business ent26 enterprise enterprise_cbp_automation enterprise_cbp_usage_based self_serve_business_prolite self_serve_business_usage_based edu edu_plus edu_pro hc education sci sci_plus)
 
-    pairs = Enum.map(workspace_plans, &{&1, "promax"}) ++ Enum.map(~w(pro prolite promax), &{&1, "plus"}) ++ [{"plus", "go"}, {"go", "unknown"}, {"free", "enterprise_preview_unknown"}]
+    pairs = Enum.map(workspace_plans, &{&1, "promax"}) ++ Enum.map(~w(pro prolite promax), &{&1, "plus"}) ++ [{"plus", "go"}, {"go", "unknown"}, {"free", "enterprise_preview_unknown"}, {"free", "sci_preview_unknown"}, {"free", "sci_plus_preview_unknown"}]
 
     for {preferred, other} <- pairs do
       pool = pool_fixture()
@@ -255,6 +255,30 @@ defmodule CodexPooler.Accounting.UpstreamUsageReadModelTest do
       assert {:error, %{code: :no_upstream_usage}} =
                Accounting.build_codex_usage_for_upstream_identity(identity, as_of: as_of)
     end
+  end
+
+  test "public usage speaks for an uncapped account, and for a capped one only when every account is capped" do
+    pool = pool_fixture()
+    %{identity: capped} = upstream_assignment_fixture(pool, %{plan_label: "pro", plan_family: "pro"})
+    %{identity: open} = upstream_assignment_fixture(pool, %{plan_label: "plus", plan_family: "plus"})
+    put_weekly_quota(capped, "85")
+    put_weekly_quota(open, "95")
+    capped |> Ecto.Changeset.change(usage_cap_percent: 80) |> CodexPooler.Repo.update!()
+
+    assert {:ok, %{plan_type: "plus", rate_limit: %{secondary_window: %{used_percent: 95}}}} = Accounting.build_codex_usage_for_pool(pool)
+
+    open |> Ecto.Changeset.change(usage_cap_percent: 90) |> CodexPooler.Repo.update!()
+    assert {:ok, %{plan_type: "pro"}} = Accounting.build_codex_usage_for_pool(pool)
+  end
+
+  defp put_weekly_quota(identity, used_percent) do
+    now = DateTime.utc_now()
+
+    assert {:ok, _windows} =
+             QuotaWindows.upsert_quota_windows(identity, [
+               %{window_kind: "primary", window_minutes: 300, used_percent: Decimal.new("5"), reset_at: DateTime.add(now, 300, :second), source: "test", freshness_state: "fresh"},
+               %{quota_key: "account", quota_scope: "account", quota_family: "account", window_kind: "secondary", window_minutes: 10_080, used_percent: Decimal.new(used_percent), reset_at: DateTime.add(now, 3, :day), source: "test", freshness_state: "fresh"}
+             ])
   end
 
   defp put_fresh_account_quota(identity) do

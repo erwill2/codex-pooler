@@ -289,9 +289,27 @@ defmodule CodexPooler.Gateway.Routing.CandidateEligibility.Quota do
         {:error, Enum.reverse(exclusions), Enum.reverse(refreshable_candidates)}
 
       candidates ->
-        {:ok, candidates, quota_decision(candidates, assessments)}
+        {:ok, candidates, quota_decision(candidates, assessments) |> Map.put(:route_filter_exclusions, diagnostic_exclusions(exclusions, assessments, band))}
     end
   end
+
+  # Carry the decision that actually excluded each candidate to route filtering.
+  # The atom-keyed handoff is removed there before quota metadata is persisted.
+  defp diagnostic_exclusions(exclusions, assessments, band) do
+    Map.new(exclusions, fn exclusion ->
+      codes = diagnostic_reason_codes(exclusion.reasons, band)
+
+      assessment = Map.fetch!(assessments, exclusion.pool_upstream_assignment_id)
+      detail = %{reason: if(band == :non_credit, do: "non_credit_band_excluded", else: "quota_unavailable"), reason_codes: codes}
+
+      {exclusion.pool_upstream_assignment_id, Map.merge(detail, Map.take(assessment, [:observed_capacity_reason_codes]))}
+    end)
+  end
+
+  defp diagnostic_reason_codes(_reasons, :non_credit), do: []
+
+  defp diagnostic_reason_codes(reasons, :all),
+    do: Enum.flat_map(reasons, fn reason -> Map.get(reason, "reason_codes", []) ++ Map.get(reason, "provider_credits_reason_codes", []) end)
 
   defp routing_quota_eligibility(identity, %Model{} = model, route_state, request_options \\ nil, band \\ :all, assignment \\ nil) do
     snapshot =
@@ -433,32 +451,14 @@ defmodule CodexPooler.Gateway.Routing.CandidateEligibility.Quota do
     reasons = Enum.flat_map(exclusions, &Map.get(&1, :reasons, []))
 
     if Enum.any?(reasons, &quota_exhaustion_reason?/1) do
-      count = length(exclusions)
-
-      message =
-        if count == 1 do
-          "upstream account in pool is quota exhausted (0 of 1 account available until reset)"
-        else
-          "all upstream accounts in pool are quota exhausted (0 of #{count} accounts available until reset)"
-        end
-
       %{
         code: "quota_exhausted",
-        message: message
+        message: "upstream quota is exhausted until its reset time"
       }
     else
-      count = length(exclusions)
-
-      message =
-        if count > 0 do
-          "no upstream account in pool has usable reset-bearing quota evidence for this model (0 of #{count} accounts available)"
-        else
-          "no upstream account has fresh reset-bearing quota evidence for this model"
-        end
-
       %{
         code: "quota_evidence_unavailable",
-        message: message
+        message: "no upstream account has fresh reset-bearing quota evidence for this model"
       }
     end
   end
@@ -520,7 +520,9 @@ defmodule CodexPooler.Gateway.Routing.CandidateEligibility.Quota do
     Map.merge(decision, %{"capacity_basis" => Atom.to_string(first.capacity_basis), "routing_state" => Atom.to_string(first.routing_state), "candidate_capacity" => per_assignment})
   end
 
-  defp sanitize_quota_exclusion(%{} = exclusion) do
+  @doc false
+  @spec sanitize_quota_exclusion(map()) :: map()
+  def sanitize_quota_exclusion(%{} = exclusion) do
     exclusion
     |> Map.take([
       :code,
@@ -537,7 +539,10 @@ defmodule CodexPooler.Gateway.Routing.CandidateEligibility.Quota do
       :source_precision,
       :freshness_state,
       :reset_at,
-      :hint_reset_at
+      :hint_reset_at,
+      :retained_refusal_code,
+      :retained_refusal_observed_at,
+      :retained_refusal_reset_at
     ])
     |> Map.new(fn {key, value} -> {to_string(key), value} end)
   end

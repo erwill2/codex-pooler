@@ -1,11 +1,12 @@
 defmodule CodexPooler.Gateway.Transports.Streaming.StreamProtocol.PublicResponses do
   @moduledoc false
 
-  alias CodexPooler.Gateway.OpenAICompatibility.{PublicResponse, Responses}
+  alias CodexPooler.Gateway.OpenAICompatibility.{DeploymentPolicyDenial, PublicResponse, Responses}
   alias CodexPooler.Gateway.Runtime.Finalization.ProviderUsageLimit
   alias CodexPooler.Gateway.Runtime.Streaming.BufferTelemetry
   alias CodexPooler.Gateway.Transports.NativeCodexResponseControl
   alias CodexPooler.Gateway.Transports.Streaming.StreamProtocol
+  alias CodexPooler.Gateway.Transports.Streaming.StreamProtocol.ErrorCodes
   alias CodexPooler.Gateway.Transports.Streaming.StreamProtocol.PublicResponsesSequence
   alias CodexPooler.Gateway.Transports.Streaming.StreamProtocol.PublicResponsesTerminalOutput
   alias CodexPooler.Gateway.Transports.Streaming.StreamProtocol.PublicResponsesToolCompletion
@@ -30,7 +31,9 @@ defmodule CodexPooler.Gateway.Transports.Streaming.StreamProtocol.PublicResponse
           required(:relay_bytes) => non_neg_integer(),
           required(:passthrough_seen) => boolean()
         }
+  @type sse_source :: :http | :websocket_bridge
   @type state :: %{
+          required(:source) => sse_source(),
           required(:buffer) => binary(),
           required(:sse_block_state) => StreamProtocol.sse_block_state(),
           required(:buffer_candidate?) => boolean(),
@@ -39,7 +42,7 @@ defmodule CodexPooler.Gateway.Transports.Streaming.StreamProtocol.PublicResponse
           required(:items_relayed?) => boolean(),
           required(:terminal_kind) => atom() | nil,
           required(:terminal_failure) => StreamProtocol.terminal_failure() | nil,
-          required(:custom_tool_namespaces) => map(),
+          required(:tool_namespaces) => map(),
           required(:sequence) => PublicResponsesSequence.state(),
           required(:tool_completion) => PublicResponsesToolCompletion.state(),
           required(:terminal_output) => PublicResponsesTerminalOutput.state(),
@@ -54,9 +57,12 @@ defmodule CodexPooler.Gateway.Transports.Streaming.StreamProtocol.PublicResponse
 
   @websocket_retry_error_codes ~w(websocket_connection_limit_reached previous_response_not_found)
 
+  @spec new_state() :: state()
   @spec new_state(map()) :: state()
-  def new_state(custom_tool_namespaces \\ %{}) when is_map(custom_tool_namespaces) do
+  @spec new_state(map(), sse_source()) :: state()
+  def new_state(tool_namespaces \\ %{}, source \\ :http) when is_map(tool_namespaces) and source in [:http, :websocket_bridge] do
     %{
+      source: source,
       buffer: "",
       sse_block_state: StreamProtocol.new_sse_block_state(),
       buffer_candidate?: false,
@@ -65,7 +71,7 @@ defmodule CodexPooler.Gateway.Transports.Streaming.StreamProtocol.PublicResponse
       items_relayed?: false,
       terminal_kind: nil,
       terminal_failure: nil,
-      custom_tool_namespaces: custom_tool_namespaces,
+      tool_namespaces: tool_namespaces,
       sequence: PublicResponsesSequence.new_state(),
       tool_completion: PublicResponsesToolCompletion.new_state(),
       terminal_output: PublicResponsesTerminalOutput.new_state(),
@@ -138,7 +144,7 @@ defmodule CodexPooler.Gateway.Transports.Streaming.StreamProtocol.PublicResponse
 
   @spec normalize_owner_json_message(binary(), map()) :: {binary(), map()}
   def normalize_owner_json_message(data, %{} = decoded) when is_binary(data) do
-    if provider_rejection_frame?(decoded) or provider_usage_limit_frame?(decoded),
+    if provider_rejection_frame?(decoded) or provider_usage_limit_frame?(decoded) or DeploymentPolicyDenial.frame?(decoded),
       do: {data, decoded},
       else: normalize_json_message(data, decoded)
   end
@@ -429,7 +435,7 @@ defmodule CodexPooler.Gateway.Transports.Streaming.StreamProtocol.PublicResponse
     decoded =
       decoded
       |> drop_provider_event_headers()
-      |> Responses.restore_custom_tool_call_namespaces(state.custom_tool_namespaces)
+      |> Responses.restore_tool_call_namespaces(state.tool_namespaces)
 
     source_type = effective_source_public_type(event_type, decoded)
     source_terminal_outcome = source_terminal_outcome(source_type, decoded)
@@ -566,7 +572,8 @@ defmodule CodexPooler.Gateway.Transports.Streaming.StreamProtocol.PublicResponse
   defp emit_public_terminal_block(type, decoded, source_terminal_outcome, state) do
     {prefix, state} = terminal_prefix(type, decoded, state)
     decoded = PublicResponsesTerminalOutput.fill(type, decoded, state.terminal_output)
-    {terminal, state, emitted?} = emit_public_sse(type, decoded, state)
+    wire = project_sse_terminal(type, decoded, state.source)
+    {terminal, state, emitted?} = emit_public_sse(type, wire, state)
 
     state =
       if emitted?,
@@ -575,6 +582,21 @@ defmodule CodexPooler.Gateway.Transports.Streaming.StreamProtocol.PublicResponse
 
     {[prefix, terminal], state}
   end
+
+  # Reconnecting an expired upstream socket can serve the next request. Expose
+  # a transient error to HTTP clients while keeping the original terminal for
+  # accounting and leaving native websocket recovery codes intact.
+  defp project_sse_terminal("response.failed", %{"response" => %{} = response} = event, :websocket_bridge) do
+    response = Map.replace_lazy(response, "error", &project_expired_websocket_error/1)
+    event |> Map.put("response", response) |> Map.replace_lazy("error", &project_expired_websocket_error/1)
+  end
+
+  defp project_sse_terminal(_type, event, _source), do: event
+
+  defp project_expired_websocket_error(%{"code" => "websocket_connection_limit_reached"} = error),
+    do: %{error | "code" => "server_error"}
+
+  defp project_expired_websocket_error(error), do: error
 
   # A terminal that closes a response the upstream never opened is preceded by
   # the grammar the Responses stream contract requires, so SDK stream helpers
@@ -782,7 +804,7 @@ defmodule CodexPooler.Gateway.Transports.Streaming.StreamProtocol.PublicResponse
         _value -> %{}
       end
 
-    status = wrapped_throttle_status(decoded)
+    status = wrapped_error_status(decoded)
 
     event = %{
       "type" => "response.failed",
@@ -798,8 +820,14 @@ defmodule CodexPooler.Gateway.Transports.Streaming.StreamProtocol.PublicResponse
     maybe_put_failed_top_level_error(event, decoded, status)
   end
 
+  def normalize_terminal_errors("error", %{} = decoded) do
+    if DeploymentPolicyDenial.frame?(Map.put(decoded, "type", "error")),
+      do: decoded |> Map.take(["sequence_number"]) |> Map.merge(%{"type" => "error", "status" => 403, "error" => DeploymentPolicyDenial.error()}),
+      else: decoded |> normalize_top_level_error() |> normalize_response_error()
+  end
+
   def normalize_terminal_errors(type, %{} = decoded)
-      when type in ["response.completed", "response.incomplete", "error"] do
+      when type in ["response.completed", "response.incomplete"] do
     decoded
     |> normalize_top_level_error()
     |> normalize_response_error()
@@ -856,7 +884,10 @@ defmodule CodexPooler.Gateway.Transports.Streaming.StreamProtocol.PublicResponse
 
     if public_types_agree?(event_type, clean_string(Map.get(decoded, "type"))) do
       {_change, decoded} = suppress_incomplete_provider_error_types(decoded)
-      normalize_terminal_errors(event_type || clean_string(Map.get(decoded, "type")), decoded)
+
+      if DeploymentPolicyDenial.frame?(Map.put(decoded, "type", event_type || clean_string(Map.get(decoded, "type")))),
+        do: decoded,
+        else: normalize_terminal_errors(event_type || clean_string(Map.get(decoded, "type")), decoded)
     else
       decoded
     end
@@ -870,12 +901,32 @@ defmodule CodexPooler.Gateway.Transports.Streaming.StreamProtocol.PublicResponse
       end
 
     classification =
-      %{"type" => "response.failed", "response" => %{}}
+      decoded
+      |> Map.take(["status", "status_code"])
+      |> Map.merge(%{"type" => "response.failed", "response" => %{}})
       |> maybe_put_source_top_level_error(Map.get(decoded, "error"))
       |> maybe_put_source_nested_error(nested_error)
 
-    StreamProtocol.terminal_outcome("response.failed", classification)
+    case StreamProtocol.terminal_outcome("response.failed", classification) do
+      {:ok, %{failure: failure} = outcome} ->
+        failure = if ErrorCodes.request_local_terminal?("response.failed", decoded), do: Map.put(failure, :request_local_terminal?, true), else: Map.delete(failure, :request_local_terminal?)
+        {:ok, %{outcome | failure: failure}}
+
+      outcome ->
+        outcome
+    end
   end
+
+  defp source_terminal_outcome("error", %{} = decoded) do
+    if DeploymentPolicyDenial.frame?(Map.put(decoded, "type", "error")) do
+      generic = decoded |> normalize_top_level_error() |> normalize_response_error()
+      StreamProtocol.terminal_outcome("error", generic)
+    else
+      {:request_local_terminal, ErrorCodes.request_local_terminal?("error", decoded)}
+    end
+  end
+
+  defp source_terminal_outcome("response.incomplete", _decoded), do: {:request_local_terminal, false}
 
   defp source_terminal_outcome(_event_type, _decoded), do: nil
 
@@ -932,11 +983,14 @@ defmodule CodexPooler.Gateway.Transports.Streaming.StreamProtocol.PublicResponse
   # row 254-82; HTTP since row 254-72). The masked frame drops the status, and
   # the public websocket normalizes the owner's frame a second time, so a
   # redacted throttle error keeps its type there (`PublicResponse.redacted_throttle_error?/1`).
-  defp wrapped_throttle_status(decoded) do
-    if Map.get(decoded, "status", Map.get(decoded, "status_code")) == 429, do: 429
+  defp wrapped_error_status(decoded), do: Map.get(decoded, "status", Map.get(decoded, "status_code"))
+
+  defp normalize_terminal_error(error, status) when is_map(error) and is_integer(status) do
+    opts = [status: status, deployment_policy_denial?: true]
+    public_status = if status == 429, do: 429, else: PublicResponse.terminal_error_status(error, opts)
+    PublicResponse.normalize_error(error, Keyword.put(opts, :status, public_status))
   end
 
-  defp normalize_terminal_error(error, 429) when is_map(error), do: PublicResponse.normalize_error(error, status: 429)
   defp normalize_terminal_error(error, _status), do: normalize_terminal_error(error)
 
   defp normalize_terminal_error(%{} = error) do
@@ -1194,6 +1248,8 @@ defmodule CodexPooler.Gateway.Transports.Streaming.StreamProtocol.PublicResponse
   end
 
   defp record_terminal(state, type, decoded, source_terminal_outcome) do
+    source_terminal_outcome = resolve_source_terminal_outcome(source_terminal_outcome, type, decoded)
+
     case source_terminal_outcome || StreamProtocol.terminal_outcome(type, decoded) do
       {:ok, %{kind: kind} = outcome} ->
         state
@@ -1205,6 +1261,19 @@ defmodule CodexPooler.Gateway.Transports.Streaming.StreamProtocol.PublicResponse
         state
     end
   end
+
+  defp resolve_source_terminal_outcome({:request_local_terminal, confirmed?}, type, decoded) do
+    case StreamProtocol.terminal_outcome(type, decoded) do
+      {:ok, %{failure: failure} = outcome} ->
+        failure = if confirmed?, do: Map.put(failure, :request_local_terminal?, true), else: Map.delete(failure, :request_local_terminal?)
+        {:ok, %{outcome | failure: failure}}
+
+      outcome ->
+        outcome
+    end
+  end
+
+  defp resolve_source_terminal_outcome(outcome, _type, _decoded), do: outcome
 
   defp maybe_put_terminal_failure(state, %{kind: :failed, failure: %{} = failure}) do
     Map.put(state, :terminal_failure, failure)

@@ -5,7 +5,7 @@ defmodule CodexPoolerWeb.Admin.RequestLogsBoundedCountLiveTest do
   import CodexPooler.PoolerFixtures
 
   alias CodexPooler.Repo
-  alias CodexPoolerWeb.Admin.SharedLogPagination, as: LogPagination
+  alias CodexPoolerWeb.Admin.LogPagination
 
   @detection_timeout_ms 15_000
 

@@ -7,6 +7,7 @@ defmodule CodexPooler.Gateway.Denials do
   alias CodexPooler.Catalog.Model
   alias CodexPooler.Gateway.Contracts
   alias CodexPooler.Gateway.Payloads.RequestOptions
+  alias CodexPooler.Gateway.Payloads.RequestOptions.Routing
   alias CodexPooler.Gateway.Routing.SessionContinuity
 
   @known_reasoning_efforts ~w(none minimal low medium high xhigh max ultra persistent)
@@ -27,6 +28,22 @@ defmodule CodexPooler.Gateway.Denials do
             payload: map(),
             opts: RequestOptions.t()
           }
+  end
+
+  @spec record_native_websocket_size_recovery(Context.t(), pos_integer()) ::
+          {:ok, :native_websocket_size_recovery} | {:error, :missing_window | :invalid_recovery | :storage_unavailable}
+  def record_native_websocket_size_recovery(%Context{} = context, message_bytes) do
+    with {:ok, digest} <- CodexPooler.Gateway.NativeWebsocketSizeRecovery.window_digest(context.opts),
+         marker when not is_nil(marker) <- CodexPooler.Accounting.NativeWebsocketSizeRecovery.marker(digest, message_bytes) do
+      attrs =
+        request_attrs(context.auth, context.model, context.endpoint, context.payload, context.opts, {413, "native_websocket_message_too_large"}, %{"native_websocket_size_recovery" => marker})
+        |> Map.put(:correlation_id, Ecto.UUID.generate())
+
+      Accounting.confirm_native_websocket_size_recovery(context.auth, context.model, attrs)
+    else
+      :error -> {:error, :missing_window}
+      nil -> {:error, :invalid_recovery}
+    end
   end
 
   @spec log_policy(Context.t()) :: {:error, map()}
@@ -141,6 +158,7 @@ defmodule CodexPooler.Gateway.Denials do
         |> update_in([:request_metadata], fn metadata ->
           metadata
           |> SessionContinuity.put_session_metadata(request_options)
+          |> put_saved_reset_recovery_metadata(reason, request_options.routing)
           |> maybe_put_metadata("candidate_exclusions", Map.get(reason, :candidate_exclusions))
           |> maybe_put_metadata(
             "canonical_partition",
@@ -253,6 +271,14 @@ defmodule CodexPooler.Gateway.Denials do
     |> Enum.reject(fn {_key, value} -> is_nil(value) end)
     |> Map.new()
   end
+
+  defp put_saved_reset_recovery_metadata(metadata, %{non_credit_recovery_outcome: outcome}, routing)
+       when outcome in ["pending", "confirmed"] do
+    decision = Routing.accounting_quota_decision(routing) || %{}
+    Map.put(metadata, "quota_decision", Map.put(decision, "non_credit_recovery_outcome", outcome))
+  end
+
+  defp put_saved_reset_recovery_metadata(metadata, _reason, _routing), do: metadata
 
   defp safe_reasoning_policy(policy) when is_map(policy) do
     policy

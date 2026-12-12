@@ -82,6 +82,15 @@ defmodule CodexPooler.Accounting do
   @spec final_refusal_predecessor(CodexPooler.Gateway.Persistence.CodexSession.t(), map()) :: {:ok, map()} | :none
   defdelegate final_refusal_predecessor(session, input), to: CodexPooler.Accounting.ClientRetry
 
+  @spec confirm_native_websocket_size_recovery(auth(), model_ref(), map()) :: CodexPooler.Accounting.NativeWebsocketSizeRecovery.result()
+  defdelegate confirm_native_websocket_size_recovery(auth, model, attrs), to: CodexPooler.Accounting.NativeWebsocketSizeRecovery, as: :record
+
+  @spec native_websocket_size_recovery(auth(), String.t()) :: CodexPooler.Accounting.NativeWebsocketSizeRecovery.lookup_result()
+  defdelegate native_websocket_size_recovery(auth, digest), to: CodexPooler.Accounting.NativeWebsocketSizeRecovery, as: :recent
+
+  @spec native_websocket_message_limit_bytes() :: pos_integer()
+  defdelegate native_websocket_message_limit_bytes(), to: CodexPooler.Accounting.NativeWebsocketSizeRecovery, as: :limit_bytes
+
   @spec record_denied_request(auth(), model_ref(), map()) :: request_result()
   defdelegate record_denied_request(auth, model_or_id, opts \\ %{}), to: RequestLifecycle
 
@@ -103,8 +112,14 @@ defmodule CodexPooler.Accounting do
   @spec native_turn_recorded_position(String.t()) :: CodexPooler.Accounting.NativeTurnProgress.position() | nil
   defdelegate native_turn_recorded_position(claim), to: CodexPooler.Accounting.NativeTurnProgress, as: :recorded_position_for_claim
 
+  @spec older_settled_steer?(Ecto.UUID.t(), <<_::256>>, String.t(), String.t()) :: boolean()
+  defdelegate older_settled_steer?(session_id, semantic_turn_digest, steer_claim, interrupted_claim), to: CodexPooler.Accounting.NativeTurnProgress
+
   @spec native_turn_progress_advances?(CodexPooler.Accounting.NativeTurnProgress.position() | nil, CodexPooler.Accounting.NativeTurnProgress.position() | nil) :: boolean()
   defdelegate native_turn_progress_advances?(recorded, position), to: CodexPooler.Accounting.NativeTurnProgress, as: :advances?
+
+  @spec postcompaction_user_progress?(CodexPooler.Accounting.NativeTurnProgress.progression_scope(), CodexPooler.Accounting.NativeTurnProgress.position() | nil) :: boolean()
+  defdelegate postcompaction_user_progress?(scope, position), to: CodexPooler.Accounting.NativeTurnProgress
 
   @spec replay_provisional_binding_status(RequestReplay.provisional_reference()) ::
           :armed
@@ -248,6 +263,12 @@ defmodule CodexPooler.Accounting do
         when result: term()
   defdelegate with_current_replay_generation(request, attempt, callback), to: RequestLifecycle
 
+  @doc false
+  @spec with_current_lifecycle_generation(Request.t(), Attempt.t(), (-> result)) ::
+          {:ok, result} | {:error, :stale_generation}
+        when result: term()
+  defdelegate with_current_lifecycle_generation(request, attempt, callback), to: RequestLifecycle
+
   @spec mark_attempt_upstream_transport(Attempt.t(), String.t()) ::
           {:ok, Attempt.t()} | {:error, Ecto.Changeset.t()}
   defdelegate mark_attempt_upstream_transport(attempt, transport), to: RequestLifecycle
@@ -282,6 +303,14 @@ defmodule CodexPooler.Accounting do
           internal_request_result()
   defdelegate finalize_request_with_disposition(request, attempt, attrs \\ %{}),
     to: RequestLifecycle
+
+  @doc false
+  @spec reconcile_request_with_disposition(Request.t(), Attempt.t(), map()) :: internal_request_result()
+  defdelegate reconcile_request_with_disposition(request, attempt, attrs), to: RequestLifecycle
+
+  @doc false
+  @spec record_delivery_receipt(map(), map(), map()) :: internal_request_result()
+  defdelegate record_delivery_receipt(context, receipt, attrs), to: RequestLifecycle
 
   @spec finalize_success(Request.t(), Attempt.t(), map(), map()) :: request_result()
   def finalize_success(%Request{} = request, %Attempt{} = attempt, usage, opts \\ %{}) do

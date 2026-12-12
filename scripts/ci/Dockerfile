@@ -1,0 +1,18 @@
+FROM node:26.15.0-bookworm-slim AS node
+FROM elixir:1.20.5-otp-29-slim@sha256:88ed0635dc7159f4429349e4b941f06df01deb3e998d75f30386594f2ec19d3b
+
+ARG HELM_VERSION=v4.3.3
+COPY --from=node /usr/local/bin/node /usr/local/bin/node
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends build-essential ca-certificates cmake curl git libsctp1 lsof procps python3 ripgrep tar tzdata docker-cli docker-compose \
+    && architecture="$(dpkg --print-architecture)" \
+    && curl -fsSLO "https://get.helm.sh/helm-${HELM_VERSION}-linux-${architecture}.tar.gz" \
+    && curl -fsSLO "https://get.helm.sh/helm-${HELM_VERSION}-linux-${architecture}.tar.gz.sha256sum" \
+    && sha256sum -c "helm-${HELM_VERSION}-linux-${architecture}.tar.gz.sha256sum" \
+    && tar -xzf "helm-${HELM_VERSION}-linux-${architecture}.tar.gz" \
+    && install -m 0755 "linux-${architecture}/helm" /usr/local/bin/helm \
+    && rm -rf /var/lib/apt/lists/* "linux-${architecture}" helm-*.tar.gz* \
+    && mix local.hex --force && mix local.rebar --force \
+    && elixir --version && node --version && helm version --short && docker compose version
+
+WORKDIR /workspace

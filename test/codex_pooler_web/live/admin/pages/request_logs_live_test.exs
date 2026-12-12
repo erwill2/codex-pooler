@@ -20,6 +20,49 @@ defmodule CodexPoolerWeb.Admin.RequestLogsLiveTest do
 
   setup :register_and_log_in_user
 
+  test "Chinese request logs translate index, drawer and diagnostic labels without translating metadata", %{conn: conn, scope: scope} do
+    {:ok, pool} = Pools.create_pool(scope, %{slug: "request-logs-zh", name: "Stored Pool label"})
+    secret = "request-logs-zh-secret-never-render"
+
+    %{request: request} =
+      request_log_fixture(pool, %{
+        requested_model: "gpt-log-zh-evidence",
+        request_metadata: %{"body" => %{"input" => secret}, "routing" => %{"strategy" => "bridge_ring"}},
+        attempt_response_metadata: %{"upstream_websocket_connection" => %{"lifecycle_id" => "77777777-7777-4777-8777-777777777777", "generation" => 2, "reused" => true, "reconnected" => false}}
+      })
+
+    {:ok, view, _html} = live_request_logs(put_locale(conn, "zh-CN"), ~p"/admin/request-logs?pool_id=#{pool.id}")
+    assert page_title(view) == "请求日志 - Codex Pooler"
+    assert has_element?(view, "#request-log-page-header", "请求日志")
+    assert has_element?(view, "#request-log-status-filter [data-status=succeeded]", "已成功")
+    assert has_element?(view, "#request-log-upstream-filter [data-upstream-id='']", "任意账号")
+    assert has_element?(view, "#request-log-row-#{request.id}", "已成功")
+    assert has_element?(view, "#request-log-row-#{request.id}", "gpt-log-zh-evidence")
+
+    view |> element("#request-log-#{request.id}-open-details") |> render_click()
+    assert_patch(view)
+    await_request_logs(view)
+
+    assert has_element?(view, "#request-log-detail-outcome", "最终结果")
+    assert has_element?(view, "#request-log-detail-status", "已成功")
+    assert has_element?(view, "#request-log-detail-requested-reasoning", "未设置")
+    assert has_element?(view, "#request-log-detail-routing-strategy", "bridge_ring")
+    assert has_element?(view, "#request-log-detail-attempt-1-reused", "是")
+    assert has_element?(view, "#request-log-detail-attempt-1-reconnected", "否")
+    assert has_element?(view, "#request-log-detail-sanitized-metadata", "脱敏元数据")
+    refute render(view) =~ secret
+  end
+
+  test "Chinese logs empty state and invalid filters remain localized after async loading", %{conn: conn} do
+    {:ok, view, _html} = live_request_logs(put_locale(conn, "zh-CN"), ~p"/admin/request-logs?status=unsupported&date_from=invalid")
+    assert has_element?(view, "#request-log-page-header", "请求日志")
+    assert has_element?(view, "#request-log-empty-state", "没有请求日志")
+    assert has_element?(view, "#request-log-filter-errors", "部分筛选条件已忽略")
+    assert has_element?(view, "#request-log-filter-errors", "不支持此状态筛选条件")
+    assert has_element?(view, "#request-log-filter-errors", "开始日期必须是有效日期")
+    assert has_element?(view, "#request-log-request-id-filter input[aria-label='请求 ID']")
+  end
+
   test "nested query values never crash request or audit log pages", %{conn: conn} do
     for route <- ["/admin/request-logs", "/admin/audit-logs"],
         field <- ~w(pool_id model status date_from date_to request_id upstream_identity_id) do
@@ -245,7 +288,7 @@ defmodule CodexPoolerWeb.Admin.RequestLogsLiveTest do
     %{request: model_default_request} =
       request_log_fixture(pool, %{
         correlation_id: "req-live-model-default",
-        requested_model: "gpt-6-sol",
+        requested_model: "gpt-6.1-sol",
         requested_service_tier: "default",
         actual_service_tier: "default",
         status: "succeeded"
@@ -272,7 +315,7 @@ defmodule CodexPoolerWeb.Admin.RequestLogsLiveTest do
     assert has_element?(
              view,
              "#request-log-pool-filter [data-role='pool-filter-trigger']",
-             "Bridge ring"
+             "Cache locality"
            )
 
     assert has_element?(
@@ -437,7 +480,7 @@ defmodule CodexPoolerWeb.Admin.RequestLogsLiveTest do
 
     refute has_element?(view, "#request-log-#{fast_request.id}-requested-tier")
 
-    assert has_element?(view, "#request-log-row-#{model_default_request.id}", "gpt-6-sol")
+    assert has_element?(view, "#request-log-row-#{model_default_request.id}", "gpt-6.1-sol")
     assert has_element?(view, "#request-log-row-#{model_default_request.id}", "default")
 
     refute has_element?(view, "#{speed(model_default_request, 2)}")
@@ -1293,7 +1336,7 @@ defmodule CodexPoolerWeb.Admin.RequestLogsLiveTest do
     %{request: in_progress_request} =
       request_log_fixture(pool, %{
         correlation_id: "req-model-in-progress",
-        requested_model: "gpt-6-sol",
+        requested_model: "gpt-6.1-sol",
         reasoning_effort: "high",
         status: "in_progress"
       })
@@ -1342,7 +1385,7 @@ defmodule CodexPoolerWeb.Admin.RequestLogsLiveTest do
 
     assert has_element?(view, "#request-log-#{no_suffix_request.id}-model-details", "gpt-4o")
 
-    assert has_element?(view, "#request-log-#{in_progress_request.id}-model-details", "gpt-6-sol · high")
+    assert has_element?(view, "#request-log-#{in_progress_request.id}-model-details", "gpt-6.1-sol · high")
     refute has_element?(view, "#request-log-#{in_progress_request.id}-model-details [data-role='model-service-tier']")
   end
 
@@ -1363,7 +1406,7 @@ defmodule CodexPoolerWeb.Admin.RequestLogsLiveTest do
     %{request: explicit_effort_request} =
       request_log_fixture(pool, %{
         correlation_id: "req-model-explicit-effort",
-        requested_model: "gpt-6-sol",
+        requested_model: "gpt-6.1-sol",
         endpoint: "/backend-api/codex/responses",
         reasoning_effort: "xhigh",
         service_tier: "default",
@@ -1404,9 +1447,10 @@ defmodule CodexPoolerWeb.Admin.RequestLogsLiveTest do
     assert has_element?(
              view,
              "#{default_cell} [data-role='model-identity-line'] #request-log-#{default_effort_request.id}-reasoning-default[data-role='model-reasoning-default']",
-             "model default"
+             "default"
            )
 
+    assert has_element?(view, "#{default_cell} [data-role='model-identity-line']", "gpt-6-luna · default")
     refute has_element?(view, "#{default_cell} [data-role='model-reasoning']")
     refute has_element?(view, "#{default_cell} [data-role='model-service-tier']")
     assert has_element?(view, "#{default_cell} [data-role='model-context-line'] [data-role='model-speed'][data-speed-level='1'][title='Normal speed']")
@@ -1414,14 +1458,14 @@ defmodule CodexPoolerWeb.Admin.RequestLogsLiveTest do
 
     assert has_element?(
              view,
-             "#{default_cell}[title='gpt-6-luna model default / tier default']"
+             "#{default_cell}[title='gpt-6-luna default / tier default']"
            )
 
     explicit_cell = "#request-log-#{explicit_effort_request.id}-model-details"
 
     assert has_element?(view, "#{explicit_cell} [data-role='model-identity-line'] [data-role='model-reasoning']", "xhigh")
     refute has_element?(view, "#{explicit_cell} [data-role='model-reasoning-default']")
-    assert has_element?(view, "#{explicit_cell} [data-role='model-identity-line']", "gpt-6-sol · xhigh")
+    assert has_element?(view, "#{explicit_cell} [data-role='model-identity-line']", "gpt-6.1-sol · xhigh")
     assert has_element?(view, "#{explicit_cell} [data-role='model-context-line'] [data-role='model-speed'][data-speed-level='1']")
 
     transcription_cell = "#request-log-#{transcription_request.id}-model-details"
@@ -1439,7 +1483,6 @@ defmodule CodexPoolerWeb.Admin.RequestLogsLiveTest do
       cell = "#request-log-#{request.id}-model-details"
 
       refute has_element?(view, "#{cell} [data-role='model-reasoning-default']")
-      refute has_element?(view, cell, "model default")
       refute has_element?(view, "#{cell} [data-role='model-service-tier']")
       assert has_element?(view, "#{cell} [data-role='model-speed'][data-speed-level='1']")
       assert has_element?(view, "#request-log-row-#{request.id} [data-role='status-text'].text-error")
@@ -2897,7 +2940,7 @@ defmodule CodexPoolerWeb.Admin.RequestLogsLiveTest do
     %{request: request} =
       request_log_fixture(pool, %{
         correlation_id: "req-quota-exhausted",
-        requested_model: "gpt-6-sol",
+        requested_model: "gpt-6.1-sol",
         status: "rejected",
         usage_status: "not_applicable",
         last_error_code: "quota_exhausted",

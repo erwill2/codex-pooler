@@ -19,6 +19,8 @@ defmodule CodexPoolerWeb.Admin.UpstreamCockpitLive do
   alias CodexPoolerWeb.Admin.UpstreamCockpitLive.OAuthRelinkWorkflow
   alias CodexPoolerWeb.Admin.UpstreamCockpitLive.SavedResetWorkflow
   alias CodexPoolerWeb.Admin.UpstreamCockpitReadModel
+  alias CodexPoolerWeb.Admin.UpstreamsLive.WorkflowError
+  alias CodexPoolerWeb.Admin.UsageCapWorkflow
   alias CodexPoolerWeb.DateTimeDisplay
 
   @saved_reset_status_interval_ms 5_000
@@ -26,18 +28,19 @@ defmodule CodexPoolerWeb.Admin.UpstreamCockpitLive do
   @type cockpit :: UpstreamCockpitReadModel.t()
 
   @impl true
-  def mount(%{"id" => identity_id}, _session, socket) do
+  def mount(%{"id" => identity_id} = params, _session, socket) do
     socket =
       socket
       |> assign(
         cockpit: nil,
-        page_title: "Upstream health",
+        page_title: gettext("Upstream health"),
         refresh_data_message: nil,
         auth_json_form: UpstreamAuthJsonImport.empty_form(),
         auth_json_upload_limit_label: UpstreamAuthJsonImport.upload_limit_label(),
         dialog_pool_options: [],
         importing_auth_json: false,
         oauth_relinking: false,
+        recovery_relink?: false,
         oauth_relink_form: OAuthRelinkWorkflow.form(),
         oauth_relink_flow: nil,
         oauth_relink_authorization_url: nil,
@@ -66,6 +69,7 @@ defmodule CodexPoolerWeb.Admin.UpstreamCockpitLive do
         saved_reset_status_timer_token: nil
       )
       |> assign(ProviderCreditsWorkflow.initial_assigns())
+      |> assign(UsageCapWorkflow.initial_assigns())
       |> allow_upload(:auth_json,
         accept: ~w(.json),
         max_entries: 1,
@@ -81,18 +85,18 @@ defmodule CodexPoolerWeb.Admin.UpstreamCockpitLive do
            identity_id
          ) do
       {:ok, cockpit} ->
-        {:ok, socket |> assign_cockpit(cockpit) |> request_cockpit_metrics()}
+        {:ok, socket |> assign_cockpit(cockpit) |> maybe_open_recovery_link(params) |> request_cockpit_metrics()}
 
       :error ->
         {:ok,
          socket
-         |> put_flash(:error, "Upstream account was not found")
+         |> put_flash(:error, gettext("Upstream account was not found"))
          |> redirect(to: ~p"/admin/upstreams")}
     end
   end
 
   @impl true
-  def handle_info({Events, %{topics: topics, reason: "upstream_account_provider_credits_policy_updated", payload: payload}}, socket) do
+  def handle_info({Events, %{topics: topics, reason: reason, payload: payload}}, socket) when reason in ["upstream_account_provider_credits_policy_updated", "upstream_account_usage_cap_policy_updated"] do
     if "upstreams" in topics and upstream_event_in_scope?(socket, payload), do: {:noreply, request_saved_reset_status(socket)}, else: {:noreply, socket}
   end
 
@@ -130,16 +134,16 @@ defmodule CodexPoolerWeb.Admin.UpstreamCockpitLive do
 
         socket =
           socket
-          |> assign_cockpit(preserve_request_metrics(socket, cockpit))
+          |> assign_visibility_cockpit(cockpit)
           |> request_cockpit_metrics()
 
-        {:noreply, if(closed?, do: put_flash(socket, :info, "Your Pool access changed"), else: socket)}
+        {:noreply, if(closed?, do: put_flash(socket, :info, gettext("Your Pool access changed")), else: socket)}
 
       :error ->
         {:noreply,
          socket
          |> clear_inaccessible_cockpit()
-         |> put_flash(:info, "Your Pool access changed")
+         |> put_flash(:info, gettext("Your Pool access changed"))
          |> push_navigate(to: ~p"/admin/upstreams")}
     end
   end
@@ -188,12 +192,12 @@ defmodule CodexPoolerWeb.Admin.UpstreamCockpitLive do
     {:noreply,
      socket
      |> load_cockpit()
-     |> assign(:refresh_data_message, "Account data refreshed")}
+     |> assign(:refresh_data_message, gettext("Account data refreshed"))}
   end
 
   @impl true
   def handle_event("open_rename_account", %{"id" => identity_id}, socket) do
-    {:noreply, socket |> ProviderCreditsWorkflow.close() |> AccountLifecycleWorkflow.open_rename(identity_id)}
+    {:noreply, socket |> ProviderCreditsWorkflow.close() |> UsageCapWorkflow.close() |> AccountLifecycleWorkflow.open_rename(identity_id)}
   end
 
   def handle_event("cancel_rename_account", _params, socket) do
@@ -232,7 +236,7 @@ defmodule CodexPoolerWeb.Admin.UpstreamCockpitLive do
         Map.get(params, "pool-id") || Map.get(params, "pool_id") ||
           default_pool_id(socket.assigns.cockpit)
 
-      {:noreply, socket |> ProviderCreditsWorkflow.close() |> AuthJsonImportWorkflow.open(pool_id)}
+      {:noreply, socket |> ProviderCreditsWorkflow.close() |> UsageCapWorkflow.close() |> AuthJsonImportWorkflow.open(pool_id)}
     else
       {:noreply, put_unavailable_action_error(socket, :replace_auth_json)}
     end
@@ -245,7 +249,7 @@ defmodule CodexPoolerWeb.Admin.UpstreamCockpitLive do
   def handle_event("open_oauth_relink", %{"id" => identity_id}, socket) do
     cond do
       identity_id != socket.assigns.cockpit.identity.id ->
-        {:noreply, put_flash(socket, :error, "Upstream account was not found")}
+        {:noreply, put_flash(socket, :error, gettext("Upstream account was not found"))}
 
       action_available?(socket, :oauth_relink, identity_id) ->
         {:noreply,
@@ -256,6 +260,8 @@ defmodule CodexPoolerWeb.Admin.UpstreamCockpitLive do
          |> OAuthRelinkWorkflow.close()
          |> SavedResetWorkflow.close_redemption_confirmation()
          |> ProviderCreditsWorkflow.close()
+         |> UsageCapWorkflow.close()
+         |> assign(:recovery_relink?, false)
          |> OAuthRelinkWorkflow.open()}
 
       true ->
@@ -263,23 +269,11 @@ defmodule CodexPoolerWeb.Admin.UpstreamCockpitLive do
     end
   end
 
-  def handle_event("start_oauth_relink_browser", _params, socket) do
-    {:noreply,
-     OAuthRelinkWorkflow.start_browser(
-       socket,
-       default_relink_pool(socket),
-       &refresh_oauth_flow_state/1
-     )}
-  end
+  def handle_event("start_oauth_relink_browser", _params, socket),
+    do: {:noreply, start_relink(socket, &OAuthRelinkWorkflow.start_browser/3)}
 
-  def handle_event("start_oauth_relink_device", _params, socket) do
-    {:noreply,
-     OAuthRelinkWorkflow.start_device(
-       socket,
-       default_relink_pool(socket),
-       &refresh_oauth_flow_state/1
-     )}
-  end
+  def handle_event("start_oauth_relink_device", _params, socket),
+    do: {:noreply, start_relink(socket, &OAuthRelinkWorkflow.start_device/3)}
 
   def handle_event("submit_oauth_relink_callback", %{"oauth_relink" => oauth_params}, socket) do
     {:noreply, OAuthRelinkWorkflow.submit_callback(socket, oauth_params, &load_cockpit/1)}
@@ -297,17 +291,14 @@ defmodule CodexPoolerWeb.Admin.UpstreamCockpitLive do
         {:ok, _flow} ->
           {:noreply,
            socket
-           |> put_flash(:info, "OAuth relink flow cancelled")
+           |> put_flash(:info, gettext("OAuth relink flow cancelled"))
            |> load_cockpit()}
 
-        {:error, %{message: message}} when is_binary(message) ->
-          {:noreply, put_flash(socket, :error, "Could not cancel OAuth flow: #{message}")}
-
-        {:error, _reason} ->
-          {:noreply, put_flash(socket, :error, "Could not cancel OAuth flow")}
+        {:error, reason} when is_map(reason) ->
+          {:noreply, put_flash(socket, :error, gettext("Could not cancel OAuth flow: %{reason}", reason: WorkflowError.message(reason)))}
       end
     else
-      {:noreply, put_flash(socket, :error, "OAuth flow was not found")}
+      {:noreply, put_flash(socket, :error, gettext("OAuth flow was not found"))}
     end
   end
 
@@ -326,7 +317,7 @@ defmodule CodexPoolerWeb.Admin.UpstreamCockpitLive do
   end
 
   def handle_event("open_delete_account", %{"id" => identity_id}, socket) do
-    {:noreply, socket |> ProviderCreditsWorkflow.close() |> AccountLifecycleWorkflow.open_delete(identity_id)}
+    {:noreply, socket |> ProviderCreditsWorkflow.close() |> UsageCapWorkflow.close() |> AccountLifecycleWorkflow.open_delete(identity_id)}
   end
 
   def handle_event("cancel_delete_account", _params, socket) do
@@ -341,7 +332,7 @@ defmodule CodexPoolerWeb.Admin.UpstreamCockpitLive do
   end
 
   def handle_event("open_provider_credits_policy", _params, socket) do
-    socket = socket |> AuthJsonImportWorkflow.close() |> OAuthRelinkWorkflow.close() |> AccountLifecycleWorkflow.close_rename() |> AccountLifecycleWorkflow.close_delete() |> SavedResetWorkflow.close_redemption_confirmation() |> load_cockpit()
+    socket = socket |> AuthJsonImportWorkflow.close() |> OAuthRelinkWorkflow.close() |> AccountLifecycleWorkflow.close_rename() |> AccountLifecycleWorkflow.close_delete() |> SavedResetWorkflow.close_redemption_confirmation() |> UsageCapWorkflow.close() |> load_cockpit()
     {:noreply, ProviderCreditsWorkflow.open(socket, socket.assigns.cockpit)}
   end
 
@@ -353,6 +344,21 @@ defmodule CodexPoolerWeb.Admin.UpstreamCockpitLive do
 
   def handle_event("save_provider_credits_policy", params, socket) do
     {:noreply, ProviderCreditsWorkflow.save(socket, Map.get(params, "provider_credits_policy"), &load_cockpit/1)}
+  end
+
+  def handle_event("open_usage_cap_policy", _params, socket) do
+    socket = socket |> AuthJsonImportWorkflow.close() |> OAuthRelinkWorkflow.close() |> AccountLifecycleWorkflow.close_rename() |> AccountLifecycleWorkflow.close_delete() |> SavedResetWorkflow.close_redemption_confirmation() |> ProviderCreditsWorkflow.close() |> load_cockpit()
+    {:noreply, UsageCapWorkflow.open(socket, socket.assigns.cockpit)}
+  end
+
+  def handle_event("cancel_usage_cap_policy", _params, socket), do: {:noreply, UsageCapWorkflow.close(socket)}
+
+  def handle_event("validate_usage_cap_policy", params, socket) do
+    {:noreply, UsageCapWorkflow.validate(socket, Map.get(params, "usage_cap_policy"))}
+  end
+
+  def handle_event("save_usage_cap_policy", params, socket) do
+    {:noreply, UsageCapWorkflow.save(socket, Map.get(params, "usage_cap_policy"), &load_cockpit/1)}
   end
 
   def handle_event("validate_saved_reset_policy", %{"saved_reset_policy" => params}, socket) do
@@ -439,7 +445,7 @@ defmodule CodexPoolerWeb.Admin.UpstreamCockpitLive do
         {:noreply,
          socket
          |> assign(:cockpit_metrics_loading?, false)
-         |> put_flash(:error, "Could not refresh request metrics")
+         |> put_flash(:error, gettext("Could not refresh request metrics"))
          |> maybe_restart_cockpit_metrics()}
       else
         {:noreply, start_cockpit_metrics_task(socket, socket.assigns.cockpit_metrics_generation)}
@@ -449,7 +455,7 @@ defmodule CodexPoolerWeb.Admin.UpstreamCockpitLive do
 
   @impl true
   def terminate(_reason, socket) do
-    if socket.assigns.saved_reset_status_timer, do: Process.cancel_timer(socket.assigns.saved_reset_status_timer)
+    if is_reference(socket.assigns[:saved_reset_status_timer]), do: Process.cancel_timer(socket.assigns.saved_reset_status_timer)
     :ok
   end
 
@@ -466,6 +472,8 @@ defmodule CodexPoolerWeb.Admin.UpstreamCockpitLive do
     <AdminComponents.admin_shell
       flash={@flash}
       current_scope={@current_scope}
+      locale={@locale}
+      locale_preference={@locale_preference}
       active_nav={:upstreams}
       alert_notification_center={@alert_notification_center}
       openai_status_aggregate={@openai_status_aggregate}
@@ -490,6 +498,8 @@ defmodule CodexPoolerWeb.Admin.UpstreamCockpitLive do
         saved_reset_policy_form={@saved_reset_policy_form}
         editing_provider_credits_policy={@editing_provider_credits_policy}
         provider_credits_policy_form={@provider_credits_policy_form}
+        editing_usage_cap_policy={@editing_usage_cap_policy}
+        usage_cap_policy_form={@usage_cap_policy_form}
         confirming_saved_reset_redemption={@confirming_saved_reset_redemption}
         selected_request_log={@selected_request_log}
         refresh_data_message={@refresh_data_message}
@@ -508,6 +518,43 @@ defmodule CodexPoolerWeb.Admin.UpstreamCockpitLive do
   defp load_request_log(socket, request_id) do
     Accounting.get_request_log_for_scope(socket.assigns.current_scope, request_id, surface: :admin)
   end
+
+  defp maybe_open_recovery_link(socket, %{"action" => "relink"}) do
+    cockpit = socket.assigns.cockpit
+
+    cond do
+      not cockpit.actions.oauth_relink.available? ->
+        put_unavailable_action_error(socket, :oauth_relink)
+
+      not cockpit.can_relink? ->
+        put_flash(socket, :error, gettext("You must have access to every Pool using this upstream to relink the account."))
+
+      cockpit.flags.reauth_required? ->
+        socket |> assign(:recovery_relink?, true) |> OAuthRelinkWorkflow.open()
+
+      true ->
+        put_flash(socket, :info, gettext("This account no longer requires reauthentication."))
+    end
+  end
+
+  defp maybe_open_recovery_link(socket, _params), do: socket
+
+  defp start_relink(%{assigns: %{recovery_relink?: true, oauth_relinking: true, oauth_relink_flow: nil}} = socket, start) do
+    # The operator may have kept the chooser open while access, assignments or
+    # the account's credentials changed on another node. Re-read before starting.
+    socket = load_cockpit(socket)
+
+    if socket.assigns.oauth_relinking do
+      start.(socket, default_relink_pool(socket), &refresh_oauth_flow_state/1)
+    else
+      socket
+    end
+  end
+
+  defp start_relink(%{assigns: %{recovery_relink?: false, oauth_relinking: true}} = socket, start),
+    do: start.(socket, default_relink_pool(socket), &refresh_oauth_flow_state/1)
+
+  defp start_relink(socket, _start), do: socket
 
   defp default_relink_pool(socket) do
     selected_pool(socket.assigns.current_scope, default_pool_id(socket.assigns.cockpit))
@@ -528,7 +575,7 @@ defmodule CodexPoolerWeb.Admin.UpstreamCockpitLive do
       :error ->
         socket
         |> clear_inaccessible_cockpit()
-        |> put_flash(:error, "Upstream account was not found")
+        |> put_flash(:error, gettext("Upstream account was not found"))
         |> redirect(to: ~p"/admin/upstreams")
     end
   end
@@ -570,6 +617,8 @@ defmodule CodexPoolerWeb.Admin.UpstreamCockpitLive do
   defp start_saved_reset_status(socket, force?) do
     scope = socket.assigns.current_scope
     identity_id = socket.assigns.cockpit.identity.id
+    deletion_state = socket.assigns.cockpit.deletion_state
+    locale = Gettext.get_locale()
 
     token = %{
       generation: socket.assigns.saved_reset_status_generation + 1,
@@ -581,7 +630,7 @@ defmodule CodexPoolerWeb.Admin.UpstreamCockpitLive do
     socket
     |> assign(saved_reset_status_generation: token.generation, saved_reset_status_running: token, saved_reset_status_rerun?: false, saved_reset_status_force?: false)
     |> start_async({:saved_reset_status, token}, fn ->
-      UpstreamCockpitReadModel.load_visible_without_request_metrics(scope, identity_id)
+      Gettext.with_locale(locale, fn -> UpstreamCockpitReadModel.refresh_visible_status(scope, identity_id, deletion_state) end)
     end)
   end
 
@@ -596,17 +645,26 @@ defmodule CodexPoolerWeb.Admin.UpstreamCockpitLive do
   defp scope_signature(scope), do: {scope.user.id, scope.roles, scope.assigned_pool_ids}
 
   defp apply_saved_reset_status(socket, {:ok, cockpit}, token) do
-    if UpstreamAccountsReadModel.newer_saved_reset_refresh_cursor?(cockpit.saved_reset_refresh_cursor, token.cursor) do
+    if cockpit.deletion_state != socket.assigns.cockpit.deletion_state or UpstreamAccountsReadModel.newer_saved_reset_refresh_cursor?(cockpit.saved_reset_refresh_cursor, token.cursor) do
       assign_cockpit(socket, preserve_request_metrics(socket, cockpit))
     else
       socket
     end
   end
 
-  defp apply_saved_reset_status(socket, :error, _token) do
+  defp apply_saved_reset_status(socket, :deleted, _token) do
     socket
     |> clear_inaccessible_cockpit()
-    |> put_flash(:info, "Your Pool access changed")
+    |> put_flash(:info, gettext("Upstream account permanently deleted"))
+    |> push_navigate(to: ~p"/admin/upstreams")
+  end
+
+  defp apply_saved_reset_status(socket, :error, _token) do
+    message = if socket.assigns.cockpit.deletion_state in [:in_progress, :failed], do: gettext("Upstream account is no longer available"), else: gettext("Your Pool access changed")
+
+    socket
+    |> clear_inaccessible_cockpit()
+    |> put_flash(:info, message)
     |> push_navigate(to: ~p"/admin/upstreams")
   end
 
@@ -623,7 +681,9 @@ defmodule CodexPoolerWeb.Admin.UpstreamCockpitLive do
     socket
     |> invalidate_saved_reset_status()
     |> assign(cockpit: nil, confirming_saved_reset_redemption: nil, quota_observations_open?: false, selected_request_log: nil, saved_reset_policy_dirty?: false)
+    |> OAuthRelinkWorkflow.close()
     |> ProviderCreditsWorkflow.close()
+    |> UsageCapWorkflow.close()
     |> cancel_saved_reset_status_timer()
   end
 
@@ -647,11 +707,10 @@ defmodule CodexPoolerWeb.Admin.UpstreamCockpitLive do
 
   defp monitor_saved_reset_status?(socket) do
     cockpit = socket.assigns.cockpit
-    operation = cockpit && cockpit.saved_reset_operation
 
     cockpit != nil and
-      (socket.assigns[:quota_observations_open?] == true or
-         (is_map(operation) and (operation.active? or operation.request.state in [:queued, :processing])))
+      (cockpit.deletion_state in [:in_progress, :failed] or socket.assigns[:quota_observations_open?] == true or
+         SavedResetOperationProjection.monitor?(cockpit.saved_reset_operation))
   end
 
   defp cancel_saved_reset_status_timer(socket) do
@@ -668,7 +727,7 @@ defmodule CodexPoolerWeb.Admin.UpstreamCockpitLive do
         do: SavedResetOperationProjection.observe(operation, paused?: true),
         else: operation
 
-    cockpit |> Map.delete(:saved_reset_refresh_cursor) |> Map.put(:saved_reset_status_refreshing?, assigns.saved_reset_status_running != nil) |> Map.put(:saved_reset_operation, operation)
+    cockpit |> Map.delete(:saved_reset_refresh_cursor) |> Map.put(:saved_reset_status_refreshing?, assigns.saved_reset_status_running != nil) |> Map.put(:saved_reset_operation, operation) |> Map.put(:deletion_updates_paused?, assigns[:live_updates_paused?] == true)
   end
 
   defp request_cockpit_metrics(socket) do
@@ -695,6 +754,7 @@ defmodule CodexPoolerWeb.Admin.UpstreamCockpitLive do
   defp start_cockpit_metrics_task(socket, generation) do
     scope = socket.assigns.current_scope
     cockpit = socket.assigns.cockpit
+    locale = Gettext.get_locale()
 
     socket
     |> assign(
@@ -703,7 +763,7 @@ defmodule CodexPoolerWeb.Admin.UpstreamCockpitLive do
       cockpit_metrics_rerun?: false
     )
     |> start_async({:cockpit_metrics, generation}, fn ->
-      UpstreamCockpitReadModel.deferred_request_data(scope, cockpit)
+      Gettext.with_locale(locale, fn -> UpstreamCockpitReadModel.deferred_request_data(scope, cockpit) end)
     end)
   end
 
@@ -723,9 +783,38 @@ defmodule CodexPoolerWeb.Admin.UpstreamCockpitLive do
     )
   end
 
+  # The request totals and recent requests on screen were read over the Pools the viewer could see
+  # then. They stay as the last known snapshot only while every one of those Pool assignments is
+  # still visible; once one is gone they are dropped at once and the page shows its loading state
+  # until the read over the remaining Pools arrives, whether or not that read succeeds.
+  defp assign_visibility_cockpit(socket, cockpit) do
+    visible = MapSet.new(cockpit.assignments.items, & &1.id)
+
+    if Enum.all?(socket.assigns.cockpit.assignments.items, &MapSet.member?(visible, &1.id)) do
+      assign_cockpit(socket, preserve_request_metrics(socket, cockpit))
+    else
+      socket |> assign(cockpit_metrics_loaded?: false) |> assign_cockpit(cockpit)
+    end
+  end
+
   defp preserve_request_metrics(socket, cockpit) do
     UpstreamCockpitReadModel.preserve_request_data(cockpit, socket.assigns.cockpit)
   end
+
+  defp close_unavailable_relink(%{assigns: %{recovery_relink?: true, oauth_relinking: true}} = socket, cockpit) do
+    cond do
+      not cockpit.can_relink? or not cockpit.actions.oauth_relink.available? ->
+        socket |> OAuthRelinkWorkflow.close() |> put_flash(:info, gettext("Your Pool access changed"))
+
+      is_nil(socket.assigns.oauth_relink_flow) and not cockpit.flags.reauth_required? ->
+        socket |> OAuthRelinkWorkflow.close() |> put_flash(:info, gettext("This account no longer requires reauthentication."))
+
+      true ->
+        socket
+    end
+  end
+
+  defp close_unavailable_relink(socket, _cockpit), do: socket
 
   # Event-driven cockpit reloads must not clobber policy edits in progress:
   # the form assign is rebuilt from the persisted policy only while the
@@ -740,6 +829,7 @@ defmodule CodexPoolerWeb.Admin.UpstreamCockpitLive do
 
   defp assign_cockpit(socket, cockpit) do
     socket
+    |> close_unavailable_relink(cockpit)
     |> maybe_subscribe_pool_events(cockpit)
     |> assign(
       cockpit: cockpit,
@@ -747,6 +837,7 @@ defmodule CodexPoolerWeb.Admin.UpstreamCockpitLive do
       saved_reset_policy_form: preserve_policy_edits(socket, cockpit)
     )
     |> ProviderCreditsWorkflow.refresh([cockpit])
+    |> UsageCapWorkflow.refresh([cockpit])
     |> schedule_saved_reset_status()
   end
 
@@ -820,12 +911,12 @@ defmodule CodexPoolerWeb.Admin.UpstreamCockpitLive do
 
   defp put_unavailable_action_error(socket, action_key) do
     action = Map.fetch!(socket.assigns.cockpit.actions, action_key)
-    reason = action.reason || "action is unavailable"
-    put_flash(socket, :error, "#{action_label(action_key)} is not available: #{reason}")
+    reason = action.reason || gettext("action is unavailable")
+    put_flash(socket, :error, gettext("%{action} is not available: %{reason}", action: action_label(action_key), reason: reason))
   end
 
-  defp action_label(:replace_auth_json), do: "Replace auth.json"
-  defp action_label(:oauth_relink), do: "OAuth relink"
+  defp action_label(:replace_auth_json), do: gettext("Replace auth.json")
+  defp action_label(:oauth_relink), do: gettext("OAuth relink")
 
   defp selected_pool(scope, pool_id) when is_binary(pool_id) do
     scope
@@ -840,7 +931,7 @@ defmodule CodexPoolerWeb.Admin.UpstreamCockpitLive do
     |> Pools.list_visible_pools()
     |> Enum.map(&{&1.name, &1.id})
     |> case do
-      [] -> [{"No active Pools available", ""}]
+      [] -> [{gettext("No active Pools available"), ""}]
       options -> options
     end
   end

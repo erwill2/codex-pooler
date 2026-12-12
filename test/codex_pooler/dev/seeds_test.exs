@@ -200,8 +200,8 @@ defmodule CodexPooler.Dev.SeedsTest do
 
     assert Enum.map(result.models, & &1.exposed_model_id) == [
              "gpt-6-luna",
-             "gpt-6-sol",
-             "gpt-6-astra"
+             "gpt-6.2-sol",
+             "gpt-6.3-astra"
            ]
 
     assert Enum.all?(result.models, fn model ->
@@ -218,7 +218,7 @@ defmodule CodexPooler.Dev.SeedsTest do
              from(state in RoutingCircuitState,
                where:
                  state.status == "closed" and is_nil(state.api_key_id) and
-                   state.model_identifier == "gpt-6-astra"
+                   state.model_identifier == "gpt-6.3-astra"
              ),
              :count
            ) == 12
@@ -280,9 +280,11 @@ defmodule CodexPooler.Dev.SeedsTest do
   end
 
   test "full seed recreates representative fake UI states without accumulating rows" do
-    Seeds.full()
+    first = Seeds.full()
     result = Seeds.full()
 
+    assert Enum.map(first.upstream_identities, & &1.chatgpt_account_id) == Enum.map(result.upstream_identities, & &1.chatgpt_account_id)
+    assert Enum.map(first.assignments, & &1.assignment_label) == Enum.map(result.assignments, & &1.assignment_label)
     assert Repo.aggregate(Pool, :count) == 3
     assert statuses_for(Pool) == ["active", "active", "disabled"]
 
@@ -655,6 +657,8 @@ defmodule CodexPooler.Dev.SeedsTest do
     %{items: logs} = Accounting.list_request_logs_for_scope(scope, limit: 12)
 
     assert logs |> Enum.map(& &1.requested_model) |> Enum.uniq() |> length() >= 3
+    ultrafast_models = for %{service_tier: "ultrafast", requested_model: model} <- result.request_logs, uniq: true, do: model
+    assert ultrafast_models == ["gpt-6.2-sol"]
     assert Enum.all?(logs, &(&1.token_counts.cached_input_tokens / &1.token_counts.input_tokens >= 0.95))
     assert Enum.any?(logs, &(&1.transport == "websocket"))
     # The rotation follows recency, not the clock: in an hour's first seconds
@@ -685,6 +689,11 @@ defmodule CodexPooler.Dev.SeedsTest do
   @tag slow: "rebuilds the complete screenshot inventory and day-long ledger twice in Postgres"
   test "documentation screenshot seed is public-safe and idempotent" do
     first = Seeds.docs_screenshots()
+    # The rolling week's size can change at an hour boundary. Mark an old row
+    # to verify that reseeding replaces stale traffic even when the totals differ.
+    stale_correlation_id = "docs-stale-request"
+    first.request_logs |> hd() |> Ecto.Changeset.change(correlation_id: stale_correlation_id) |> Repo.update!()
+
     result = Seeds.docs_screenshots()
 
     assert first.pools |> Enum.map(& &1.name) == [
@@ -797,9 +806,9 @@ defmodule CodexPooler.Dev.SeedsTest do
                row.available?
              }
            end) == [
-             {"gpt-6-sol", "full", "full", true},
+             {"gpt-6.3-astra", "auto", "full", true},
+             {"gpt-6.2-sol", "full", "full", true},
              {"gpt-6-luna", "auto", "lite", true},
-             {"gpt-6-astra", "auto", "full", true},
              {"gpt-5.5-pro", "lite", "lite", false}
            ]
 
@@ -808,13 +817,14 @@ defmodule CodexPooler.Dev.SeedsTest do
     assert Repo.aggregate(SyncRun, :count) == 6
     assert Repo.aggregate(ModelServingOverride, :count) == 2
     assert Enum.map(first.pools, & &1.id) == Enum.map(result.pools, & &1.id)
-    assert length(first.request_logs) == length(result.request_logs)
+    refute Repo.exists?(from r in Request, where: r.correlation_id == ^stale_correlation_id)
+    assert MapSet.new(first.request_logs, &screenshot_request_slot/1) == MapSet.new(result.request_logs, &screenshot_request_slot/1)
+    assert MapSet.size(MapSet.new(result.request_logs, & &1.correlation_id)) == length(result.request_logs)
     assert Repo.aggregate(Request, :count) == length(result.request_logs)
   end
 
-  @tag slow: "rebuilds both seed profiles twice to verify their Postgres inventories remain independent"
-  test "full and documentation screenshot seeds preserve their existing ordered shapes" do
-    Seeds.full()
+  @tag slow: "switches the full PostgreSQL fixture to the complete documentation screenshot inventory"
+  test "switching from full to documentation screenshot seeds preserves their ordered inventories" do
     full = Seeds.full()
 
     assert Enum.take(Enum.map(full.upstream_identities, & &1.chatgpt_account_id), 6) == [
@@ -841,7 +851,6 @@ defmodule CodexPooler.Dev.SeedsTest do
     assert {Repo.aggregate(UpstreamIdentity, :count), Repo.aggregate(PoolUpstreamAssignment, :count)} ==
              {15, 16}
 
-    Seeds.docs_screenshots()
     docs = Seeds.docs_screenshots()
 
     assert Enum.take(Enum.map(docs.upstream_identities, & &1.chatgpt_account_id), 6) == [
@@ -1144,6 +1153,10 @@ defmodule CodexPooler.Dev.SeedsTest do
              "Dev Circuit Absent Assignment" => 4
            }
   end
+
+  # Observatory IDs end in a variable per-hour sequence or a listing timestamp.
+  defp screenshot_request_slot(%{correlation_id: "docs-obs-" <> id}), do: {:observatory, List.first(String.split(id, "-", parts: 2))}
+  defp screenshot_request_slot(%{correlation_id: id}), do: id
 
   defp statuses_for(schema) do
     schema

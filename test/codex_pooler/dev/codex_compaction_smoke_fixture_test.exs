@@ -35,7 +35,7 @@ defmodule CodexPooler.Dev.CodexCompactionSmokeFixtureTest do
   test "journal and one-time secret are private, disjoint, and reject links", context do
     paths = Journal.paths(context.root, context.run_id)
     journal = Journal.new(context.run_id, "pool-id", "identity-id", "assignment-id", "model-id")
-    secret = Journal.secret(context.run_id, "raw-key", "key-id", "pool-id", "gpt-6-sol")
+    secret = Journal.secret(context.run_id, "raw-key", "key-id", "pool-id", "gpt-6.2-sol")
 
     assert :ok = Journal.write_journal(paths, journal)
     assert :ok = Journal.write_secret(paths, secret)
@@ -89,7 +89,7 @@ defmodule CodexPooler.Dev.CodexCompactionSmokeFixtureTest do
     assert {:ok, acquired} = CodexCompactionSmokeFixture.acquire(options)
     assert acquired.status == "ready"
     assert acquired.run_id == context.run_id
-    assert acquired.model == "gpt-6-sol"
+    assert acquired.model == "gpt-6.2-sol"
     assert_safe_public_status(acquired, context)
 
     paths = Journal.paths(context.root, context.run_id)
@@ -151,7 +151,27 @@ defmodule CodexPooler.Dev.CodexCompactionSmokeFixtureTest do
     assert codex_model_info_violations(model) == []
     assert model["context_window"] == 128_000
     assert model["auto_compact_token_limit"] == 200
+    assert model["default_reasoning_level"] == "low"
+    assert Enum.any?(model["supported_reasoning_levels"], &(&1["effort"] == "high"))
 
+    assert {:ok, %{status: "released"}} = CodexCompactionSmokeFixture.release(options)
+  end
+
+  @tag :unix_integration
+  test "a client lane can raise its own auto-compaction threshold", context do
+    options = Keyword.put(fixture_options(context), :auto_compact_token_limit, 10_000)
+    assert {:ok, acquired} = CodexCompactionSmokeFixture.acquire(options)
+    assert {:ok, secret} = Journal.read_secret(Journal.paths(context.root, context.run_id), context.run_id)
+
+    assert %Model{metadata: metadata} = Repo.get_by(Model, pool_id: secret["pool_id"])
+    assert get_in(metadata, ["source_assignment_models", acquired.assignment_id, "auto_compact_token_limit"]) == 10_000
+
+    conn =
+      Phoenix.ConnTest.build_conn()
+      |> Plug.Conn.put_req_header("authorization", "Bearer " <> secret["api_key"])
+      |> Phoenix.ConnTest.dispatch(CodexPoolerWeb.Endpoint, :get, "/backend-api/codex/models")
+
+    assert %{"models" => [%{"auto_compact_token_limit" => 10_000}]} = Phoenix.ConnTest.json_response(conn, 200)
     assert {:ok, %{status: "released"}} = CodexCompactionSmokeFixture.release(options)
   end
 
@@ -396,10 +416,10 @@ defmodule CodexPooler.Dev.CodexCompactionSmokeFixtureTest do
     paths = Journal.paths(context.root, context.run_id)
 
     assert {:ok, full} = CodexCompactionSmokeFixture.serving_override(Keyword.put(options, :mode, "full"))
-    assert %{status: "ready", run_id: run_id, model: "gpt-6-sol", serving_mode: "full", serving_override_id: override_id} = full
+    assert %{status: "ready", run_id: run_id, model: "gpt-6.2-sol", serving_mode: "full", serving_override_id: override_id} = full
     assert run_id == context.run_id
 
-    assert %ModelServingOverride{pool_id: pool_id, exposed_model_id: "gpt-6-sol", mode: "full"} =
+    assert %ModelServingOverride{pool_id: pool_id, exposed_model_id: "gpt-6.2-sol", mode: "full"} =
              Repo.get(ModelServingOverride, override_id)
 
     assert pool_id == acquired.pool_id
@@ -435,7 +455,7 @@ defmodule CodexPooler.Dev.CodexCompactionSmokeFixtureTest do
     now = DateTime.utc_now()
 
     Repo.insert_all(ModelServingOverride, [
-      %{pool_id: acquired.pool_id, exposed_model_id: "gpt-6-sol", mode: "full", created_at: now, updated_at: now}
+      %{pool_id: acquired.pool_id, exposed_model_id: "gpt-6.2-sol", mode: "full", created_at: now, updated_at: now}
     ])
 
     assert {:error, "fixture cleanup incomplete; metadata journal retained"} = CodexCompactionSmokeFixture.release(options)
@@ -460,6 +480,30 @@ defmodule CodexPooler.Dev.CodexCompactionSmokeFixtureTest do
              ])
 
     assert options[:run_id] == context.run_id
+
+    assert {:ok, :acquire, configured} =
+             CodexCompactionSmokeFixture.parse_args([
+               "acquire",
+               "--run-id",
+               context.run_id,
+               "--upstream-base-url",
+               "http://127.0.0.1:4567",
+               "--auto-compact-token-limit",
+               "10000"
+             ])
+
+    assert configured[:auto_compact_token_limit] == 10_000
+
+    assert {:error, "auto-compact token limit must be positive"} =
+             CodexCompactionSmokeFixture.parse_args([
+               "acquire",
+               "--run-id",
+               context.run_id,
+               "--upstream-base-url",
+               "http://127.0.0.1:4567",
+               "--auto-compact-token-limit",
+               "0"
+             ])
 
     assert {:ok, :status, _} =
              CodexCompactionSmokeFixture.parse_args(["status", "--run-id", context.run_id])

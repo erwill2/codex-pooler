@@ -115,6 +115,47 @@ defmodule CodexPooler.Gateway.Runtime.Dispatch.RouteState do
   def put_candidates(%__MODULE__{} = route_state, candidates) when is_list(candidates),
     do: %{route_state | candidates: candidates}
 
+  @doc """
+  Records the identities at their operator usage cap in this request, including
+  one kept by the running-turn exemption, so automatic redemption never makes
+  any of them its target.
+  """
+  @spec put_usage_capped_identity_ids(t(), [Ecto.UUID.t()]) :: t()
+  def put_usage_capped_identity_ids(%__MODULE__{} = route_state, identity_ids) when is_list(identity_ids),
+    do: %{route_state | extensions: Map.put(route_state.extensions, :usage_capped_identity_ids, MapSet.new(identity_ids))}
+
+  @spec usage_capped_identity?(t() | term(), Ecto.UUID.t() | term()) :: boolean()
+  def usage_capped_identity?(%__MODULE__{extensions: extensions}, identity_id),
+    do: extensions |> Map.get(:usage_capped_identity_ids, MapSet.new()) |> MapSet.member?(identity_id)
+
+  def usage_capped_identity?(_route_state, _identity_id), do: false
+
+  @type filter_exclusion :: %{required(:reason) => String.t(), required(:reason_codes) => [String.t()], optional(:observed_capacity_reason_codes) => [String.t()]}
+
+  @spec clear_filter_exclusions(t()) :: t()
+  def clear_filter_exclusions(%__MODULE__{} = state),
+    do: %{state | extensions: Map.delete(state.extensions, :filter_exclusions)}
+
+  @spec record_filter_exclusions(t(), [candidate()], [candidate()], String.t(), %{optional(Ecto.UUID.t()) => filter_exclusion()}) :: t()
+  def record_filter_exclusions(%__MODULE__{} = state, before, after_candidates, reason, details \\ %{}) do
+    kept = MapSet.new(after_candidates, fn {assignment, _identity} -> assignment.id end)
+
+    dropped =
+      before
+      |> Enum.reject(fn {assignment, _identity} -> MapSet.member?(kept, assignment.id) end)
+      |> Map.new(fn {assignment, _identity} -> {assignment.id, Map.get(details, assignment.id, %{reason: reason, reason_codes: []})} end)
+
+    if map_size(dropped) == 0,
+      do: state,
+      else: %{state | extensions: Map.update(state.extensions, :filter_exclusions, dropped, &Map.merge(dropped, &1))}
+  end
+
+  @spec filter_exclusion(t() | nil, Ecto.UUID.t()) :: filter_exclusion()
+  def filter_exclusion(%__MODULE__{extensions: extensions}, assignment_id),
+    do: extensions |> Map.get(:filter_exclusions, %{}) |> Map.get(assignment_id, %{reason: "candidate_unavailable", reason_codes: []})
+
+  def filter_exclusion(nil, _assignment_id), do: %{reason: "candidate_unavailable", reason_codes: []}
+
   @spec put_saved_reset_auto_cohort(t(), [candidate()]) :: t()
   def put_saved_reset_auto_cohort(%__MODULE__{} = route_state, candidates)
       when is_list(candidates),

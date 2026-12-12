@@ -17,6 +17,7 @@ defmodule CodexPooler.Gateway.Runtime.Dispatch.SelectedCandidateContext do
     :auth,
     :endpoint,
     :payload,
+    :prepared_native_payloads,
     :model,
     :reserved,
     :request_options,
@@ -42,6 +43,7 @@ defmodule CodexPooler.Gateway.Runtime.Dispatch.SelectedCandidateContext do
           auth: CodexPooler.Access.auth_context(),
           endpoint: String.t(),
           payload: map(),
+          prepared_native_payloads: CodexPooler.Gateway.Runtime.Dispatch.PreparedNativePayloads.t() | nil,
           model: Model.t(),
           reserved: Accounting.request_result_row(),
           request_options: RequestOptions.t(),
@@ -69,6 +71,7 @@ defmodule CodexPooler.Gateway.Runtime.Dispatch.SelectedCandidateContext do
       auth: context.auth,
       endpoint: context.endpoint,
       payload: context.payload,
+      prepared_native_payloads: context.prepared_native_payloads,
       model: context.model,
       reserved: context.reserved,
       request_options: context.request_options,
@@ -81,6 +84,7 @@ defmodule CodexPooler.Gateway.Runtime.Dispatch.SelectedCandidateContext do
       allow_retry?: allow_retry?,
       routing_attempt_metadata: selection.attempt_metadata,
       route_class: selection.route_class,
+      routing_circuit_state: selection.circuit_state,
       routing_circuit_admission: selection.circuit_admission,
       client_retry_dispatch_authority: context.client_retry_dispatch_authority
     }

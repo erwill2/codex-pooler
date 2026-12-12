@@ -354,7 +354,7 @@ defmodule CodexPooler.Admin.Stats.PoolUsage do
     }
   end
 
-  defp decimal_integer(%Decimal{} = value), do: value |> Decimal.round(0) |> Decimal.to_integer()
+  defp decimal_integer(%Decimal{} = value), do: Aggregates.decimal_to_integer(value)
   defp decimal_integer(value), do: non_negative(value)
   defp non_negative(value) when is_integer(value), do: max(value, 0)
   defp non_negative(value) when is_float(value), do: max(round(value), 0)
@@ -396,7 +396,9 @@ defmodule CodexPooler.Admin.Stats.PoolUsage do
         ended_at
       )
 
-    token_histograms = pool_token_histograms(pool_ids, settlement_usage_buckets, ended_at, window)
+    labels = pool_histogram_labels(started_at, ended_at, window)
+
+    token_histograms = pool_token_histograms(pool_ids, settlement_usage_buckets, labels, window)
 
     request_histograms =
       pool_request_histograms(
@@ -407,7 +409,7 @@ defmodule CodexPooler.Admin.Stats.PoolUsage do
           ended_at,
           pool_bucket_granularity(window)
         ),
-        ended_at,
+        labels,
         window
       )
 
@@ -446,12 +448,17 @@ defmodule CodexPooler.Admin.Stats.PoolUsage do
     DateTime.add(ended_at, -pool_window_seconds(window), :second)
   end
 
+  defp pool_bucket_granularity(:one_hour), do: :five_minutes
   defp pool_bucket_granularity(:seven_days), do: :day
   defp pool_bucket_granularity(_window), do: :hour
 
-  defp pool_token_histograms(pool_ids, settlements, ended_at, window) do
-    labels = Buckets.labels(%{window: window, ended_at: ended_at})
+  defp pool_histogram_labels(_started_at, ended_at, :seven_days),
+    do: Buckets.labels(%{window: :seven_days, ended_at: ended_at})
 
+  defp pool_histogram_labels(started_at, ended_at, window),
+    do: Buckets.stats_labels(%{window: window, started_at: started_at, ended_at: ended_at})
+
+  defp pool_token_histograms(pool_ids, settlements, labels, window) do
     entries_by_pool_bucket =
       Enum.group_by(settlements, fn settlement ->
         {settlement.pool_id, Buckets.label(settlement.bucket, window)}
@@ -472,9 +479,7 @@ defmodule CodexPooler.Admin.Stats.PoolUsage do
     end)
   end
 
-  defp pool_request_histograms(pool_ids, request_counts, ended_at, window) do
-    labels = Buckets.labels(%{window: window, ended_at: ended_at})
-
+  defp pool_request_histograms(pool_ids, request_counts, labels, window) do
     requests_by_pool_bucket =
       Map.new(request_counts, fn row ->
         {{row.pool_id, Buckets.label(row.bucket, window)}, row.requests}

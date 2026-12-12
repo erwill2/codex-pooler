@@ -8,7 +8,8 @@ defmodule CodexPooler.Alerts.Incidents.IncidentLifecycle do
 
   alias CodexPooler.Alerts.Schemas.{
     AlertIncident,
-    AlertIncidentTarget
+    AlertIncidentTarget,
+    AlertRule
   }
 
   alias CodexPooler.Alerts.Incidents.OnceOnlyIncidentLifecycle
@@ -121,6 +122,50 @@ defmodule CodexPooler.Alerts.Incidents.IncidentLifecycle do
         )
   end
 
+  @doc """
+  Retires the old condition's targets while the caller holds the rule row lock.
+  Evaluation takes that lock and rechecks its rule snapshot before recording
+  each candidate, so an earlier write finishes before this retirement and a
+  later stale candidate cannot recreate targets. Incident locks precede target
+  writes on both paths.
+  """
+  @spec retire_rule_targets(Ecto.UUID.t(), DateTime.t()) :: :ok
+  def retire_rule_targets(rule_id, timestamp) do
+    {:ok, :ok} =
+      NotificationEvents.invalidate_after_cascade({:rule, rule_id}, fn ->
+        retire_locked_rule_targets(rule_id, timestamp)
+        {:ok, :ok}
+      end)
+
+    :ok
+  end
+
+  defp retire_locked_rule_targets(rule_id, timestamp) do
+    incidents =
+      Repo.all(
+        from incident in AlertIncident,
+          as: :incident,
+          where: incident.state in ^@unresolved_states,
+          where: exists(from target in AlertIncidentTarget, where: target.incident_id == parent_as(:incident).id and target.rule_id == ^rule_id and is_nil(target.resolved_at), select: 1),
+          order_by: [asc: incident.id],
+          lock: "FOR UPDATE"
+      )
+
+    Enum.each(incidents, fn incident ->
+      Repo.delete_all(from target in AlertIncidentTarget, where: target.incident_id == ^incident.id and target.rule_id == ^rule_id and is_nil(target.resolved_at))
+
+      unless active_target?(incident.id) do
+        resolve_incident(incident, timestamp)
+      end
+    end)
+
+    :ok
+  end
+
+  defp active_target?(incident_id) do
+    Repo.exists?(from target in AlertIncidentTarget, join: rule in AlertRule, on: rule.id == target.rule_id, where: target.incident_id == ^incident_id and is_nil(target.resolved_at) and rule.state == "active")
+  end
+
   defp resolve_orphaned_incident(%AlertIncident{} = incident, timestamp) do
     incident
     |> AlertIncident.changeset(%{
@@ -153,9 +198,32 @@ defmodule CodexPooler.Alerts.Incidents.IncidentLifecycle do
 
   defp clear_incident_condition_in_transaction(clear) do
     case unresolved_incident_for_update(clear.dedupe_key) do
-      %AlertIncident{} = incident -> resolve_incident(incident, clear.cleared_at)
+      %AlertIncident{} = incident -> clear_incident(incident, Map.get(clear, :rule_id), clear.cleared_at)
       nil -> nil
     end
+  end
+
+  # An evaluator clear speaks for one rule only. Incidents aggregate the targets of every rule
+  # sharing a dedupe key, so a rule whose own condition no longer holds retires just its targets;
+  # the incident resolves once no active rule still owns an unresolved target. A clear without a
+  # rule (manual or whole-condition callers) resolves the incident outright.
+  defp clear_incident(incident, nil, timestamp), do: resolve_incident(incident, timestamp)
+
+  defp clear_incident(incident, rule_id, timestamp) do
+    {retired, _rows} =
+      AlertIncidentTarget
+      |> where([target], target.incident_id == ^incident.id and target.rule_id == ^rule_id and is_nil(target.resolved_at))
+      |> Repo.update_all(set: [resolved_at: timestamp, updated_at: timestamp])
+
+    cond do
+      active_target?(incident.id) -> nil
+      retired > 0 or not unresolved_target?(incident.id) -> resolve_incident(incident, timestamp)
+      true -> nil
+    end
+  end
+
+  defp unresolved_target?(incident_id) do
+    Repo.exists?(from target in AlertIncidentTarget, where: target.incident_id == ^incident_id and is_nil(target.resolved_at))
   end
 
   defp rollback_on_error({:ok, result}), do: result

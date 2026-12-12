@@ -15,7 +15,7 @@ defmodule CodexPooler.Gateway.Runtime.Finalization.AttemptSettlement do
   alias CodexPooler.Gateway.Persistence.CodexTurn
   alias CodexPooler.Gateway.Persistence.SessionContinuity
   alias CodexPooler.Gateway.Persistence.SessionContinuity.OwnerWitness
-  alias CodexPooler.Gateway.Runtime.Finalization.SettlementRetry
+  alias CodexPooler.Gateway.Runtime.Finalization.{InterruptionOutcome, SettlementRetry}
   alias CodexPooler.Repo
 
   @type attrs :: %{optional(atom()) => term()}
@@ -112,6 +112,16 @@ defmodule CodexPooler.Gateway.Runtime.Finalization.AttemptSettlement do
     :finalize_partial_stream_failure
     |> SettlementRetry.run(request, attempt, fn -> Accounting.finalize_partial_stream_failure_with_disposition(request, attempt, usage, attrs) end)
     |> accounting_result(:finalize_partial_stream_failure, request, attempt)
+  end
+
+  @doc false
+  @spec reconcile(Request.t(), Attempt.t(), attrs(), OwnerWitness.t(), [SettlementRetry.option()]) :: finalization_result()
+  def reconcile(request, attempt, attrs, owner_witness, retry_options \\ []) do
+    attrs = complete_turn_before_commit(Map.new(attrs), nil, nil, attempt, owner_witness)
+
+    :reconcile_retained_usage
+    |> SettlementRetry.run(request, attempt, fn -> Accounting.reconcile_request_with_disposition(request, attempt, attrs) end, retry_options)
+    |> accounting_result(:reconcile_retained_usage, request, attempt)
   end
 
   @spec record_retryable_failure(Request.t(), Attempt.t(), attrs()) :: settlement_result()
@@ -221,9 +231,11 @@ defmodule CodexPooler.Gateway.Runtime.Finalization.AttemptSettlement do
   # turn is still in progress (findings#288). Accounting runs the callback
   # only for the current generation: a stale generation writes nothing, and
   # its turn belongs to the generation that replaced it.
-  defp complete_turn_before_commit(attrs, status, error_code, attempt, owner_witness) do
+  defp complete_turn_before_commit(attrs, _status, _error_code, attempt, owner_witness) do
     Map.put(attrs, :before_commit, fn result ->
-      SessionContinuity.complete_codex_turn({:ok, result}, status, error_code, attempt, owner_witness)
+      request = result.request
+      status = if request.status == "succeeded", do: CodexTurn.succeeded_status(), else: partial_stream_turn_status(request.last_error_code)
+      SessionContinuity.complete_codex_turn({:ok, result}, status, request.last_error_code, attempt, owner_witness)
       :ok
     end)
   end
@@ -264,12 +276,9 @@ defmodule CodexPooler.Gateway.Runtime.Finalization.AttemptSettlement do
     FailureResponse.accounting_failure(operation, request, attempt, reason)
   end
 
-  defp partial_stream_turn_status("client_disconnected"), do: CodexTurn.interrupted_status()
-  defp partial_stream_turn_status(:client_disconnected), do: CodexTurn.interrupted_status()
-  # A rollout drain ends the turn the same way owner-side drain finalization
-  # does (`Finalization.Interruption.terminal_turn_status/1`): interrupted, not
-  # failed. The upstream did nothing wrong.
-  defp partial_stream_turn_status("owner_drained"), do: CodexTurn.interrupted_status()
-  defp partial_stream_turn_status(:owner_drained), do: CodexTurn.interrupted_status()
-  defp partial_stream_turn_status(_error_code), do: CodexTurn.failed_status()
+  defp partial_stream_turn_status(error_code) do
+    if InterruptionOutcome.interrupted_error_code?(error_code),
+      do: CodexTurn.interrupted_status(),
+      else: CodexTurn.failed_status()
+  end
 end

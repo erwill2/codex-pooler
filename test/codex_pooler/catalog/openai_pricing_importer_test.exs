@@ -2,7 +2,7 @@ defmodule CodexPooler.Catalog.OpenAIPricingImporterTest do
   use CodexPooler.DataCase, async: false
 
   alias CodexPooler.Accounting
-  alias CodexPooler.Catalog.{OpenAIPricingImporter, PricingSnapshot}
+  alias CodexPooler.Catalog.{OpenAIPricingImporter, OpenAIPricingPreflight, PricingSnapshot}
   alias CodexPooler.FakeUpstream
   alias CodexPooler.Repo
   alias CodexPooler.UpstreamConnPoolTelemetry
@@ -21,6 +21,226 @@ defmodule CodexPooler.Catalog.OpenAIPricingImporterTest do
     def run(request) do
       {request, %Req.HTTPError{protocol: :http1, reason: "credential-bearing transport detail"}}
     end
+  end
+
+  test "preflight rejects unrepresentable snapshot rates before replacing a valid catalog" do
+    identifier = "sample-rate-range"
+    bucket = ["models", identifier, "prices", "standard", "default"]
+    limit = Integer.pow(10, 21)
+
+    payload =
+      valid_payload(identifier)
+      |> put_in(bucket ++ ["output"], limit - 1)
+      |> put_in(bucket ++ ["input"], 0.1234567896)
+      |> put_in(bucket ++ ["cache_write"], 0.1234567896)
+
+    assert {:ok, %{inserted: 1}} = OpenAIPricingImporter.import_file(write_json!(payload))
+    assert {:ok, %{inserted: 0}} = OpenAIPricingImporter.import_file(write_json!(payload))
+    original = Repo.get_by!(PricingSnapshot, model_identifier: identifier)
+    assert Decimal.equal?(original.output_token_micros, limit - 1)
+    assert Decimal.equal?(original.input_token_micros, Decimal.new("0.123456790"))
+    assert Decimal.equal?(original.cache_write_token_micros, Decimal.new("0.1234567896"))
+
+    next = payload_with_models("2026-07-29T00:00:00Z", ["sample-other-rate", identifier])
+
+    for field <- ~w(input cached_input output reasoning) do
+      candidate = put_in(next, bucket ++ [field], limit)
+      expected_path = Enum.join(bucket ++ [field], ".")
+      assert %{compatible?: false, errors: [%{code: :snapshot_rate_out_of_range, path: ^expected_path}]} = OpenAIPricingPreflight.validate_payload(candidate)
+      assert {:error, %{code: :incompatible_pricing_catalog}} = OpenAIPricingImporter.import_file(write_json!(candidate))
+    end
+
+    assert Repo.get_by!(PricingSnapshot, model_identifier: identifier) == original
+    refute Repo.get_by(PricingSnapshot, model_identifier: "sample-other-rate")
+  end
+
+  test "duration-specific cache write rates are immutable and idempotent snapshot semantics" do
+    identifier = "gpt-example-cache-writes"
+    path = ["models", identifier, "prices", "standard", "default"]
+    rates = %{"input" => 1, "cached_input" => 0.1, "output" => 2, "cache_write_30m" => 1.25, "cache_write_12h" => 2.5}
+    payload = put_in(v2_payload(identifier), path, rates)
+    assert {:ok, %{inserted: 1}} = OpenAIPricingImporter.import_file(write_json!(payload))
+    original = Repo.one!(from row in PricingSnapshot, where: row.model_identifier == ^identifier)
+    assert is_nil(original.cache_write_token_micros)
+    assert original.config["cache_write_rates"] == %{"30m" => "1.25", "12h" => "2.5"}
+    equivalent = put_in(payload, path ++ ["cache_write_30m"], 1.250)
+    assert {:ok, %{inserted: 0}} = OpenAIPricingImporter.import_file(write_json!(equivalent))
+
+    for field <- ~w(cache_write_30m cache_write_12h) do
+      for changed <- [Map.put(rates, field, 9), Map.delete(rates, field)] do
+        assert {:error, %{code: :concurrent_pricing_conflict}} = OpenAIPricingImporter.import_file(write_json!(put_in(payload, path, changed)))
+        assert persisted_snapshot_fields(Repo.get!(PricingSnapshot, original.id)) == persisted_snapshot_fields(original)
+      end
+
+      for value <- [nil, true, -1, "1"] do
+        assert {:error, %{code: :incompatible_pricing_catalog}} = OpenAIPricingImporter.import_file(write_json!(put_in(payload, path ++ [field], value)))
+        assert persisted_snapshot_fields(Repo.get!(PricingSnapshot, original.id)) == persisted_snapshot_fields(original)
+      end
+    end
+
+    assert Repo.aggregate(from(row in PricingSnapshot, where: row.model_identifier == ^identifier), :count) == 1
+  end
+
+  test "unspecified cache write duration stays unpriced without borrowing a historical generic rate" do
+    setup = accounting_setup()
+    old = setup.pricing |> Ecto.Changeset.change(effective_at: ~U[2026-07-27 00:00:00.000000Z], cache_write_token_micros: Decimal.new(99)) |> Repo.update!()
+    old = Repo.get!(PricingSnapshot, old.id)
+    identifier = setup.model.pricing_ref
+    rates = %{"input" => 1, "cached_input" => 0.1, "output" => 2, "cache_write_30m" => 1.25, "cache_write_12h" => 2.5}
+    payload = put_in(v2_payload(identifier), ["models", identifier, "prices", "standard", "default"], rates)
+    assert {:ok, %{price_version: version}} = OpenAIPricingImporter.import_file(write_json!(payload))
+
+    for written <- [nil, 0, 10] do
+      assert {:ok, reserved} = Accounting.reserve(setup.auth, setup.model, %{"model" => setup.model.exposed_model_id, "max_output_tokens" => 10}, %{correlation_id: "cache-duration-#{System.unique_integer([:positive])}"})
+      assert reserved.pricing_status == "priced"
+      assert reserved.pricing_snapshot.price_version == version
+      assert {:ok, attempt} = Accounting.create_attempt(reserved.request, setup.assignment)
+      usage = %{status: "usage_known", input_tokens: 100, cached_input_tokens: 20, output_tokens: 10, total_tokens: 110}
+      usage = if is_nil(written), do: usage, else: Map.put(usage, :cache_write_tokens, written)
+      assert {:ok, result} = Accounting.finalize_success(reserved.request, attempt, usage, %{response_status_code: 200})
+      snapshot = Repo.get!(PricingSnapshot, result.settlement.pricing_snapshot_id)
+      assert snapshot.price_version == version
+
+      if written == 10 do
+        assert result.settlement.details["pricing_status"] == "unpriced_missing_cache_write_rate"
+        assert is_nil(result.settlement.details["settled_cost_micros"])
+      else
+        assert result.settlement.details["pricing_status"] == "priced"
+        assert Decimal.equal?(result.settlement.settled_cost_micros, 102)
+      end
+    end
+
+    assert Repo.get!(PricingSnapshot, old.id) == old
+  end
+
+  test "revision 5 records immutable v2 rules and ignores timestamp layout and rule provenance" do
+    payload = v2_payload("gpt-example-a")
+    assert {:ok, %{inserted: 1, price_version: version}} = OpenAIPricingImporter.import_file(write_json!(payload))
+    assert version == payload["generated_at"] <> ":importer-format-5"
+    original = Repo.one!(from row in PricingSnapshot, where: row.model_identifier == "gpt-example-a")
+    assert original.config["catalog_schema_version"] == 2
+    assert original.config["context_pricing"]["long_context_input_tokens_gt"] == 500_000
+    assert original.config["context_pricing"]["version"] == 1
+    assert original.config["context_pricing"]["provenance"]["source_url"] == payload["source_url"]
+
+    changed =
+      payload
+      |> update_in(["models", "gpt-example-a"], &Map.delete(&1, "timestamp"))
+      |> put_in(["models", "gpt-example-a", "context_pricing", "tiers", "standard", "provenance", "locator"], "changed/source")
+
+    assert {:ok, %{inserted: 0}} = OpenAIPricingImporter.import_file(write_json!(changed))
+    assert persisted_snapshot_fields(Repo.get!(PricingSnapshot, original.id)) == persisted_snapshot_fields(original)
+    changed = put_in(changed, ["models", "gpt-example-a", "context_pricing", "tiers", "standard", "long_context_input_tokens_gt"], 272_000)
+    assert {:error, %{code: :concurrent_pricing_conflict}} = OpenAIPricingImporter.import_file(write_json!(changed))
+    assert persisted_snapshot_fields(Repo.get!(PricingSnapshot, original.id)) == persisted_snapshot_fields(original)
+  end
+
+  test "v2 model-only catalogs import with an empty tool collection but malformed tools fail" do
+    payload = v2_payload("gpt-example-no-tools") |> Map.put("tools", %{}) |> Map.put("tools_count", 0)
+    assert {:ok, %{inserted: 1}} = OpenAIPricingImporter.import_file(write_json!(payload))
+    assert {:ok, %{inserted: 0}} = OpenAIPricingImporter.import_file(write_json!(payload))
+    count = Repo.aggregate(PricingSnapshot, :count)
+
+    invalid_candidates =
+      Enum.map([nil, [], 0], &Map.put(payload, "tools", &1)) ++
+        Enum.map([nil, true, 0.0, "0", 1, -1], &Map.put(payload, "tools_count", &1)) ++
+        [
+          Map.delete(payload, "tools"),
+          Map.delete(payload, "tools_count"),
+          Map.put(payload, "unknown", true),
+          payload |> Map.put("models", %{}) |> Map.put("models_count", 0),
+          payload |> Map.put("tools", %{"example" => %{"unknown" => true}}) |> Map.put("tools_count", 1)
+        ]
+
+    for candidate <- invalid_candidates do
+      assert {:error, %{code: :incompatible_pricing_catalog}} = OpenAIPricingImporter.import_file(write_json!(candidate))
+      assert Repo.aggregate(PricingSnapshot, :count) == count
+    end
+
+    legacy = valid_payload("gpt-example-no-tools-legacy") |> Map.put("tools", %{}) |> Map.put("tools_count", 0)
+    assert {:error, %{code: :incompatible_pricing_catalog}} = OpenAIPricingImporter.import_file(write_json!(legacy))
+    assert Repo.aggregate(PricingSnapshot, :count) == count
+  end
+
+  test "legacy and v2 timestamp layouts import idempotently in both orders with mixed records" do
+    for schema <- [1, 2], first_clean? <- [false, true] do
+      identifier = "gpt-example-layout-#{schema}-#{first_clean?}"
+      payload = if schema == 1, do: valid_payload(identifier), else: v2_payload(identifier)
+      clean = update_in(payload, ["models", identifier], &Map.delete(&1, "timestamp"))
+      {first, second} = if first_clean?, do: {clean, payload}, else: {payload, clean}
+      assert {:ok, %{inserted: 1}} = OpenAIPricingImporter.import_file(write_json!(first))
+      assert {:ok, %{inserted: 0}} = OpenAIPricingImporter.import_file(write_json!(second))
+      snapshot = Repo.one!(from row in PricingSnapshot, where: row.model_identifier == ^identifier)
+      assert snapshot.config["catalog_schema_version"] == schema
+    end
+
+    mixed =
+      v2_payload("gpt-example-mixed-a")
+      |> put_in(["models", "gpt-example-mixed-b"], v2_payload("gpt-example-mixed-b")["models"]["gpt-example-mixed-b"] |> Map.delete("timestamp"))
+      |> Map.put("models_count", 2)
+
+    assert {:ok, %{inserted: 2}} = OpenAIPricingImporter.import_file(write_json!(mixed))
+  end
+
+  test "all v2 priced and unavailable buckets retain their tier descriptor and immutable generations" do
+    payload = v2_payload("gpt-example-generation")
+    model_path = ["models", "gpt-example-generation"]
+
+    payload =
+      put_in(payload, model_path ++ ["prices", "standard"], %{
+        "default" => %{"input" => 1, "output" => 2},
+        "short_context" => %{"input" => 1.0, "output" => 2.0},
+        "long_context" => %{"available" => false}
+      })
+
+    assert {:ok, %{inserted: 3}} = OpenAIPricingImporter.import_file(write_json!(payload))
+    original = Repo.all(from row in PricingSnapshot, where: row.model_identifier == "gpt-example-generation", order_by: row.id)
+    assert Enum.uniq(Enum.map(original, & &1.config["context_pricing"])) |> length() == 1
+    assert Enum.map(original, & &1.config["price_bucket"]) |> Enum.sort() == ~w(default long_context short_context)
+    next = payload |> Map.put("generated_at", "2026-07-29T00:00:00+00:00") |> update_in(model_path, &Map.delete(&1, "timestamp"))
+    assert {:ok, %{inserted: 3, price_version: "2026-07-29T00:00:00+00:00:importer-format-5"}} = OpenAIPricingImporter.import_file(write_json!(next))
+    assert Enum.map(original, &persisted_snapshot_fields(Repo.get!(PricingSnapshot, &1.id))) == Enum.map(original, &persisted_snapshot_fields/1)
+  end
+
+  test "invalid v2 catalogs cannot partially write and schema transitions with one identity conflict" do
+    identifier = "gpt-example-rejected"
+    payload = v2_payload(identifier)
+    count = Repo.aggregate(PricingSnapshot, :count)
+    rule_path = ["models", identifier, "context_pricing", "tiers", "standard"]
+
+    for invalid <- [nil, true, 0, -1, "500000", 500_000.0, 9_007_199_254_740_992] do
+      candidate = put_in(payload, rule_path ++ ["long_context_input_tokens_gt"], invalid)
+      assert {:error, %{code: :incompatible_pricing_catalog}} = OpenAIPricingImporter.import_file(write_json!(candidate))
+      assert Repo.aggregate(PricingSnapshot, :count) == count
+    end
+
+    for candidate <- [put_in(payload, ["models", identifier, "context_pricing"], nil), put_in(payload, ["models", identifier, "timestamp"], nil), Map.put(payload, "schema_version", nil)] do
+      assert {:error, %{code: :incompatible_pricing_catalog}} = OpenAIPricingImporter.import_file(write_json!(candidate))
+      assert Repo.aggregate(PricingSnapshot, :count) == count
+    end
+
+    assert {:ok, %{inserted: 1}} = OpenAIPricingImporter.import_file(write_json!(valid_payload(identifier)))
+    assert {:error, %{code: :concurrent_pricing_conflict}} = OpenAIPricingImporter.import_file(write_json!(payload))
+    assert Repo.aggregate(PricingSnapshot, :count) == count + 1
+  end
+
+  test "unknown observations and statuses are immutable semantics while provenance alone is ignored" do
+    payload = v2_payload("gpt-example-unknown")
+    rule_path = ["models", "gpt-example-unknown", "context_pricing", "tiers", "standard"]
+    provenance = get_in(payload, rule_path ++ ["provenance"])
+    rule = %{"status" => "unknown", "reason" => "unsupported_source", "observed_rules" => [%{"bucket" => "long_context", "operator" => "gte", "input_tokens" => 500_000}], "provenance" => provenance}
+    payload = put_in(payload, rule_path, rule)
+    assert {:ok, %{inserted: 1}} = OpenAIPricingImporter.import_file(write_json!(payload))
+
+    for change <- [Map.put(rule, "reason", "conflicting_source"), put_in(rule, ["observed_rules"], [%{"bucket" => "long_context", "operator" => "gt", "input_tokens" => 500_000}]), %{"status" => "uniform", "provenance" => provenance}] do
+      assert {:error, %{code: :concurrent_pricing_conflict}} = OpenAIPricingImporter.import_file(write_json!(put_in(payload, rule_path, change)))
+    end
+
+    changed = payload |> Map.put("source_url", "https://example.com/changed") |> put_in(rule_path ++ ["provenance", "evidence_sha256"], String.duplicate("b", 64))
+    assert {:ok, %{inserted: 0}} = OpenAIPricingImporter.import_file(write_json!(changed))
+    stored = Repo.one!(from row in PricingSnapshot, where: row.model_identifier == "gpt-example-unknown")
+    assert stored.config["context_pricing"]["provenance"]["source_url"] == payload["source_url"]
+    assert stored.config["context_pricing"]["provenance"]["evidence_sha256"] == provenance["evidence_sha256"]
   end
 
   test "bounds generic Req adapter exceptions as transport failures" do
@@ -216,6 +436,40 @@ defmodule CodexPooler.Catalog.OpenAIPricingImporterTest do
     assert :ok = FakeUpstream.verify!(upstream)
   end
 
+  test "imports token pricing alongside both generations of active and standby session rates" do
+    token = "sample-token-model"
+    published = "sample-session-pair"
+    current = "sample-session-with-conditions"
+    rates = %{"active_rate" => 0.05, "standby_rate" => 0.02}
+
+    session = %{
+      "categories" => ["realtime_audio"],
+      "category" => "realtime_audio",
+      "model" => published,
+      "pricing_types" => ["per_minute"],
+      "pricing_type" => "per_minute",
+      "prices" => %{"standard" => %{"default" => rates}}
+    }
+
+    qualified =
+      session
+      |> Map.put("model", current)
+      |> put_in(["prices", "standard", "default", "price_per_minute"], 0.05)
+      |> Map.put("session_billing", %{
+        "version" => 1,
+        "currency" => "USD",
+        "rate_unit" => "minute",
+        "billing_increment_seconds" => 1,
+        "standby_requires" => %{"transport" => "webrtc", "inference" => "paused"}
+      })
+
+    payload = v2_payload(token) |> Map.put("models_count", 3) |> put_in(["models", published], session) |> put_in(["models", current], qualified)
+    path = write_json!(payload)
+    assert {:ok, %{inserted: 1, skipped: 2, total: 3, price_version: version}} = OpenAIPricingImporter.import_file(path)
+    assert {:ok, %{inserted: 0, skipped: 2}} = OpenAIPricingImporter.import_file(path)
+    assert [^token] = Repo.all(from row in PricingSnapshot, where: row.price_version == ^version, select: row.model_identifier)
+  end
+
   test "malformed URL strings return bounded errors without writes" do
     before_count = Repo.aggregate(PricingSnapshot, :count)
 
@@ -235,9 +489,9 @@ defmodule CodexPooler.Catalog.OpenAIPricingImporterTest do
     assert Repo.aggregate(PricingSnapshot, :count) == before_count
   end
 
-  test "imports revision 2 rows from the immutable fixture idempotently" do
+  test "imports revision 5 rows from the immutable fixture idempotently" do
     assert {:ok, first} = OpenAIPricingImporter.import_file(@fixture)
-    assert first.price_version == "2026-07-28T17:25:03.915713Z:importer-format-2"
+    assert first.price_version == "2026-07-28T17:25:03.915713Z:importer-format-5"
     assert first.inserted == 208
     assert first.skipped == 90
 
@@ -249,7 +503,8 @@ defmodule CodexPooler.Catalog.OpenAIPricingImporterTest do
       Repo.all(from snapshot in PricingSnapshot, where: snapshot.price_version == ^first.price_version)
 
     assert length(rows) == 208
-    assert Enum.all?(rows, &(&1.config["importer_format_revision"] == "2"))
+    assert Enum.all?(rows, &(&1.config["importer_format_revision"] == "5"))
+    assert Enum.all?(rows, &(&1.config["catalog_schema_version"] == 1 and &1.config["context_pricing"] == %{"version" => 1, "status" => "legacy", "long_context_input_tokens_gt" => 272_000}))
     refute Enum.any?(rows, &(&1.config["service_tier"] == "fast"))
   end
 
@@ -269,15 +524,19 @@ defmodule CodexPooler.Catalog.OpenAIPricingImporterTest do
     assert_imported_target_settles("gpt-6.1-sol", default: "3240", priority: "6480")
   end
 
+  test "the vendored target prices gpt-6.3-astra requests at its standard and priority rates" do
+    assert_imported_target_settles("gpt-6.3-astra", default: "12960", priority: "25920")
+  end
+
   test "the vendored target imports every ultrafast context bucket including cache writes" do
     payload = @target |> File.read!() |> CodexPooler.JSON.decode!()
     assert {:ok, imported} = OpenAIPricingImporter.import_file(@target)
     rows = Repo.all(from row in PricingSnapshot, where: row.price_version == ^imported.price_version)
 
     for {bucket, rates} <- [
-          {"default", ["60.0", "6.0", "75.0", "300.0"]},
-          {"short_context", ["60.0", "6.0", "75.0", "300.0"]},
-          {"long_context", ["120.0", "12.0", "150.0", "450.0"]}
+          {"default", ["60.0", "6.0", "75.0", "150.0", "300.0"]},
+          {"short_context", ["60.0", "6.0", "75.0", "150.0", "300.0"]},
+          {"long_context", ["120.0", "12.0", "150.0", "300.0", "450.0"]}
         ] do
       assert source_rates(payload, "gpt-6-astra", "ultrafast", bucket) == Enum.map(rates, &Decimal.new/1)
       assert_snapshot_rates(rows, "gpt-6-astra", "ultrafast", rates, bucket)
@@ -294,9 +553,9 @@ defmodule CodexPooler.Catalog.OpenAIPricingImporterTest do
     rows = Repo.all(from row in PricingSnapshot, where: row.price_version == ^imported.price_version)
 
     for {bucket, rates} <- [
-          {"default", ["12.0", "0.6", "15.0", "60.0"]},
-          {"short_context", ["12.0", "0.6", "15.0", "60.0"]},
-          {"long_context", ["24.0", "1.2", "30.0", "90.0"]}
+          {"default", ["12.0", "0.6", "15.0", "30.0", "60.0"]},
+          {"short_context", ["12.0", "0.6", "15.0", "30.0", "60.0"]},
+          {"long_context", ["24.0", "1.2", "30.0", "60.0", "90.0"]}
         ] do
       assert source_rates(payload, "gpt-6.1-sol", "ultrafast", bucket) == Enum.map(rates, &Decimal.new/1)
       assert_snapshot_rates(rows, "gpt-6.1-sol", "ultrafast", rates, bucket)
@@ -307,12 +566,101 @@ defmodule CodexPooler.Catalog.OpenAIPricingImporterTest do
     assert_imported_target_settles("gpt-6.1-sol", ultrafast: "19440")
   end
 
-  test "malformed image batch rates reject the whole catalog without snapshot writes" do
+  test "Healthcare Standard cost stays unavailable while Fast settles in its context band" do
+    assert {:ok, %{price_version: version}} = OpenAIPricingImporter.import_file(@target)
+    %{pool: pool, authorization: authorization} = active_api_key_fixture()
+    {:ok, auth} = CodexPooler.Access.authenticate_authorization_header(authorization)
+    %{assignment: assignment} = upstream_assignment_fixture(pool)
+
+    payload = @target |> File.read!() |> CodexPooler.JSON.decode!()
+    healthcare = for {id, %{"category" => "healthcare_model_configurations"}} <- payload["models"], do: id
+    assert healthcare != []
+
+    for identifier <- healthcare do
+      model = model_fixture(pool, %{exposed_model_id: identifier, upstream_model_id: identifier, pricing_ref: "openai/#{identifier}"})
+
+      for tier <- ~w(default fast), {input, bucket} <- [{272_000, "default"}, {272_001, "long_context"}] do
+        payload = %{"model" => identifier, "service_tier" => tier}
+        assert {:ok, reserved} = Accounting.reserve(auth, model, payload, %{correlation_id: "healthcare-#{identifier}-#{tier}-#{input}"})
+        assert {:ok, attempt} = Accounting.create_attempt(reserved.request, assignment)
+        usage = %{status: "usage_known", input_tokens: input, output_tokens: 1, total_tokens: input + 1, service_tier: tier}
+        assert {:ok, %{settlement: settlement}} = Accounting.finalize_success(reserved.request, attempt, usage, %{response_status_code: 200})
+        assert settlement.details["price_bucket"] == bucket
+
+        if tier == "fast" do
+          snapshot = Repo.get!(PricingSnapshot, settlement.pricing_snapshot_id)
+          assert snapshot.model_identifier == identifier
+          assert snapshot.price_version == version
+          assert snapshot.config["service_tier"] == "priority"
+          assert settlement.details["pricing_status"] == "priced"
+          assert Decimal.gt?(settlement.settled_cost_micros, 0)
+        else
+          assert settlement.details["pricing_status"] == "unpriced_unavailable_price_bucket"
+          assert is_nil(settlement.details["settled_cost_micros"])
+          assert is_nil(settlement.pricing_snapshot_id)
+        end
+      end
+    end
+  end
+
+  test "the vendored target leaves ambiguous ultrafast and promotional rates unavailable" do
+    payload = @target |> File.read!() |> CodexPooler.JSON.decode!()
+    assert {:ok, imported} = OpenAIPricingImporter.import_file(@target)
+
+    rows =
+      Repo.all(from row in PricingSnapshot, where: row.price_version == ^imported.price_version)
+
+    for {model, %{"pricing_applicability" => applicability} = model_data} <- payload["models"] do
+      for {tier, %{"mode" => "skip"}} <- applicability["tiers"] do
+        refute Enum.any?(rows, fn row ->
+                 row.model_identifier == model and row.config["service_tier"] == tier
+               end)
+      end
+
+      for {tier, %{"mode" => "unavailable"}} <- applicability["tiers"] do
+        model_rows =
+          Enum.filter(rows, fn row ->
+            row.model_identifier == model and row.config["service_tier"] == tier
+          end)
+
+        assert model_rows != []
+        assert Enum.all?(model_rows, &(&1.config["availability"] == "unavailable"))
+        assert Enum.all?(model_rows, &(is_nil(&1.input_token_micros) and is_nil(&1.output_token_micros)))
+      end
+
+      for {tier, %{"mode" => "effective"} = rule} <- applicability["tiers"] do
+        model_rows =
+          Enum.filter(rows, fn row ->
+            row.model_identifier == model and row.config["service_tier"] == tier
+          end)
+
+        assert model_rows != []
+        assert Enum.all?(model_rows, &(&1.config["pricing_applicability"] == model_data["pricing_applicability"]))
+
+        expected_effective_at =
+          case rule["effective_at"] do
+            nil -> imported.price_version |> String.split(":importer-format-", parts: 2) |> hd()
+            value -> value
+          end
+
+        {:ok, expected_effective_at, _offset} = DateTime.from_iso8601(expected_effective_at)
+
+        assert Enum.all?(model_rows, &(DateTime.compare(&1.effective_at, expected_effective_at) == :eq))
+      end
+    end
+  end
+
+  test "malformed image modality rates reject the whole catalog without snapshot writes" do
     payload = @target |> File.read!() |> CodexPooler.JSON.decode!()
     count = Repo.aggregate(PricingSnapshot, :count)
 
-    for model <- ~w(gpt-image-2.5-flare gpt-image-2.5-sunburst), bucket <- ~w(image text) do
-      invalid = put_in(payload, ["models", model, "prices", "batch", bucket, "input"], "1")
+    for model <- ~w(gpt-image-2.6-flare gpt-image-2.6-sunburst),
+        tier <- ~w(standard batch),
+        bucket <- ~w(image text) do
+      # Batch is a synthetic variant when the published model has only Standard rates.
+      prices = payload["models"][model]["prices"]
+      candidate = put_in(payload, ["models", model, "prices"], Map.put_new(prices, "batch", prices["standard"]))
+      invalid = put_in(candidate, ["models", model, "prices", tier, bucket, "input"], "1")
 
       assert {:error, %{code: :incompatible_pricing_catalog}} =
                OpenAIPricingImporter.import_file(write_json!(invalid))
@@ -360,6 +708,58 @@ defmodule CodexPooler.Catalog.OpenAIPricingImporterTest do
     assert OpenAIPricingImporter.semantic_equal?(equal, left)
     refute OpenAIPricingImporter.semantic_equal?(left, extra)
     refute OpenAIPricingImporter.semantic_equal?(extra, left)
+  end
+
+  test "file preflight and import count a skipped alias pair like either single alias" do
+    prices = %{
+      "default" => %{"input" => 1, "output" => 2},
+      "inference" => %{"input" => 3, "output" => 4, "training" => 5}
+    }
+
+    for aliases <- [["fast"], ["priority"], ["fast", "priority"]] do
+      identifier = "skipped-alias-#{Enum.join(aliases, "-")}"
+      path = write_json!(valid_payload(identifier, Map.new(aliases, &{&1, prices})))
+      preflight = OpenAIPricingPreflight.validate_file(path)
+      assert {:ok, %{inserted: 1, skipped: 1, total: 2}} = OpenAIPricingImporter.import_file(path)
+      assert preflight.compatible?
+      assert preflight.summary.skipped_price_buckets == 1
+      assert length(preflight.warnings) == length(aliases)
+
+      snapshot = Repo.one!(from row in PricingSnapshot, where: row.model_identifier == ^identifier)
+      assert snapshot.config["service_tier"] == "priority"
+      assert snapshot.config["price_bucket"] == "default"
+      assert snapshot.config["availability"] == "priced"
+      assert Decimal.equal?(snapshot.input_token_micros, 1)
+      assert Decimal.equal?(snapshot.output_token_micros, 2)
+      assert {:ok, %{inserted: 0, skipped: 1, total: 1}} = OpenAIPricingImporter.import_file(path)
+      assert Repo.one!(from row in PricingSnapshot, where: row.model_identifier == ^identifier) == snapshot
+    end
+  end
+
+  test "skipped alias buckets preserve unavailable snapshots and separate model tier coverage" do
+    prices = %{
+      "default" => %{"available" => false},
+      "audio" => %{"output" => 2},
+      "text" => %{"input" => 1}
+    }
+
+    identifiers = ~w(first-skipped-model second-skipped-model)
+    payload = payload_with_models("2026-07-28T00:00:00Z", identifiers)
+    tiers = Map.new(~w(fast priority standard ultrafast), &{&1, prices})
+    payload = Enum.reduce(identifiers, payload, &put_in(&2, ["models", &1, "prices"], tiers))
+    path = write_json!(payload)
+    preflight = OpenAIPricingPreflight.validate_file(path)
+
+    assert {:ok, %{inserted: 6, skipped: 12, total: 18}} = OpenAIPricingImporter.import_file(path)
+    assert preflight.compatible?
+    assert preflight.summary == %{importable_rows: 6, priced_rows: 0, unavailable_rows: 6, skipped_models: 0, skipped_price_buckets: 12}
+    assert preflight.coverage.imported_price_buckets == %{"default" => 6, "short_context" => 0, "long_context" => 0}
+    assert length(preflight.warnings) == 16
+
+    rows = Repo.all(from row in PricingSnapshot, where: row.model_identifier in ^identifiers)
+    assert length(rows) == 6
+    assert Enum.sort(Enum.map(rows, &{&1.model_identifier, &1.config["service_tier"]})) == for(identifier <- identifiers, tier <- ~w(priority standard ultrafast), do: {identifier, tier})
+    assert Enum.all?(rows, &(&1.config["price_bucket"] == "default" and &1.config["availability"] == "unavailable" and is_nil(&1.input_token_micros) and is_nil(&1.output_token_micros)))
   end
 
   test "divergent aliases return bounded conflict and write nothing" do
@@ -517,7 +917,7 @@ defmodule CodexPooler.Catalog.OpenAIPricingImporterTest do
     refute Repo.exists?(from row in PricingSnapshot, where: row.model_identifier == "sample-model")
   end
 
-  test "revision 2 canonical import preserves revision 1 fast rows and attempt references" do
+  test "revision 5 canonical import preserves revision 1 fast rows and attempt references" do
     generated_at = "2026-07-30T10:00:00Z"
     legacy = seed_snapshot!("revision-model", generated_at, "fast", "1", 2)
 
@@ -541,7 +941,7 @@ defmodule CodexPooler.Catalog.OpenAIPricingImporterTest do
     assert {:ok, %{inserted: 1, price_version: version}} =
              OpenAIPricingImporter.import_file(write_json!(payload))
 
-    assert version == "#{generated_at}:importer-format-2"
+    assert version == "#{generated_at}:importer-format-5"
     assert Repo.get!(PricingSnapshot, legacy.id).config["service_tier"] == "fast"
     assert Repo.get!(CodexPooler.Accounting.Attempt, attempt.id).pricing_snapshot_id == legacy.id
 
@@ -785,6 +1185,35 @@ defmodule CodexPooler.Catalog.OpenAIPricingImporterTest do
     assert unboxed_snapshot_count([identifier]) == 1
   end
 
+  test "simultaneous v2 equivalent rule imports retain winner provenance through the unique index" do
+    identifier = "gpt-example-race-equivalent-#{System.unique_integer([:positive])}"
+    on_exit(fn -> cleanup_unboxed_snapshots([identifier]) end)
+    winner = v2_payload(identifier)
+    candidate = put_in(winner, ["models", identifier, "context_pricing", "tiers", "standard", "provenance", "locator"], "changed/source")
+    assert %{first: {:ok, %{inserted: 1}}, second: {:ok, %{inserted: 0}}} = run_concurrent_imports(write_json!(winner), write_json!(candidate))
+    assert unboxed_snapshot_count([identifier]) == 1
+    assert unboxed_snapshot!(identifier).config["context_pricing"]["provenance"]["locator"] == "example/standard"
+  end
+
+  test "simultaneous v2 cutoff conflict rolls back a preceding row despite equal rates" do
+    unique = System.unique_integer([:positive])
+    first_identifier = "a-example-race-#{unique}"
+    conflict_identifier = "z-example-race-#{unique}"
+    on_exit(fn -> cleanup_unboxed_snapshots([first_identifier, conflict_identifier]) end)
+    winner = v2_payload(conflict_identifier)
+
+    candidate =
+      winner
+      |> put_in(["models", conflict_identifier, "context_pricing", "tiers", "standard", "long_context_input_tokens_gt"], 272_000)
+      |> put_in(["models", first_identifier], v2_payload(first_identifier)["models"][first_identifier])
+      |> Map.put("models_count", 2)
+
+    assert %{first: {:ok, %{inserted: 1}}, second: {:error, %{code: :concurrent_pricing_conflict}}} = run_concurrent_imports(write_json!(winner), write_json!(candidate))
+    refute unboxed_snapshot_exists?(first_identifier)
+    assert unboxed_snapshot_count([conflict_identifier]) == 1
+    assert unboxed_snapshot!(conflict_identifier).config["context_pricing"]["long_context_input_tokens_gt"] == 500_000
+  end
+
   test "later divergent unique conflict rolls back an earlier candidate insert" do
     unique = System.unique_integer([:positive])
     first_identifier = "a-race-first-#{unique}"
@@ -900,6 +1329,12 @@ defmodule CodexPooler.Catalog.OpenAIPricingImporterTest do
     end
   end
 
+  defp v2_payload(identifier) do
+    valid_payload(identifier)
+    |> Map.put("schema_version", 2)
+    |> put_in(["models", identifier, "context_pricing"], %{"version" => 1, "tiers" => %{"standard" => %{"status" => "known", "long_context_input_tokens_gt" => 500_000, "provenance" => %{"locator" => "example/standard", "evidence_sha256" => String.duplicate("a", 64)}}}})
+  end
+
   defp valid_payload(
          identifier \\ "sample-model",
          tiers \\ %{"standard" => %{"default" => %{"input" => 1, "output" => 2}}},
@@ -994,7 +1429,7 @@ defmodule CodexPooler.Catalog.OpenAIPricingImporterTest do
   defp source_rates(payload, identifier, tier, price_bucket) do
     bucket = get_in(payload, ["models", identifier, "prices", tier, price_bucket])
 
-    Enum.map(["input", "cached_input", "cache_write", "output"], fn key ->
+    Enum.map(["input", "cached_input", "cache_write_30m", "cache_write_12h", "output"], fn key ->
       bucket |> Map.fetch!(key) |> decimal_from_json_number()
     end)
   end
@@ -1010,11 +1445,13 @@ defmodule CodexPooler.Catalog.OpenAIPricingImporterTest do
       end)
 
     assert snapshot
+    assert is_nil(snapshot.cache_write_token_micros)
 
     actual = [
       snapshot.input_token_micros,
       snapshot.cached_input_token_micros,
-      snapshot.cache_write_token_micros,
+      Decimal.new(snapshot.config["cache_write_rates"]["30m"]),
+      Decimal.new(snapshot.config["cache_write_rates"]["12h"]),
       snapshot.output_token_micros
     ]
 
@@ -1199,8 +1636,9 @@ defmodule CodexPooler.Catalog.OpenAIPricingImporterTest do
 
   defp write_raw!(raw) do
     path =
-      Path.join(System.tmp_dir!(), "pricing-importer-#{System.unique_integer([:positive])}.json")
+      Path.join(System.tmp_dir!(), "pricing-importer-#{Ecto.UUID.generate()}.json")
 
+    on_exit(fn -> File.rm(path) end)
     File.write!(path, raw)
     path
   end

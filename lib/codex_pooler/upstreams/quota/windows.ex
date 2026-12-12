@@ -15,6 +15,7 @@ defmodule CodexPooler.Upstreams.Quota.Windows do
     Quota.Windows.EvidenceStore,
     Quota.Windows.ExpiredPruning,
     Quota.Windows.Routing,
+    Quota.Windows.UsageCap,
     Quota.WindowSelector
   }
 
@@ -88,9 +89,10 @@ defmodule CodexPooler.Upstreams.Quota.Windows do
     else
       Enum.reduce(windows, Multi.new(), fn attrs, multi ->
         Multi.run(multi, {:quota_window, Evidence.identity_key(attrs)}, fn _repo, _changes ->
+          timestamp = now()
           # Reason: Multi callback normalizes quota evidence errors at the boundary.
           # credo:disable-for-next-line Credo.Check.Refactor.Nesting
-          case EvidenceStore.record_evidence(identity, attrs, now()) do
+          case EvidenceStore.record_evidence(identity, attrs, timestamp, timestamp, opts[:receipt_capacity]) do
             {:ok, window} -> {:ok, window}
             {:error, %Ecto.Changeset{} = changeset} -> {:error, changeset}
             {:error, errors} -> {:error, quota_window_error_changeset(identity, attrs, errors)}
@@ -349,6 +351,17 @@ defmodule CodexPooler.Upstreams.Quota.Windows do
   """
   @spec routing_account_denial(RoutingQuotaSnapshot.t() | nil) :: AccountDenial.t() | nil
   def routing_account_denial(snapshot), do: AccountDenial.active(snapshot)
+
+  @doc """
+  The operator usage cap in force for the snapshot's identity, or nil.
+  Deliberately separate from routing eligibility; see `UsageCap`.
+  """
+  @spec routing_usage_cap(RoutingQuotaSnapshot.t() | nil) :: UsageCap.t() | nil
+  def routing_usage_cap(snapshot), do: UsageCap.active(snapshot)
+
+  @doc "The operator usage cap's state for display; see `UsageCap.state/1`."
+  @spec routing_usage_cap_state(RoutingQuotaSnapshot.t() | nil) :: UsageCap.state()
+  def routing_usage_cap_state(snapshot), do: UsageCap.state(snapshot)
 
   @spec reject_superseded_primary_windows([Quota.AccountQuotaWindow.t()], DateTime.t()) ::
           [Quota.AccountQuotaWindow.t()]

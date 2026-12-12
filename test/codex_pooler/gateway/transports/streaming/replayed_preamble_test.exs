@@ -3,11 +3,11 @@ defmodule CodexPooler.Gateway.Transports.Streaming.ReplayedPreambleTest do
 
   alias CodexPooler.Gateway.Transports.Streaming.StreamProtocol
 
-  @created "event: response.created\ndata: {\"type\":\"response.created\"}\n\n"
-  @in_progress "event: response.in_progress\ndata: {\"type\":\"response.in_progress\"}\n\n"
-  @metadata "event: response.metadata\ndata: {\"type\":\"response.metadata\",\"response_id\":\"resp_fixture\"}\n\n"
-  @delta "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\"}\n\n"
-  @error "event: error\ndata: {\"type\":\"error\",\"error\":{\"code\":\"server_error\"}}\n\n"
+  @created ~s(event: response.created\ndata: {"type":"response.created"}\n\n)
+  @in_progress ~s(event: response.in_progress\ndata: {"type":"response.in_progress"}\n\n)
+  @metadata ~s(event: response.metadata\ndata: {"type":"response.metadata","response_id":"resp_fixture"}\n\n)
+  @delta ~s(event: response.output_text.delta\ndata: {"type":"response.output_text.delta"}\n\n)
+  @error ~s(event: error\ndata: {"type":"error","error":{"code":"server_error"}}\n\n)
 
   describe "retry_window_preamble_event?/1" do
     test "names attempt-local zero-output events and excludes internal metadata" do

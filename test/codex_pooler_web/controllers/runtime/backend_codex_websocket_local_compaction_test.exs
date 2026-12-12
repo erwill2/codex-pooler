@@ -38,9 +38,10 @@ defmodule CodexPoolerWeb.Runtime.BackendCodexWebsocketLocalCompactionTest do
 
   alias CodexPooler.Accounting.{Request, RequestClientRetryLink}
   alias CodexPooler.FakeUpstream
-  alias CodexPooler.Gateway.Persistence.CodexSession
+  alias CodexPooler.Gateway.Persistence.{BridgeOwnerLease, CodexSession}
   alias CodexPooler.Gateway.Transports.Websocket.WebsocketOwnerSession
   alias CodexPooler.Repo
+  alias CodexPoolerWeb.Runtime.MailboxLeaseLifecycleSupport
   alias CodexPoolerWeb.Runtime.WebsocketCleanupFence
   alias CodexPoolerWeb.WebsocketConnectionLogger
 
@@ -163,7 +164,7 @@ defmodule CodexPoolerWeb.Runtime.BackendCodexWebsocketLocalCompactionTest do
     first = prewarm!(first, turn)
     {first, opener} = send_turn!(first, opener_frame(turn))
     assert %{"type" => "response.completed", "response" => %{"id" => "resp_local_compaction_opener"}} = List.last(opener)
-    assert_receive {CodexPooler.Events, %{reason: "request_finalized", payload: %{"status" => "succeeded"}}}, @detection_timeout_ms
+    assert_request_finalized!(first, "succeeded")
 
     second = connect!(port, setup, turn, "compaction")
     steered = frame(turn, "turn", 0, [user_message("synthetic steered input")], %{"previous_response_id" => "resp_local_compaction_opener"})
@@ -173,13 +174,13 @@ defmodule CodexPoolerWeb.Runtime.BackendCodexWebsocketLocalCompactionTest do
     continuation = frame(turn, "turn", 0, [tool_result], %{"previous_response_id" => "resp_local_compaction_opener"})
     {second, continuation_events} = send_turn!(second, continuation)
     assert [native_previous_response_retry_event()] == continuation_events
-    assert_receive {CodexPooler.Events, %{reason: "request_finalized", payload: %{"status" => "failed"}}}, @detection_timeout_ms
+    assert_request_finalized!(second, "failed")
     drop!(second)
 
     resend = frame(turn, "turn", 0, history(turn) ++ [tool_call_item(), tool_result], %{})
     {first, resent} = send_turn!(first, resend)
     assert %{"type" => "response.completed", "response" => %{"id" => "resp_local_compaction_resend"}} = List.last(resent)
-    assert_receive {CodexPooler.Events, %{reason: "request_finalized", payload: %{"status" => "succeeded"}}}, @detection_timeout_ms
+    assert_request_finalized!(first, "succeeded")
 
     assert [_opener, _resend] = FakeUpstream.requests(upstream)
     assert FakeUpstream.websocket_connection_count(upstream) == 2
@@ -196,8 +197,9 @@ defmodule CodexPoolerWeb.Runtime.BackendCodexWebsocketLocalCompactionTest do
     first = prewarm!(first, turn)
     {first, opener} = send_turn!(first, opener_frame(turn))
     assert %{"type" => "response.completed"} = List.last(opener)
-    assert_receive {CodexPooler.Events, %{reason: "request_finalized", payload: %{"status" => "succeeded"}}}, @detection_timeout_ms
+    assert_request_finalized!(first, "succeeded")
     binding = owner_binding(first, owner_reader)
+    :ok = pause_owner_renewal!(binding)
 
     # The client's summarization request, on a new websocket. While the
     # provider holds its answer, and after the client dropped that websocket,
@@ -206,22 +208,25 @@ defmodule CodexPoolerWeb.Runtime.BackendCodexWebsocketLocalCompactionTest do
     second = send_frame!(second, summary_frame(turn))
     assert_receive {:fake_upstream_frame_barrier, 0, _handler, ^summary_hold}, @detection_timeout_ms
     assert owner_binding(first, owner_reader) == binding
+    heartbeat = assert_compaction_renews_lease!(second, binding)
     :ok = FakeUpstream.release_remaining_frames(upstream, summary_hold)
     {second, summary} = receive_turn!(second)
     assert_receive {:fake_upstream_frame_barrier, 3, _handler, ^summary_hold}, @detection_timeout_ms
     assert %{"type" => "response.completed", "response" => %{"id" => "resp_local_compaction_summary"}} = List.last(summary)
-    assert_receive {CodexPooler.Events, %{reason: "request_finalized", payload: %{"status" => "succeeded"}}}, @detection_timeout_ms
+    assert_request_finalized!(second, "succeeded")
 
     # The client drops the compaction's session, and its websocket with it:
     # nothing of that reaches the turn's socket.
+    assert_compaction_heartbeat_alive!(heartbeat)
     {:ok, drop_log} = with_info_log(fn -> drop!(second) end)
+    assert_compaction_heartbeat_stopped!(heartbeat)
     assert_turn_socket_untouched!(first, drop_log)
     assert owner_binding(first, owner_reader) == binding
 
     # The turn resumes on its first websocket, in the next context window.
     {first, resumed} = send_turn!(first, resumed_frame(turn))
     assert %{"type" => "response.completed", "response" => %{"id" => "resp_local_compaction_resumed"}} = List.last(resumed)
-    assert_receive {CodexPooler.Events, %{reason: "request_finalized", payload: %{"status" => "succeeded"}}}, @detection_timeout_ms
+    assert_request_finalized!(first, "succeeded")
 
     # One row per request, each served once in the Pool's mode: the opener
     # under the turn's claim, the summarization request under a compaction
@@ -315,10 +320,15 @@ defmodule CodexPoolerWeb.Runtime.BackendCodexWebsocketLocalCompactionTest do
   defp expected_claim_classes(:same_turn), do: ["codex-turn", "codex-request", "codex-resume", "codex-request", "codex-resume"]
   defp expected_claim_classes(:next_turn), do: ["codex-turn", "codex-request", "codex-resume", "codex-turn", "codex-request", "codex-resume"]
 
+  defp assert_request_finalized!(client, status) do
+    request_id = Repo.one!(from request in Request, where: request.pool_id == ^client.pool_id and request.id not in ^client.prior_request_ids, select: request.id)
+    assert_receive {CodexPooler.Events, %{reason: "request_finalized", payload: %{"request_id" => ^request_id, "status" => ^status}}}, @detection_timeout_ms
+  end
+
   defp serve_turn!(client, frame, response_id) do
     {client, events} = send_turn!(client, frame)
     assert %{"type" => "response.completed", "response" => %{"id" => ^response_id}} = List.last(events)
-    assert_receive {CodexPooler.Events, %{reason: "request_finalized", payload: %{"status" => "succeeded"}}}, @detection_timeout_ms
+    assert_request_finalized!(client, "succeeded")
     client
   end
 
@@ -402,6 +412,83 @@ defmodule CodexPoolerWeb.Runtime.BackendCodexWebsocketLocalCompactionTest do
   defp owner_reader(:off), do: nil
   defp owner_reader(:on), do: :local
 
+  defp pause_owner_renewal!(nil), do: :ok
+
+  defp pause_owner_renewal!(%{owner: owner}) do
+    # Keep the primary owner responsive and attached. The shared helper
+    # cancels its timer and drains an already delivered tick inside the owner,
+    # then restores its schedule once during teardown.
+    await_owner_idle!(owner, System.monotonic_time(:millisecond) + @detection_timeout_ms)
+    MailboxLeaseLifecycleSupport.suppress_owned_idle_renewal!(owner)
+  end
+
+  defp await_owner_idle!(owner, deadline) do
+    case :sys.get_state(owner, @detection_timeout_ms) do
+      %{active_turn: nil} ->
+        :ok
+
+      _state ->
+        assert System.monotonic_time(:millisecond) < deadline, "primary owner did not finish the opener"
+
+        receive do
+        after
+          5 -> await_owner_idle!(owner, deadline)
+        end
+    end
+  end
+
+  defp assert_compaction_renews_lease!(_client, nil), do: nil
+
+  defp assert_compaction_renews_lease!(client, %{owner: owner, lease: token}) do
+    state = socket_connection_state!(client.socket)
+    assert is_nil(Map.get(state, :websocket_owner_pid))
+    heartbeat = Map.get(state, :session_lease_heartbeat)
+    assert is_pid(heartbeat)
+    monitor = Process.monitor(heartbeat)
+
+    %{caller_pid: caller, session_id: session_id, renewal_token: renewal_token, renewal_ref: timer} =
+      :sys.replace_state(heartbeat, fn state ->
+        Process.cancel_timer(state.renewal_ref)
+        token = state.renewal_token
+
+        receive do
+          {:session_lease_heartbeat_renew, ^token} -> :ok
+        after
+          0 -> :ok
+        end
+
+        state
+      end)
+
+    assert caller == client.socket
+    assert session_id == state.codex_session.id
+    assert is_reference(renewal_token)
+    assert is_reference(timer)
+    before_renewal = Repo.get!(CodexSession, session_id)
+
+    # Deliver the actual scheduled message while the provider holds the
+    # summary. The persisted renewal uses the real shared database boundary.
+    send(heartbeat, {:session_lease_heartbeat_renew, renewal_token})
+    assert %{renewal_token: next_token} = :sys.get_state(heartbeat)
+    assert next_token != renewal_token
+    session = Repo.get!(CodexSession, session_id)
+    lease = Repo.one!(from lease in BridgeOwnerLease, where: lease.codex_session_id == ^session_id and lease.lease_token == ^token)
+    assert DateTime.compare(session.owner_lease_expires_at, before_renewal.owner_lease_expires_at) == :gt
+    assert session.owner_lease_expires_at == lease.expires_at
+    assert session.owner_lease_token == token
+    assert %{owner_renewal_ms: 0, owner_renewal_ref: nil} = :sys.get_state(owner, @detection_timeout_ms)
+    {heartbeat, monitor}
+  end
+
+  defp assert_compaction_heartbeat_stopped!(nil), do: :ok
+
+  defp assert_compaction_heartbeat_stopped!({heartbeat, monitor}) do
+    assert_receive {:DOWN, ^monitor, :process, ^heartbeat, :normal}, @detection_timeout_ms
+  end
+
+  defp assert_compaction_heartbeat_alive!(nil), do: :ok
+  defp assert_compaction_heartbeat_alive!({heartbeat, _monitor}), do: assert(Process.alive?(heartbeat))
+
   defp owner_binding(_client, nil), do: nil
 
   defp owner_binding(client, :local) do
@@ -484,7 +571,7 @@ defmodule CodexPoolerWeb.Runtime.BackendCodexWebsocketLocalCompactionTest do
 
     {conn, websocket, ref, _response_headers} = public_websocket_connect_with_request_headers!(port, setup, turn.thread, @turn_path, headers)
     socket = WebsocketCleanupFence.await_new_listener_socket!(before)
-    %{conn: conn, websocket: websocket, ref: ref, socket: socket}
+    %{conn: conn, websocket: websocket, ref: ref, socket: socket, pool_id: setup.pool.id}
   end
 
   defp drop!(client) do
@@ -628,6 +715,8 @@ defmodule CodexPoolerWeb.Runtime.BackendCodexWebsocketLocalCompactionTest do
   defp send_turn!(client, frame), do: client |> send_frame!(frame) |> receive_turn!()
 
   defp send_frame!(client, frame) do
+    prior_request_ids = Repo.all(from request in Request, where: request.pool_id == ^client.pool_id, select: request.id)
+    client = Map.put(client, :prior_request_ids, prior_request_ids)
     {conn, websocket} = public_websocket_send_text!(client.conn, client.websocket, client.ref, frame)
     %{client | conn: conn, websocket: websocket}
   end

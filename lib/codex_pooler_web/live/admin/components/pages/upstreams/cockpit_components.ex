@@ -29,6 +29,8 @@ defmodule CodexPoolerWeb.Admin.UpstreamCockpitComponents do
   attr :saved_reset_policy_form, :any, required: true
   attr :editing_provider_credits_policy, :map, default: nil
   attr :provider_credits_policy_form, :any, default: nil
+  attr :editing_usage_cap_policy, :map, default: nil
+  attr :usage_cap_policy_form, :any, default: nil
   attr :confirming_saved_reset_redemption, :map, default: nil
   attr :selected_request_log, :map, default: nil
   attr :refresh_data_message, :string, default: nil
@@ -38,6 +40,7 @@ defmodule CodexPoolerWeb.Admin.UpstreamCockpitComponents do
   attr :uploads, :map, required: true
   attr :datetime_preferences, :map, required: true
 
+  @spec cockpit_page(map()) :: Phoenix.LiveView.Rendered.t()
   def cockpit_page(assigns) do
     ~H"""
     <div id="request-log-detail-drawer-root" class="drawer drawer-end">
@@ -58,8 +61,8 @@ defmodule CodexPoolerWeb.Admin.UpstreamCockpitComponents do
           <AdminComponents.saved_reset_connection_notice id="saved-reset-connection-cockpit" in_flight={match?(%{saved_reset_operation: %{open?: true}}, @cockpit)} />
           <AdminComponents.page_header
             id="upstream-cockpit-page-header"
-            title="Upstream health"
-            description="One upstream account up close: serving state, quota evidence, and its recovery actions."
+            title={gettext("Upstream health")}
+            description={gettext("One upstream account up close: serving state, quota evidence, and its recovery actions.")}
           />
 
           <AuthJsonDialog.auth_json_import_dialog
@@ -71,6 +74,7 @@ defmodule CodexPoolerWeb.Admin.UpstreamCockpitComponents do
           />
 
           <Dialogs.oauth_relink_dialog
+            return_focus_id={"cockpit-oauth-relink-upstream-account-#{@cockpit.identity.id}"}
             account_label={@cockpit.header.title}
             oauth_relinking={@oauth_relinking}
             oauth_relink_form={@oauth_relink_form}
@@ -88,6 +92,7 @@ defmodule CodexPoolerWeb.Admin.UpstreamCockpitComponents do
             id_prefix="upstream-cockpit"
             identity_observability={@cockpit.header.identity_observability}
             reauth_required?={@cockpit.flags.reauth_required?}
+            relink_identity_id={if Map.get(@cockpit, :can_relink?, false) && @cockpit.actions.oauth_relink.available?, do: @cockpit.identity.id}
           />
 
           <UsagePollPause.usage_poll_pause id_prefix="upstream-cockpit" pause={Map.get(@cockpit, :usage_poll_pause)} />
@@ -116,7 +121,8 @@ defmodule CodexPoolerWeb.Admin.UpstreamCockpitComponents do
                 saved_reset_policy_form={@saved_reset_policy_form}
                 datetime_preferences={@datetime_preferences}
               />
-              <UpstreamPageComponents.provider_credits_policy_dialog account={@editing_provider_credits_policy} form={@provider_credits_policy_form} />
+              <UpstreamPageComponents.provider_credits_policy_dialog account={@editing_provider_credits_policy} account_label={@editing_provider_credits_policy && @editing_provider_credits_policy.header.title} form={@provider_credits_policy_form} />
+              <UpstreamPageComponents.usage_cap_policy_dialog account={@editing_usage_cap_policy} account_label={@editing_usage_cap_policy && @editing_usage_cap_policy.header.title} form={@usage_cap_policy_form} />
               <Charts.request_section
                 cockpit={@cockpit}
                 refresh_data_message={@refresh_data_message}

@@ -229,12 +229,13 @@ defmodule CodexPooler.Gateway.Runtime.Finalization.Streaming do
         %ResponseContext{context: context, response: response} = response_context,
         opts
       ) do
+    websocket_attempt_metadata = upstream_websocket_attempt_metadata(response_context)
+    failure = source_terminal_failure(failure, websocket_attempt_metadata)
     code = stream_failure_code(failure, context)
     health_code = stream_health_code(failure, code)
     failure = %{failure | code: code}
-    route_health = Keyword.get(opts, :route_health, fn -> record_terminal_health_failure(health_code, response.headers, context) end)
+    route_health = Keyword.get(opts, :route_health, fn -> record_terminal_failure_health(failure, health_code, response.headers, context) end)
 
-    websocket_attempt_metadata = upstream_websocket_attempt_metadata(response_context)
     transports = resolved_transports(response_context, websocket_attempt_metadata)
 
     result =
@@ -322,8 +323,9 @@ defmodule CodexPooler.Gateway.Runtime.Finalization.Streaming do
         stream_state \\ nil
       ) do
     websocket_attempt_metadata = upstream_websocket_attempt_metadata(response_context)
-    terminal_failure = Map.get(websocket_attempt_metadata, :tool_completion_failure) || terminal_failure_reason(reason)
-    reason = if Map.get(websocket_attempt_metadata, :tool_completion_failure), do: {:terminal_stream_failure, terminal_failure}, else: reason
+    bridge_terminal_failure = Map.get(websocket_attempt_metadata, :terminal_failure)
+    terminal_failure = source_terminal_failure(bridge_terminal_failure || terminal_failure_reason(reason), websocket_attempt_metadata)
+    reason = if bridge_terminal_failure, do: {:terminal_stream_failure, terminal_failure}, else: reason
     code = error_code(reason)
     transports = resolved_transports(response_context, websocket_attempt_metadata)
 
@@ -339,6 +341,7 @@ defmodule CodexPooler.Gateway.Runtime.Finalization.Streaming do
       )
       |> non_first_event_terminal_attempt_metadata(terminal_failure, code)
       |> TransportFailureReason.maybe_put_upstream_stream_interrupted_metadata(reason, body)
+      |> merge_http_transport_failure(stream_state)
       |> merge_websocket_transport_failure(websocket_attempt_metadata.transport_failure)
       |> correct_transport_failure_visibility(stream_state)
 
@@ -349,7 +352,7 @@ defmodule CodexPooler.Gateway.Runtime.Finalization.Streaming do
         (Map.get(websocket_attempt_metadata, :response_usage) || stream_usage(body, stream_state)) |> merge_model_observation(websocket_attempt_metadata),
         SettlementAttrs.partial_stream_failure(
           context,
-          failure_response_status(reason, response.status),
+          response_context.client_response_status || failure_response_status(reason, response.status),
           code,
           terminal_failure_message(code, Metadata.safe_reason(reason)),
           attempt_metadata
@@ -365,6 +368,16 @@ defmodule CodexPooler.Gateway.Runtime.Finalization.Streaming do
     emit_terminal_outcome(result, code, transports)
     normalize_stale_generation(result)
   end
+
+  # Bridge bytes have already been normalized for the public client. Only the
+  # upstream task still knows whether the original carrier was request-local.
+  defp source_terminal_failure(%{} = failure, %{request_local_terminal?: true}),
+    do: Map.put(failure, :request_local_terminal?, true)
+
+  defp source_terminal_failure(%{} = failure, %{request_local_terminal?: false}),
+    do: Map.delete(failure, :request_local_terminal?)
+
+  defp source_terminal_failure(failure, _metadata), do: failure
 
   defp emit_terminal_outcome(result, code, transports) do
     if AttemptSettlement.stale_generation?(result) do
@@ -458,6 +471,13 @@ defmodule CodexPooler.Gateway.Runtime.Finalization.Streaming do
   defp upstream_websocket_attempt_metadata(%ResponseContext{}),
     do: %{upstream_websocket_connection: nil, transport_failure: nil}
 
+  defp merge_http_transport_failure(metadata, %{http_transport_failure: failure}) do
+    # Replace inferred wrapper metadata with the cause observed before wrapping.
+    Map.put(metadata, "transport_failure", TransportFailureReason.sanitize_transport_failure_metadata(failure))
+  end
+
+  defp merge_http_transport_failure(metadata, _stream_state), do: metadata
+
   defp merge_websocket_transport_failure(metadata, transport_failure) do
     transport_failure =
       TransportFailureReason.sanitize_transport_failure_metadata(transport_failure)
@@ -514,7 +534,10 @@ defmodule CodexPooler.Gateway.Runtime.Finalization.Streaming do
   end
 
   @spec error_code(term()) :: String.t()
-  def error_code({:chunk, :closed}), do: "client_disconnected"
+  def error_code(:native_preamble_limit_exceeded), do: "upstream_response_too_large"
+  # A peer reset can close the port after gen_tcp resolves its transport, so
+  # even a valid HTTP chunk can return :einval instead of :closed.
+  def error_code({:chunk, reason}) when reason in [:closed, :econnreset, :enotconn, :epipe, :einval], do: "client_disconnected"
   def error_code({:chunk, _reason}), do: "downstream_stream_error"
   def error_code({:upstream_idle_timeout, _reason}), do: "stream_idle_timeout"
   # A rollout drain is our own lifecycle event, not an upstream failure. Keep
@@ -595,6 +618,9 @@ defmodule CodexPooler.Gateway.Runtime.Finalization.Streaming do
   @spec health_neutral_terminal_failure?(term(), term()) :: boolean()
   def health_neutral_terminal_failure?(code, headers),
     do: do_health_neutral_terminal_failure?(code, headers)
+
+  defp record_stream_failure_health(:native_preamble_limit_exceeded, _code, nil, _headers, context),
+    do: DispatchLifecycle.neutral_completion(context)
 
   # Draining for a rollout must not demote the upstream or open its circuit.
   defp record_stream_failure_health(:owner_drained, _code, nil, _headers, context),
@@ -677,9 +703,15 @@ defmodule CodexPooler.Gateway.Runtime.Finalization.Streaming do
       :ok
     else
       health_code = terminal_failure.upstream_code || code
-      record_terminal_health_failure(health_code, headers, context)
+      record_terminal_failure_health(terminal_failure, health_code, headers, context)
     end
   end
+
+  defp record_terminal_failure_health(%{request_local_terminal?: true}, _code, _headers, context),
+    do: DispatchLifecycle.neutral_completion(context)
+
+  defp record_terminal_failure_health(_failure, code, headers, context),
+    do: record_terminal_health_failure(code, headers, context)
 
   defp route_failure(%SelectedCandidateContext{} = context, code) do
     case DispatchLifecycle.failure(context, code) do
@@ -724,6 +756,7 @@ defmodule CodexPooler.Gateway.Runtime.Finalization.Streaming do
     |> maybe_put_compaction_terminal_code(diagnostic_upstream_code)
     |> maybe_put_compaction_terminal_type(failure.event_type)
     |> maybe_put_compaction_invalid_reason(failure)
+    |> Metadata.maybe_put_request_local_terminal(failure)
     |> Map.delete("upstream_error_param")
     |> Metadata.maybe_put_upstream_error_param(%{
       upstream_error_param: UpstreamErrorParam.sanitize(failure.upstream_error_param)
@@ -734,6 +767,7 @@ defmodule CodexPooler.Gateway.Runtime.Finalization.Streaming do
   defp non_first_event_terminal_attempt_metadata(metadata, failure, code) do
     metadata
     |> Metadata.maybe_put_upstream_error_param(failure)
+    |> Metadata.maybe_put_request_local_terminal(failure)
     |> maybe_put_compaction_invalid_reason(failure)
     |> terminal_failure_attempt_metadata(code)
   end

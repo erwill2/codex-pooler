@@ -105,11 +105,20 @@ defmodule CodexPooler.Gateway.Transports.Streaming.WebsocketBridgeStreamTest do
   test "nested accepted quota errors become a preflight 429 rejection" do
     error = %{"code" => "usage_limit_reached", "type" => "usage_limit_reached", "resets_in_seconds" => 60}
     body = "data: " <> CodexPooler.JSON.encode!(%{"type" => "response.failed", "response" => %{"status" => "failed", "error" => error}, "error" => %{"code" => "other"}}) <> "\n\n"
-    stream = start_armed(fn -> {:error, %{reason: {:quota_exhausted_first_event, %{code: "usage_limit_reached"}}, body: body, websocket_frame_headers: %{}}} end)
+    stream = start_armed(fn -> {:error, %{reason: {:quota_exhausted_first_event, %{code: "usage_limit_reached", quota_rejection_proof_version: 2}}, body: body, websocket_frame_headers: %{}}} end)
     ref = stream.ref
     assert_receive {^ref, {:preflight, decision}}, @detection_timeout_ms
     assert {:rejected, 429, response, _headers} = decision
     assert CodexPooler.JSON.decode!(response)["error"]["code"] == "usage_limit_reached"
+  end
+
+  test "an old owner's quota signal cannot authorize a preflight retry" do
+    body = ~s(data: {"type":"error","error":{"code":"usage_limit_reached"}}\n\n)
+    result = %{reason: {:quota_exhausted_first_event, %{code: "usage_limit_reached", quota_rejection_before_output?: true}}, body: body, websocket_frame_headers: %{}}
+    stream = start_armed(fn -> {:error, result} end)
+    ref = stream.ref
+    assert_receive {^ref, {:preflight, :stream}}, @detection_timeout_ms
+    assert_receive {^ref, {:bridge_error, _reason}}, @detection_timeout_ms
   end
 
   test "an abnormally exiting submit task fails closed with a scrubbed reason and no log" do
@@ -707,7 +716,7 @@ defmodule CodexPooler.Gateway.Transports.Streaming.WebsocketBridgeStreamTest do
 
     stream =
       start_armed(fn ->
-        {:ok, %{upstream_websocket_connection: Map.put(connection, :ignored, "sentinel")}}
+        {:ok, %{upstream_websocket_connection: Map.put(connection, :ignored, "sentinel"), request_local_terminal?: true}}
       end)
 
     ref = stream.ref
@@ -727,9 +736,11 @@ defmodule CodexPooler.Gateway.Transports.Streaming.WebsocketBridgeStreamTest do
 
     metadata = WebsocketBridgeStream.take_upstream_websocket_attempt_metadata(stream)
     assert metadata.upstream_websocket_connection.generation == connection.generation
+    assert metadata.request_local_terminal?
     refute Map.has_key?(metadata.upstream_websocket_connection, :ignored)
     refute inspect(metadata) =~ "sentinel"
     assert WebsocketBridgeStream.take_upstream_websocket_attempt_metadata(stream).upstream_websocket_connection == nil
+    refute WebsocketBridgeStream.take_upstream_websocket_attempt_metadata(stream).request_local_terminal?
   end
 
   for {scenario, source, expected} <- [

@@ -1,6 +1,8 @@
 defmodule CodexPooler.Accounting.Usage.Observatory.Rollup do
   @moduledoc false
 
+  alias CodexPooler.Accounting.Reporting.Amount
+
   # Folds the single `(bucket_index, model_label)` grid (Queries.grid/2) into the
   # summary, per-bucket, per-model, and bucket-model shapes the presentation
   # consumes. Every grid metric is additive, so summing the grid reproduces the
@@ -59,6 +61,7 @@ defmodule CodexPooler.Accounting.Usage.Observatory.Rollup do
 
       %{
         label: label,
+        display_name: Map.get(hd(grouped), :model_name, label),
         request_count: totals.request_count,
         total_tokens: totals.total_tokens,
         settled_cost_micros: totals.settled_cost_micros,
@@ -92,10 +95,11 @@ defmodule CodexPooler.Accounting.Usage.Observatory.Rollup do
     |> Map.new(fn key -> {key, to_integer(Map.get(row, key))} end)
     |> Map.put(:bucket_index, to_integer(Map.get(row, :bucket_index)))
     |> Map.put(:model_label, Map.get(row, :model_label))
+    |> Map.put(:model_name, Map.get(row, :model_name, Map.get(row, :model_label)))
   end
 
   defp to_integer(nil), do: 0
-  defp to_integer(%Decimal{} = value), do: value |> Decimal.round(0) |> Decimal.to_integer()
+  defp to_integer(%Decimal{} = value), do: Amount.integer(value)
   defp to_integer(value) when is_integer(value), do: value
   defp to_integer(value) when is_float(value), do: round(value)
 end

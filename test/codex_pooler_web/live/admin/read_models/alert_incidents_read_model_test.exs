@@ -2,6 +2,11 @@ defmodule CodexPoolerWeb.Admin.AlertIncidentsReadModelTest do
   use CodexPoolerWeb.ConnCase, async: false
 
   import CodexPooler.PoolerFixtures
+  import CodexPooler.AccountsFixtures
+
+  require Phoenix.LiveViewTest
+
+  alias CodexPooler.Accounts.Scope
 
   alias CodexPooler.Alerts.Schemas.{
     AlertDeliveryAttempt,
@@ -10,8 +15,42 @@ defmodule CodexPoolerWeb.Admin.AlertIncidentsReadModelTest do
 
   alias CodexPooler.Repo
   alias CodexPoolerWeb.Admin.AlertIncidentsReadModel
+  alias CodexPoolerWeb.Admin.AlertsPageComponents.Incidents
+  alias Phoenix.LiveViewTest
 
   setup :register_and_log_in_user
+
+  test "Chinese deleted-channel fallback does not translate a channel with the same name", %{scope: scope} do
+    pool = pool_fixture(%{slug: "alert-channel-locale-#{unique_suffix()}"})
+    rule = alert_rule_fixture(pool)
+    channel = alert_channel_fixture(%{display_name: "Deleted channel"})
+    incident = alert_incident_fixture(pool: pool)
+    alert_incident_target_fixture(incident, rule, pool)
+    named_attempt = delivery_attempt_fixture(incident, channel, status: AlertDeliveryAttempt.sent_status())
+    missing_attempt = delivery_attempt_fixture(incident, channel, status: AlertDeliveryAttempt.sent_status(), attempt_number: 2)
+
+    missing_attempt
+    |> AlertDeliveryAttempt.changeset(%{channel_id: nil, channel_display_name: nil})
+    |> Repo.update!()
+
+    Gettext.put_locale("zh_CN")
+    page = AlertIncidentsReadModel.load(scope, %{})
+    [row] = page.incidents
+    labels = Map.new(row.delivery_summary.attempts, &{&1.id, &1.channel_label})
+
+    assert labels[named_attempt.id] == "Deleted channel"
+    assert labels[missing_attempt.id] == "已删除的渠道"
+
+    html =
+      LiveViewTest.render_component(&Incidents.incident_delivery_summary/1,
+        incident: row,
+        prefix: "locale-channel"
+      )
+
+    document = LazyHTML.from_fragment(html)
+    assert document |> LazyHTML.query("#locale-channel-#{incident.id}-delivery-attempt-#{named_attempt.id} [data-role='incident-delivery-attempt-channel']") |> LazyHTML.text() |> String.trim() == "Deleted channel"
+    assert document |> LazyHTML.query("#locale-channel-#{incident.id}-delivery-attempt-#{missing_attempt.id} [data-role='incident-delivery-attempt-channel']") |> LazyHTML.text() |> String.trim() == "已删除的渠道"
+  end
 
   test "load preserves page, row, linked rule, channel, and delivery shapes", %{scope: scope} do
     pool =
@@ -82,6 +121,7 @@ defmodule CodexPoolerWeb.Admin.AlertIncidentsReadModelTest do
              ])
 
     assert page.filter_values == %{
+             "incident_id" => "",
              "pool_id" => pool.id,
              "severity" => "critical",
              "state" => "open",
@@ -142,7 +182,7 @@ defmodule CodexPoolerWeb.Admin.AlertIncidentsReadModelTest do
              attempts: [delivery_attempt]
            } = row.delivery_summary
 
-    assert is_binary(delivery_label)
+    assert delivery_label == "1 attempt · 1 sent · latest sent"
 
     assert delivery_attempt.id == attempt.id
     assert delivery_attempt.channel_id == channel.id
@@ -156,6 +196,32 @@ defmodule CodexPoolerWeb.Admin.AlertIncidentsReadModelTest do
 
     refute inspect(page) =~ raw_prompt
     refute inspect(page) =~ raw_url
+  end
+
+  test "delivery summaries preserve attention and empty labels", %{scope: scope} do
+    pool = pool_fixture(%{slug: "alert-incidents-delivery-labels-#{unique_suffix()}"})
+    rule = alert_rule_fixture(pool)
+    channel = alert_channel_fixture(%{display_name: "Delivery labels channel"})
+    now = DateTime.utc_now() |> DateTime.truncate(:microsecond)
+
+    attention_incident =
+      alert_incident_fixture(pool: pool, last_seen_at: DateTime.add(now, 1, :second))
+
+    empty_incident =
+      alert_incident_fixture(pool: pool, last_seen_at: now)
+
+    alert_incident_target_fixture(attention_incident, rule, pool)
+    alert_incident_target_fixture(empty_incident, rule, pool)
+
+    delivery_attempt_fixture(attention_incident, channel, status: AlertDeliveryAttempt.failed_status())
+
+    labels =
+      AlertIncidentsReadModel.load(scope, %{})
+      |> Map.fetch!(:incidents)
+      |> Map.new(&{&1.id, &1.delivery_summary.label})
+
+    assert labels[attention_incident.id] == "1 attempt · 0 sent · 1 needs attention · latest failed"
+    assert labels[empty_incident.id] == "No delivery attempts"
   end
 
   # The incident detail names the assignment states the evaluation recorded,
@@ -194,6 +260,159 @@ defmodule CodexPoolerWeb.Admin.AlertIncidentsReadModelTest do
              "state" => "open",
              "channel_id" => "channel-1"
            }
+  end
+
+  test "incident id selects an older incident before the bounded page window", %{scope: scope} do
+    pool = pool_fixture()
+    rule = alert_rule_fixture(pool)
+    observed_at = DateTime.utc_now() |> DateTime.truncate(:microsecond)
+    incident = alert_incident_fixture(pool: pool, state: "resolved", resolved_at: observed_at, last_seen_at: DateTime.add(observed_at, -60))
+    alert_incident_target_fixture(incident, rule, pool)
+    insert_incident_history!(pool, rule, 55)
+
+    page = AlertIncidentsReadModel.load(scope, %{"incident_id" => incident.id})
+    assert page.filter_errors == []
+    assert page.total_count == 1
+    assert page.page_size == 50
+    assert [%{id: id, state: "resolved"}] = page.incidents
+    assert id == incident.id
+    assert page.filter_values["incident_id"] == incident.id
+    assert AlertIncidentsReadModel.query_params(page.filter_values) == %{"tab" => "incidents", "incident_id" => incident.id}
+
+    assert %{incidents: [], total_count: 0} = AlertIncidentsReadModel.load(scope, %{"incident_id" => incident.id, "state" => "open"})
+
+    for params <- [%{}, %{"incident_id" => ""}, %{"incident_id" => " "}] do
+      assert %{incidents: rows, total_count: 56, page_size: 50} = AlertIncidentsReadModel.load(scope, params)
+      assert length(rows) == 50
+      refute Enum.any?(rows, &(&1.id == incident.id))
+    end
+  end
+
+  test "incident id keeps hidden and unknown incidents outside the viewer scope", %{scope: scope} do
+    visible_pool = pool_fixture()
+    hidden_pool = pool_fixture()
+    visible = alert_incident_fixture(pool: visible_pool)
+    hidden = alert_incident_fixture(pool: hidden_pool)
+    %{user: admin} = operator_fixture(scope, %{"email" => unique_user_email(), "role" => "instance_admin"})
+    operator_pool_assignment_fixture(admin, visible_pool, created_by_user_id: scope.user.id)
+    admin_scope = Scope.for_user(admin)
+
+    assert [%{id: visible_id}] = AlertIncidentsReadModel.load(admin_scope, %{"incident_id" => visible.id}).incidents
+    assert visible_id == visible.id
+
+    for incident_id <- [hidden.id, Ecto.UUID.generate()] do
+      assert %{incidents: [], total_count: 0, filter_errors: []} = AlertIncidentsReadModel.load(admin_scope, %{"incident_id" => incident_id})
+    end
+  end
+
+  test "malformed incident ids fail closed instead of loading the default window", %{scope: scope} do
+    alert_incident_fixture(pool: pool_fixture())
+
+    for incident_id <- ["invalid", [], %{}, 123] do
+      assert %{incidents: [], total_count: 0, filter_errors: [%{field: :incident_id}]} = AlertIncidentsReadModel.load(scope, %{"incident_id" => incident_id})
+    end
+  end
+
+  @tag slow: "compares real database query and result-row budgets with 2000 incident/target pairs"
+  test "incident page queries stay bounded as history grows", %{scope: scope} do
+    pool = pool_fixture()
+    rule = alert_rule_fixture(pool)
+    handler_id = "incident-page-queries-#{unique_suffix()}"
+    on_exit(fn -> :telemetry.detach(handler_id) end)
+    :ok = :telemetry.attach(handler_id, [:codex_pooler, :repo, :query], &__MODULE__.capture_page_query/4, self())
+
+    measurements =
+      for {additional, total} <- [{60, 60}, {140, 200}, {1800, 2000}] do
+        insert_incident_history!(pool, rule, additional)
+
+        drain_page_queries()
+        page = AlertIncidentsReadModel.load(scope, %{"pool_id" => pool.id})
+        queries = drain_page_queries()
+        assert length(page.incidents) == 50
+        assert page.total_count == total
+        incident_rows = for {"alert_incidents", rows} <- queries, do: rows
+        target_rows = for {"alert_incident_targets", rows} <- queries, do: rows
+        assert Enum.max(incident_rows) == 50
+        assert target_rows == [50, 50]
+        %{stored: total, queries: length(queries), target_queries: length(target_rows)}
+      end
+
+    assert Enum.uniq_by(measurements, & &1.queries) |> length() == 1, inspect(measurements)
+    assert Enum.all?(measurements, &(&1.target_queries == 2)), inspect(measurements)
+  end
+
+  test "filters find older matches before limiting and count all matches", %{scope: scope} do
+    pool = pool_fixture()
+    first_rule = alert_rule_fixture(pool)
+    channel_rule = alert_rule_fixture(pool)
+    channel = alert_channel_fixture()
+    link_rule_channel!(channel_rule, channel)
+    observed_at = DateTime.utc_now() |> DateTime.truncate(:microsecond)
+
+    matching =
+      for _ <- 1..51 do
+        incident = alert_incident_fixture(pool: pool, severity: "warning", last_seen_at: DateTime.add(observed_at, -60))
+        alert_incident_target_fixture(incident, first_rule, pool)
+        alert_incident_target_fixture(incident, channel_rule, pool, resolved_at: observed_at)
+        incident
+      end
+
+    for _ <- 1..60, do: alert_incident_fixture(pool: pool, severity: "critical", last_seen_at: observed_at)
+    expected_ids = matching |> Enum.sort_by(& &1.id, :desc) |> Enum.take(50) |> Enum.map(& &1.id)
+
+    for filters <- [
+          %{"severity" => "warning"},
+          %{"rule_id" => first_rule.id},
+          %{"channel_id" => channel.id},
+          %{"severity" => "warning", "state" => "open", "rule_id" => first_rule.id, "channel_id" => channel.id}
+        ] do
+      page = AlertIncidentsReadModel.load(scope, Map.put(filters, "pool_id", pool.id))
+      assert page.filter_errors == []
+      assert page.total_count == 51
+      assert Enum.map(page.incidents, & &1.id) == expected_ids
+      assert Enum.all?(page.incidents, &(&1.visible_impacted_pool_count == 1))
+    end
+
+    for {key, value} <- [{"severity", "unknown"}, {"state", "unknown"}, {"rule_id", Ecto.UUID.generate()}, {"channel_id", "invalid"}, {"pool_id", Ecto.UUID.generate()}] do
+      page = AlertIncidentsReadModel.load(scope, %{key => value})
+      assert page.filter_errors != []
+      assert page.incidents == []
+      assert page.total_count == 0
+    end
+  end
+
+  defp insert_incident_history!(pool, rule, count) do
+    observed_at = DateTime.utc_now() |> DateTime.truncate(:microsecond)
+
+    incidents =
+      for _ <- 1..count do
+        id = Ecto.UUID.generate()
+        %{id: id, dedupe_key: "alert:history:#{id}", scope_type: "pool", rule_kind: "pool_no_usable_assignments", severity: "critical", state: "open", pool_id: pool.id, occurrence_count: 1, first_seen_at: observed_at, last_seen_at: observed_at, safe_evidence_snapshot: %{}, suppression_metadata: %{}, created_at: observed_at, updated_at: observed_at}
+      end
+
+    targets =
+      Enum.map(incidents, fn incident ->
+        %{id: Ecto.UUID.generate(), incident_id: incident.id, rule_id: rule.id, pool_id: pool.id, first_matched_at: observed_at, last_matched_at: observed_at, metadata: %{}, created_at: observed_at, updated_at: observed_at}
+      end)
+
+    assert {^count, nil} = Repo.insert_all(CodexPooler.Alerts.Schemas.AlertIncident, incidents)
+    assert {^count, nil} = Repo.insert_all(CodexPooler.Alerts.Schemas.AlertIncidentTarget, targets)
+  end
+
+  @doc false
+  def capture_page_query(_event, _measurements, metadata, emitter) do
+    if self() == emitter do
+      {:ok, %{num_rows: row_count}} = metadata.result
+      send(emitter, {:incident_page_query, {metadata.source, row_count}})
+    end
+  end
+
+  defp drain_page_queries(acc \\ []) do
+    receive do
+      {:incident_page_query, source} -> drain_page_queries([source | acc])
+    after
+      0 -> acc
+    end
   end
 
   defp link_rule_channel!(rule, channel) do

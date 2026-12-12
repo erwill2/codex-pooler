@@ -1,7 +1,7 @@
 ARG DEBIAN_MIRROR=
 ARG DEBIAN_SECURITY_MIRROR=
 
-FROM node:26.10.0-slim AS assets_deps
+FROM node:26.15.0-slim AS assets_deps
 
 ENV NPM_CONFIG_UPDATE_NOTIFIER=false
 
@@ -10,7 +10,7 @@ WORKDIR /app
 COPY assets/package.json assets/package-lock.json ./assets/
 RUN npm ci --prefix assets
 
-FROM elixir:1.20.4-otp-29-slim AS builder
+FROM elixir:1.20.5-otp-29-slim@sha256:88ed0635dc7159f4429349e4b941f06df01deb3e998d75f30386594f2ec19d3b AS builder
 
 ARG DEBIAN_MIRROR
 ARG DEBIAN_SECURITY_MIRROR
@@ -94,12 +94,12 @@ RUN for file in /etc/apt/sources.list /etc/apt/sources.list.d/debian.sources; do
   && apt-get update \
   && apt-get install -y --no-install-recommends ca-certificates libncurses6 libsctp1 libstdc++6 openssl tzdata \
   && rm -rf /var/lib/apt/lists/* \
-  && groupadd --system codex_pooler \
-  && useradd --system --gid codex_pooler --home-dir /app --shell /usr/sbin/nologin codex_pooler
+  && groupadd --system --gid 999 codex_pooler \
+  && useradd --system --uid 999 --gid codex_pooler --home-dir /app --shell /usr/sbin/nologin codex_pooler
 
 COPY --from=builder --chown=codex_pooler:codex_pooler /app/_build/prod/rel/codex_pooler ./
 
-USER codex_pooler
+USER 999:999
 
 EXPOSE 4000
 

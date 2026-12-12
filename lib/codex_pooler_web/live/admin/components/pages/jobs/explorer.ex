@@ -7,7 +7,7 @@ defmodule CodexPoolerWeb.Admin.JobsPageComponents.Explorer do
 
   alias CodexPoolerWeb.Admin.Components, as: AdminComponents
   alias CodexPoolerWeb.Admin.JobFilterForm
-  alias CodexPoolerWeb.Admin.SharedLogPagination, as: LogPagination
+  alias CodexPoolerWeb.Admin.LogPagination
   alias CodexPoolerWeb.DateTimeDisplay
 
   attr :explorer, :map, required: true
@@ -35,10 +35,9 @@ defmodule CodexPoolerWeb.Admin.JobsPageComponents.Explorer do
       class="grid min-w-0 gap-3"
     >
       <header class="sr-only">
-        <h2>Jobs explorer</h2>
-
+        <h2>{gettext("Jobs explorer")}</h2>
         <p>
-          Global background job records from the current filters. Completed jobs stay hidden unless the visibility filter includes them.
+          {gettext("Global background job records from the current filters. Completed jobs stay hidden unless the visibility filter includes them.")}
         </p>
       </header>
 
@@ -53,18 +52,20 @@ defmodule CodexPoolerWeb.Admin.JobsPageComponents.Explorer do
       <LogPagination.pager
         :if={@explorer.items != []}
         id="admin-jobs-explorer-pagination"
-        label="Jobs explorer pagination"
+        label={gettext("Jobs explorer pagination")}
         page={@page}
         previous_path={@previous_path}
         next_path={@next_path}
       />
+
       <AdminComponents.empty_state
         :if={@explorer.items == []}
         id="admin-jobs-empty-state"
-        title="No jobs match these filters"
-        description="Adjust the filters or include completed jobs to widen the explorer result set."
+        title={gettext("No jobs match these filters")}
+        description={gettext("Adjust the filters or include completed jobs to widen the explorer result set.")}
         icon="hero-queue-list"
       />
+
       <div
         :if={@explorer.items != []}
         id="admin-jobs-explorer-rows"
@@ -73,33 +74,30 @@ defmodule CodexPoolerWeb.Admin.JobsPageComponents.Explorer do
       >
         <table
           id="admin-jobs-explorer-table"
-          class="admin-ledger-table admin-status-tick table table-sm admin-log-table lg:min-w-[72rem]"
+          class="admin-ledger-table table table-sm admin-log-table lg:min-w-[72rem]"
         >
           <%!-- Before the columns, which is where the content model puts it:
           a caption written anywhere else is reparented by the parser rather
           than rendered where it stands. --%>
           <caption class="sr-only">
-            Jobs explorer, {explorer_total(@explorer)}
+            {gettext("Jobs explorer, %{total}", total: explorer_total(@explorer))}
           </caption>
-
           <colgroup>
-            <col style="width: 24rem;" /> <col style="width: 18rem;" /> <col style="width: 13rem;" /> <col style="width: 5rem;" /> <col style="width: 14rem;" />
+            <col style="width: 24rem;" />
+            <col style="width: 18rem;" />
+            <col style="width: 13rem;" />
+            <col style="width: 5rem;" />
+            <col style="width: 14rem;" />
           </colgroup>
-
           <thead>
             <tr>
-              <th class="whitespace-nowrap">Job</th>
-
-              <th class="whitespace-nowrap">Target</th>
-
-              <th class="whitespace-nowrap">Last event</th>
-
-              <th class="whitespace-nowrap">Attempts</th>
-
-              <th class="whitespace-nowrap">Failure</th>
+              <th class="whitespace-nowrap">{gettext("Job")}</th>
+              <th class="whitespace-nowrap">{gettext("Target")}</th>
+              <th class="whitespace-nowrap">{gettext("Last event")}</th>
+              <th class="whitespace-nowrap">{gettext("Attempts")}</th>
+              <th class="whitespace-nowrap">{gettext("Failure")}</th>
             </tr>
           </thead>
-
           <tbody>
             <.job_table_row
               :for={job <- @explorer.items}
@@ -128,22 +126,19 @@ defmodule CodexPoolerWeb.Admin.JobsPageComponents.Explorer do
       phx-value-job-id={@job.id}
       class="group/job cursor-pointer transition-colors hover:bg-base-200/80"
     >
-      <td class="min-w-0 align-middle max-lg:col-start-2 max-lg:row-start-1 max-lg:self-baseline">
+      <td class="min-w-0 align-middle max-lg:col-start-1 max-lg:row-start-1 max-lg:self-baseline">
         <.job_compact_identity job={@job} />
       </td>
-
-      <td class="min-w-0 align-middle max-lg:col-span-2 max-lg:col-start-2 max-lg:row-start-2">
+      <td class="min-w-0 align-middle max-lg:col-start-1 max-lg:row-start-2">
         <.job_target_summary job={@job} />
       </td>
-
-      <td class="whitespace-nowrap align-middle text-base-content/70 max-lg:col-start-3 max-lg:row-start-1 max-lg:self-baseline max-lg:text-right">
+      <td class="whitespace-nowrap align-middle text-base-content/70 max-lg:col-start-2 max-lg:row-start-1 max-lg:self-baseline max-lg:text-right">
         <.job_event job={@job} datetime_preferences={@datetime_preferences} />
       </td>
-
       <td
         class={[
           "align-middle tabular-nums text-base-content/75",
-          "max-lg:col-start-3 max-lg:row-start-2 max-lg:row-end-4 max-lg:self-end",
+          "max-lg:col-start-2 max-lg:row-start-2 max-lg:self-baseline",
           "max-lg:text-right max-lg:text-xs max-lg:leading-tight",
           !attempted?(@job) && "max-lg:hidden"
         ]}
@@ -151,8 +146,7 @@ defmodule CodexPoolerWeb.Admin.JobsPageComponents.Explorer do
       >
         {format_attempts(@job)}
       </td>
-
-      <td class="min-w-0 align-middle max-lg:col-span-2 max-lg:col-start-2 max-lg:row-start-3 max-lg:mt-1 max-lg:has-[.job-failure-empty]:hidden">
+      <td class="min-w-0 align-middle max-lg:col-span-2 max-lg:col-start-1 max-lg:row-start-3 max-lg:mt-1 max-lg:has-[.job-failure-empty]:hidden">
         <.job_failure job={@job} />
       </td>
     </tr>
@@ -171,19 +165,20 @@ defmodule CodexPoolerWeb.Admin.JobsPageComponents.Explorer do
         phx-click="open_job"
         phx-value-job-id={@job.id}
         title={safe_text(@job.worker)}
-        class="block w-full truncate text-left text-[0.82rem] font-semibold leading-tight text-base-content transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary group-hover/job:text-primary"
+        class="block w-full truncate text-left text-xs font-semibold leading-4 text-base-content transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary group-hover/job:text-primary"
       >
         {job_worker_label(@job.worker)}
       </button>
-
       <span
         data-role="job-meta"
         class="flex min-w-0 flex-wrap items-baseline gap-x-1.5 gap-y-0.5 leading-tight text-base-content/50 max-lg:hidden"
-        title={"Job ##{@job.id} · #{job_state_label(@job.state)}"}
+        title={gettext("Job #%{id} · %{state}", id: @job.id, state: job_state_label(@job.state))}
       >
-        <span class="shrink-0">#{@job.id}</span> <span aria-hidden="true">·</span>
-        <span data-role="state-label" class={job_state_text_class(@job.state)}>
-          {job_state_label(@job.state)}
+        <span class="shrink-0">#{@job.id}</span>
+        <span aria-hidden="true">·</span>
+        <span data-role="state-label" class={["inline-flex items-center gap-1", job_state_text_class(@job.state)]}>
+          <.icon name={job_state_icon(@job.state)} class="size-3 shrink-0" />
+          <span class="admin-control-label">{job_state_label(@job.state)}</span>
         </span>
       </span>
     </div>
@@ -201,14 +196,13 @@ defmodule CodexPoolerWeb.Admin.JobsPageComponents.Explorer do
         data-role="job-target"
         class="flex min-w-0 items-baseline gap-x-1.5 leading-tight max-lg:text-xs"
       >
-        <span class={["shrink-0 lg:hidden", job_state_text_class(@job.state)]}>
-          {job_state_label(@job.state)}
+        <span class={["inline-flex shrink-0 items-center gap-1 lg:hidden", job_state_text_class(@job.state)]}>
+          <.icon name={job_state_icon(@job.state)} class="size-3 shrink-0" />
+          <span class="admin-control-label">{job_state_label(@job.state)}</span>
         </span>
-
         <span :if={@target} aria-hidden="true" class="shrink-0 text-base-content/30 lg:hidden">
           ·
         </span>
-
         <span
           :if={@target}
           data-role="target-primary"
@@ -217,12 +211,10 @@ defmodule CodexPoolerWeb.Admin.JobsPageComponents.Explorer do
         >
           {target_primary(@target)}
         </span>
-
         <span :if={is_nil(@target)} data-role="job-target-empty" class="shrink-0 max-lg:hidden">
           -
         </span>
       </p>
-
       <span
         :if={target_secondary(@target)}
         data-role="target-secondary"
@@ -264,7 +256,6 @@ defmodule CodexPoolerWeb.Admin.JobsPageComponents.Explorer do
       >
         {@event.label}
       </span>
-
       <span
         data-role="job-event-time"
         class="truncate leading-tight tabular-nums text-base-content/70 max-lg:hidden"
@@ -272,7 +263,6 @@ defmodule CodexPoolerWeb.Admin.JobsPageComponents.Explorer do
       >
         {@event.timestamp}
       </span>
-
       <span
         :if={@event.clock}
         data-role="job-event-clock"
@@ -295,12 +285,12 @@ defmodule CodexPoolerWeb.Admin.JobsPageComponents.Explorer do
       class="flex min-w-0 items-center gap-1 text-[0.72rem] leading-tight text-error"
       title={failure.message}
     >
-      <.icon name="hero-exclamation-triangle" class="size-3.5 shrink-0" /> <span data-role="failure-title" class="min-w-0 truncate">{failure.title}</span>
+      <.icon name="hero-exclamation-triangle" class="size-3.5 shrink-0" />
+      <span data-role="failure-title" class="min-w-0 truncate">{failure.title}</span>
       <span data-role="failure-message" class="sr-only">
         {failure.message}
       </span>
     </div>
-
     <span
       :if={!job_failure_summary(@job)}
       data-role="failure-empty"
@@ -318,8 +308,7 @@ defmodule CodexPoolerWeb.Admin.JobsPageComponents.Explorer do
   defp explorer_page_path(current_params, page, true = _enabled),
     do: ~p"/admin/jobs?#{page_query_params(current_params, page)}"
 
-  defp explorer_total(%{total: 1}), do: "1 job"
-  defp explorer_total(%{total: total}), do: "#{total} jobs"
+  defp explorer_total(%{total: total}), do: ngettext("%{count} job", "%{count} jobs", total)
 
   defp job_event_summary(job, datetime_preferences) do
     job
@@ -334,7 +323,7 @@ defmodule CodexPoolerWeb.Admin.JobsPageComponents.Explorer do
         }
 
       nil ->
-        %{label: "Observed", timestamp: "-", clock: nil}
+        %{label: pgettext("timestamp label", "Observed"), timestamp: "-", clock: nil}
     end
   end
 
@@ -349,49 +338,49 @@ defmodule CodexPoolerWeb.Admin.JobsPageComponents.Explorer do
 
   defp job_event_candidates(%{state: "completed"} = job) do
     [
-      {"Completed", job.completed_at},
-      {"Attempted", job.attempted_at},
-      {"Inserted", job.inserted_at}
+      {pgettext("timestamp label", "Completed"), job.completed_at},
+      {pgettext("timestamp label", "Attempted"), job.attempted_at},
+      {pgettext("timestamp label", "Inserted"), job.inserted_at}
     ]
   end
 
   defp job_event_candidates(%{state: "discarded"} = job) do
     [
-      {"Discarded", job.discarded_at},
-      {"Attempted", job.attempted_at},
-      {"Inserted", job.inserted_at}
+      {pgettext("timestamp label", "Discarded"), job.discarded_at},
+      {pgettext("timestamp label", "Attempted"), job.attempted_at},
+      {pgettext("timestamp label", "Inserted"), job.inserted_at}
     ]
   end
 
   defp job_event_candidates(%{state: "cancelled"} = job) do
     [
-      {"Cancelled", job.cancelled_at},
-      {"Attempted", job.attempted_at},
-      {"Inserted", job.inserted_at}
+      {pgettext("timestamp label", "Cancelled"), job.cancelled_at},
+      {pgettext("timestamp label", "Attempted"), job.attempted_at},
+      {pgettext("timestamp label", "Inserted"), job.inserted_at}
     ]
   end
 
   defp job_event_candidates(%{state: state} = job) when state in ["scheduled", "retryable"] do
     [
-      {"Scheduled", job.scheduled_at},
-      {"Attempted", job.attempted_at},
-      {"Inserted", job.inserted_at}
+      {pgettext("timestamp label", "Scheduled"), job.scheduled_at},
+      {pgettext("timestamp label", "Attempted"), job.attempted_at},
+      {pgettext("timestamp label", "Inserted"), job.inserted_at}
     ]
   end
 
   defp job_event_candidates(%{state: "executing"} = job) do
     [
-      {"Attempted", job.attempted_at},
-      {"Scheduled", job.scheduled_at},
-      {"Inserted", job.inserted_at}
+      {pgettext("timestamp label", "Attempted"), job.attempted_at},
+      {pgettext("timestamp label", "Scheduled"), job.scheduled_at},
+      {pgettext("timestamp label", "Inserted"), job.inserted_at}
     ]
   end
 
   defp job_event_candidates(job) do
     [
-      {"Scheduled", job.scheduled_at},
-      {"Attempted", job.attempted_at},
-      {"Inserted", job.inserted_at}
+      {pgettext("timestamp label", "Scheduled"), job.scheduled_at},
+      {pgettext("timestamp label", "Attempted"), job.attempted_at},
+      {pgettext("timestamp label", "Inserted"), job.inserted_at}
     ]
   end
 

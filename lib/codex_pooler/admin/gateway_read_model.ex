@@ -9,7 +9,7 @@ defmodule CodexPooler.Admin.GatewayReadModel do
   alias CodexPooler.Gateway.Persistence.SessionReadModel
   alias CodexPooler.Repo
 
-  @type bucket_granularity :: :hour | :day
+  @type bucket_granularity :: :five_minutes | :hour | :day
   @failed_request_statuses ~w(failed rejected)
 
   @spec requests_for_pool_ids([Ecto.UUID.t()], DateTime.t(), DateTime.t()) :: [map()]
@@ -75,6 +75,29 @@ defmodule CodexPooler.Admin.GatewayReadModel do
   def stats_request_status_buckets_for_pool_ids([], _started_at, _ended_at, _granularity),
     do: []
 
+  def stats_request_status_buckets_for_pool_ids(pool_ids, started_at, ended_at, :five_minutes) do
+    if DateTime.compare(started_at, ended_at) == :gt do
+      []
+    else
+      from(request in Request,
+        as: :request,
+        where:
+          request.pool_id in ^pool_ids and request.admitted_at >= ^started_at and
+            request.admitted_at <= ^ended_at,
+        group_by: selected_as(:bucket),
+        order_by: [asc: selected_as(:bucket)],
+        select: %{
+          bucket: selected_as(type(fragment("date_bin(INTERVAL '5 minutes', ? AT TIME ZONE 'UTC', TIMESTAMP '1970-01-01')", request.admitted_at), :utc_datetime_usec), :bucket),
+          requests: count(request.id),
+          succeeded: filter(count(request.id), request.status == "succeeded"),
+          in_progress: filter(count(request.id), request.status == "in_progress")
+        }
+      )
+      |> select_merge(^outcome_counts())
+      |> Repo.all(telemetry_options: [reporting_projection: :stats_request_status_buckets])
+    end
+  end
+
   def stats_request_status_buckets_for_pool_ids(pool_ids, started_at, ended_at, :hour) do
     if DateTime.compare(started_at, ended_at) == :gt do
       []
@@ -84,10 +107,10 @@ defmodule CodexPooler.Admin.GatewayReadModel do
         where:
           request.pool_id in ^pool_ids and request.admitted_at >= ^started_at and
             request.admitted_at <= ^ended_at,
-        group_by: fragment("date_trunc('hour', ?)", request.admitted_at),
-        order_by: [asc: fragment("date_trunc('hour', ?)", request.admitted_at)],
+        group_by: fragment("date_trunc('hour', ? AT TIME ZONE 'UTC')", request.admitted_at),
+        order_by: [asc: fragment("date_trunc('hour', ? AT TIME ZONE 'UTC')", request.admitted_at)],
         select: %{
-          bucket: type(fragment("date_trunc('hour', ?)", request.admitted_at), :utc_datetime_usec),
+          bucket: type(fragment("date_trunc('hour', ? AT TIME ZONE 'UTC')", request.admitted_at), :utc_datetime_usec),
           requests: count(request.id),
           succeeded: filter(count(request.id), request.status == "succeeded"),
           in_progress: filter(count(request.id), request.status == "in_progress")
@@ -107,10 +130,10 @@ defmodule CodexPooler.Admin.GatewayReadModel do
         where:
           request.pool_id in ^pool_ids and request.admitted_at >= ^started_at and
             request.admitted_at <= ^ended_at,
-        group_by: fragment("date_trunc('day', ?)", request.admitted_at),
-        order_by: [asc: fragment("date_trunc('day', ?)", request.admitted_at)],
+        group_by: fragment("date_trunc('day', ? AT TIME ZONE 'UTC')", request.admitted_at),
+        order_by: [asc: fragment("date_trunc('day', ? AT TIME ZONE 'UTC')", request.admitted_at)],
         select: %{
-          bucket: type(fragment("date_trunc('day', ?)", request.admitted_at), :utc_datetime_usec),
+          bucket: type(fragment("date_trunc('day', ? AT TIME ZONE 'UTC')", request.admitted_at), :utc_datetime_usec),
           requests: count(request.id),
           succeeded: filter(count(request.id), request.status == "succeeded"),
           in_progress: filter(count(request.id), request.status == "in_progress")
@@ -197,17 +220,33 @@ defmodule CodexPooler.Admin.GatewayReadModel do
         ]
   def bucketed_request_counts_by_pool_ids([], _started_at, _ended_at, _granularity), do: []
 
+  def bucketed_request_counts_by_pool_ids(pool_ids, started_at, ended_at, :five_minutes) do
+    Repo.all(
+      from request in Request,
+        where:
+          request.pool_id in ^pool_ids and request.admitted_at >= ^started_at and
+            request.admitted_at <= ^ended_at,
+        group_by: [request.pool_id, selected_as(:bucket)],
+        order_by: [asc: selected_as(:bucket)],
+        select: %{
+          pool_id: request.pool_id,
+          bucket: selected_as(type(fragment("date_bin(INTERVAL '5 minutes', ? AT TIME ZONE 'UTC', TIMESTAMP '1970-01-01')", request.admitted_at), :utc_datetime_usec), :bucket),
+          requests: count(request.id)
+        }
+    )
+  end
+
   def bucketed_request_counts_by_pool_ids(pool_ids, started_at, ended_at, :hour) do
     Repo.all(
       from request in Request,
         where:
           request.pool_id in ^pool_ids and request.admitted_at >= ^started_at and
             request.admitted_at <= ^ended_at,
-        group_by: [request.pool_id, fragment("date_trunc('hour', ?)", request.admitted_at)],
-        order_by: [asc: fragment("date_trunc('hour', ?)", request.admitted_at)],
+        group_by: [request.pool_id, fragment("date_trunc('hour', ? AT TIME ZONE 'UTC')", request.admitted_at)],
+        order_by: [asc: fragment("date_trunc('hour', ? AT TIME ZONE 'UTC')", request.admitted_at)],
         select: %{
           pool_id: request.pool_id,
-          bucket: type(fragment("date_trunc('hour', ?)", request.admitted_at), :utc_datetime_usec),
+          bucket: type(fragment("date_trunc('hour', ? AT TIME ZONE 'UTC')", request.admitted_at), :utc_datetime_usec),
           requests: count(request.id)
         }
     )
@@ -219,11 +258,11 @@ defmodule CodexPooler.Admin.GatewayReadModel do
         where:
           request.pool_id in ^pool_ids and request.admitted_at >= ^started_at and
             request.admitted_at <= ^ended_at,
-        group_by: [request.pool_id, fragment("date_trunc('day', ?)", request.admitted_at)],
-        order_by: [asc: fragment("date_trunc('day', ?)", request.admitted_at)],
+        group_by: [request.pool_id, fragment("date_trunc('day', ? AT TIME ZONE 'UTC')", request.admitted_at)],
+        order_by: [asc: fragment("date_trunc('day', ? AT TIME ZONE 'UTC')", request.admitted_at)],
         select: %{
           pool_id: request.pool_id,
-          bucket: type(fragment("date_trunc('day', ?)", request.admitted_at), :utc_datetime_usec),
+          bucket: type(fragment("date_trunc('day', ? AT TIME ZONE 'UTC')", request.admitted_at), :utc_datetime_usec),
           requests: count(request.id)
         }
     )
@@ -262,6 +301,17 @@ defmodule CodexPooler.Admin.GatewayReadModel do
         select: {request.pool_id, sum(attempt.latency_ms)}
     )
     |> Map.new(fn {pool_id, total} -> {pool_id, non_negative_integer(total)} end)
+  end
+
+  @spec stats_attempt_totals_for_pool_ids([Ecto.UUID.t()], DateTime.t(), DateTime.t()) :: %{source_count: non_neg_integer(), latency_count: non_neg_integer(), latency_ms: non_neg_integer()}
+  def stats_attempt_totals_for_pool_ids(pool_ids, started_at, ended_at) do
+    from(attempt in Attempt,
+      join: request in Request,
+      on: request.id == attempt.request_id,
+      where: request.pool_id in ^pool_ids and attempt.started_at >= ^started_at and attempt.started_at <= ^ended_at,
+      select: %{source_count: count(attempt.id), latency_count: count(attempt.latency_ms), latency_ms: coalesce(sum(attempt.latency_ms), 0)}
+    )
+    |> Repo.one(telemetry_options: [reporting_projection: :stats_attempt_totals])
   end
 
   @spec active_session_count_for_pool_ids([Ecto.UUID.t()]) :: non_neg_integer()

@@ -28,7 +28,7 @@ config :codex_pooler,
 
 config :codex_pooler, CodexPooler.Upstreams.CodexClientIdentity,
   # renovate: datasource=github-releases depName=openai/codex extractVersion=^rust-v(?<version>.+)$
-  default_client_version: "0.162.0"
+  default_client_version: "0.177.3"
 
 jobs_schedule = [
   %{
@@ -171,7 +171,6 @@ config :codex_pooler, CodexPooler.Accounts,
   totp_key_version: "v1"
 
 config :codex_pooler, CodexPooler.Files,
-  max_file_size_bytes: 25 * 1024 * 1024,
   # TTL applies to database metadata for upstream-backed files, not local payload storage.
   file_ttl_seconds: 24 * 60 * 60
 
@@ -188,7 +187,7 @@ config :codex_pooler, CodexPoolerWeb.Endpoint,
 config :codex_pooler, CodexPooler.Mailer, adapter: Swoosh.Adapters.Local
 
 config :esbuild,
-  version: "0.25.4",
+  version: "0.28.2",
   codex_pooler: [
     args: ~w(js/app.js --bundle --target=es2022 --outdir=../priv/static/assets/js --external:/fonts/* --external:/images/* --alias:@=.),
     cd: Path.expand("../assets", __DIR__),
@@ -196,7 +195,7 @@ config :esbuild,
   ]
 
 config :tailwind,
-  version: "4.3.3",
+  version: "4.3.5",
   codex_pooler: [
     args: ~w(
       --input=assets/css/app.css

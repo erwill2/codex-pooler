@@ -66,6 +66,20 @@ defmodule CodexPoolerWeb.Browser.BrowserSecurityHeadersTest do
     refute csp =~ "http://localhost:8400"
   end
 
+  # Our pipelines pass a custom CSP map to `Phoenix.Controller.put_secure_browser_headers/2`, which adds its
+  # defaults first and merges the map over them; replacing that call with a bare header write would drop them.
+  test "browser pipelines keep Phoenix's default secure headers beside the custom CSP", %{conn: conn} do
+    for path <- [~p"/login", ~p"/observatory/login"] do
+      conn = get(recycle(conn), path)
+
+      assert get_resp_header(conn, "x-content-type-options") == ["nosniff"]
+      assert get_resp_header(conn, "x-permitted-cross-domain-policies") == ["none"]
+      assert get_resp_header(conn, "referrer-policy") == ["strict-origin-when-cross-origin"]
+      assert [csp] = get_resp_header(conn, "content-security-policy")
+      assert csp_directives(csp)["frame-ancestors"] == "'self'"
+    end
+  end
+
   test "local Codex Desktop browser CSP allows annotation script injection", %{conn: conn} do
     conn =
       conn
@@ -276,6 +290,50 @@ defmodule CodexPoolerWeb.Browser.BrowserSecurityHeadersTest do
 
     refute conn.halted
     refute conn.status == 301
+  end
+
+  for method <- [:get, :head], path <- ["/healthz", "/readyz"] do
+    test "production Plug.SSL serves #{method} #{path} HTTP health probes without forwarded headers" do
+      opts = Plug.SSL.init(production_force_ssl_options!())
+
+      conn =
+        unquote(method)
+        |> build_conn(unquote(path))
+        |> Map.put(:host, "healthcheck.example.com")
+        |> Plug.SSL.call(opts)
+
+      refute conn.halted
+      assert conn.scheme == :http
+      assert get_resp_header(conn, "location") == []
+
+      conn = CodexPoolerWeb.Endpoint.call(conn, CodexPoolerWeb.Endpoint.init([]))
+
+      assert conn.status == 200
+
+      if unquote(method) == :head do
+        assert conn.resp_body == ""
+      else
+        expected_status = if unquote(path) == "/healthz", do: "ok", else: "ready"
+        assert json_response(conn, 200) == %{"status" => expected_status}
+      end
+    end
+  end
+
+  for method <- [:get, :head],
+      path <- ["/healthz-extra", "/healthz/extra", "/readyz-extra", "/readyz/extra", "/admin/pools", "/v1/responses"] do
+    test "production Plug.SSL still redirects #{method} #{path} over HTTP" do
+      opts = Plug.SSL.init(production_force_ssl_options!())
+
+      conn =
+        unquote(method)
+        |> build_conn(unquote(path))
+        |> Map.put(:host, "healthcheck.example.com")
+        |> Plug.SSL.call(opts)
+
+      assert conn.halted
+      assert conn.status == 301
+      assert get_resp_header(conn, "location") == ["https://healthcheck.example.com" <> unquote(path)]
+    end
   end
 
   test "Plug.SSL still redirects non-websocket forwarded HTTP requests" do

@@ -25,6 +25,7 @@ defmodule CodexPooler.Gateway.Runtime.Dispatch.WebsocketAttempt do
   alias CodexPooler.Gateway.Runtime.Routing.DispatchLifecycle
   alias CodexPooler.Gateway.Transports.NativeCodexResponseControl
   alias CodexPooler.Gateway.Transports.ProviderCreditsAdmission
+  alias CodexPooler.Gateway.Transports.RetryAfter
   alias CodexPooler.Gateway.Transports.Streaming.StreamProtocol
   alias CodexPooler.Gateway.Transports.Streaming.WebsocketCodec
   alias CodexPooler.Gateway.Transports.UpstreamDispatch
@@ -48,7 +49,8 @@ defmodule CodexPooler.Gateway.Runtime.Dispatch.WebsocketAttempt do
 
   @type callbacks :: %{
           required(:register_continuity) => (term(), term(), term() -> term()),
-          required(:stream_result) => (Req.Response.t(), term() -> term())
+          required(:stream_result) => (Req.Response.t(), term() -> term()),
+          optional(:auth_refresh_failover?) => boolean()
         }
   @type dispatch_result :: CodexPooler.Gateway.Runtime.Dispatch.dispatch_result()
 
@@ -105,7 +107,7 @@ defmodule CodexPooler.Gateway.Runtime.Dispatch.WebsocketAttempt do
   defp handle_quota_exhausted_first_event(context, dispatch_request, response, failure) do
     SideEffects.observe_websocket_response(context, response)
 
-    retry_reason = quota_first_event_retry_reason(context)
+    retry_reason = quota_first_event_retry_reason(context, failure)
     route_health = fn -> Finalization.record_websocket_usage_limit_route_health(context, Map.get(response, :websocket_frame_headers, %{}), failure.code) end
 
     if retry_reason do
@@ -126,7 +128,7 @@ defmodule CodexPooler.Gateway.Runtime.Dispatch.WebsocketAttempt do
     end
   end
 
-  defp quota_first_event_retry_reason(context) do
+  defp quota_first_event_retry_reason(context, %{quota_rejection_proof_version: 2}) do
     cond do
       not (first_event_retry_policy(context) == :same_assignment and context.request_options.payload_context.portable_full_history?) -> nil
       context.allow_retry? -> :upstream_quota_exhausted
@@ -136,6 +138,9 @@ defmodule CodexPooler.Gateway.Runtime.Dispatch.WebsocketAttempt do
       true -> nil
     end
   end
+
+  # Older owners did not inspect output embedded in a quota refusal.
+  defp quota_first_event_retry_reason(_context, _legacy_failure), do: nil
 
   defp handle_dispatch_result(result, prepared_context, dispatch_request, callbacks, started) do
     context = prepared_context.context
@@ -235,7 +240,8 @@ defmodule CodexPooler.Gateway.Runtime.Dispatch.WebsocketAttempt do
       # suppressed refresh (bound reset probe, connection-bound compaction,
       # client retry dispatch) never tried one.
       kind = if attempted? == true, do: :exhausted, else: :suppressed
-      finalize_exhausted_auth_refresh(context, dispatch_request, response, failure, started, kind)
+
+      finish_auth_refresh_failure(context, dispatch_request, callbacks, response, failure, started, kind)
     else
       case retry_after_websocket_auth_refresh(
              prepared_context,
@@ -248,6 +254,9 @@ defmodule CodexPooler.Gateway.Runtime.Dispatch.WebsocketAttempt do
           {:ok, finalized}
 
         {:ok, retry_prepared_context, retry_dispatch_request} ->
+          # Keep ordinary same-assignment retry suppression. Only a second
+          # rejected handshake may use the original candidate failover permission.
+          callbacks = Map.put(callbacks, :auth_refresh_failover?, auth_refresh_failover?(context))
           dispatch(retry_prepared_context, retry_dispatch_request, callbacks)
 
         {:error, _reason} = error ->
@@ -265,6 +274,26 @@ defmodule CodexPooler.Gateway.Runtime.Dispatch.WebsocketAttempt do
       end
     end
   end
+
+  defp finish_auth_refresh_failure(context, dispatch_request, callbacks, response, failure, started, kind) do
+    if exhausted_auth_refresh_failover?(context, response, callbacks) do
+      response_context = auth_refresh_websocket_response_context(context, response)
+
+      case record_auth_refresh_first_attempt_failure(context, response_context, failure, started) do
+        {:ok, _recorded_failure} -> failover_after_recorded_auth_failure(context, %{})
+        {:stale_generation, finalized} -> {:ok, finalized}
+        {:error, _reason} = error -> error
+      end
+    else
+      finalize_exhausted_auth_refresh(context, dispatch_request, response, failure, started, kind)
+    end
+  end
+
+  defp exhausted_auth_refresh_failover?(%{auth_refresh_retry_attempted?: true} = context, %{reason: {:websocket_upgrade_failed, 401, _headers}, body: ""} = response, %{auth_refresh_failover?: true}) do
+    not match?(%{transport_failure: %{"upstream_committed" => true}}, response) and not retry_suppressed?(context)
+  end
+
+  defp exhausted_auth_refresh_failover?(_context, _response, _callbacks), do: false
 
   defp retry_after_websocket_auth_refresh(
          %PreparedContext{context: context} = prepared_context,
@@ -583,7 +612,6 @@ defmodule CodexPooler.Gateway.Runtime.Dispatch.WebsocketAttempt do
   defp pre_visible_transport_metadata(response, context, code) do
     response
     |> Map.get(:headers, [])
-    |> req_response_headers()
     |> Metadata.websocket_response_metadata(
       code,
       context.request_options,
@@ -733,23 +761,11 @@ defmodule CodexPooler.Gateway.Runtime.Dispatch.WebsocketAttempt do
   defp auth_refresh_websocket_response_context(context, response) do
     %ResponseContext{
       context: context,
-      response: %Req.Response{
-        status: websocket_response_status(response),
-        headers: req_response_headers(Map.get(response, :headers, []))
-      },
+      response: Req.Response.new(status: websocket_response_status(response), headers: Map.get(response, :headers, [])),
       upstream_transport: :websocket,
       upstream_websocket_connection: Map.get(response, :upstream_websocket_connection)
     }
   end
-
-  defp req_response_headers(headers) when is_list(headers) do
-    Enum.map(headers, fn {name, value} ->
-      values = if is_list(value), do: value, else: [to_string(value)]
-      {to_string(name), values}
-    end)
-  end
-
-  defp req_response_headers(_headers), do: []
 
   defp websocket_response_status(%{reason: {:websocket_upgrade_failed, status, _headers}}),
     do: status
@@ -847,7 +863,7 @@ defmodule CodexPooler.Gateway.Runtime.Dispatch.WebsocketAttempt do
     %ResponseContext{
       context: context,
       response_usage: Map.get(response, :response_usage),
-      response: %Req.Response{status: 200, headers: Map.get(response, :headers, [])},
+      response: Req.Response.new(status: 200, headers: Map.get(response, :headers, [])),
       upstream_transport: :websocket,
       upstream_websocket_connection: Map.get(response, :upstream_websocket_connection)
     }
@@ -875,8 +891,22 @@ defmodule CodexPooler.Gateway.Runtime.Dispatch.WebsocketAttempt do
   defp project_retry_exhausted_websocket_failure(%DispatchRequest{accounting_request: %{id: request_id}}, upstream_response, project) do
     request_id
     |> WebsocketCodec.stream_messages(Map.get(upstream_response, :body, ""))
-    |> Enum.map(&(&1 |> sanitize_retry_terminal() |> project.()))
+    |> Enum.map(&(&1 |> sanitize_retry_terminal() |> put_quota_retry_after(upstream_response) |> project.()))
   end
+
+  # The codec and native controls deliberately strip provider header objects.
+  # Restore only the delay already admitted at the raw frame boundary, before
+  # Pool reset/circuit projection decides the authoritative advice.
+  defp put_quota_retry_after(frame, %{reason: {:quota_exhausted_first_event, _failure}, websocket_frame_headers: %{"retry-after" => value}}) do
+    with safe when is_binary(safe) <- RetryAfter.normalize(value),
+         %{"type" => type} = decoded when type in ["error", "response.failed", "response.incomplete"] <- CodexPooler.JSON.decode!(frame) do
+      decoded |> Map.update("headers", %{"retry-after" => safe}, &Map.put(&1, "retry-after", safe)) |> CodexPooler.JSON.encode!()
+    else
+      _other -> frame
+    end
+  end
+
+  defp put_quota_retry_after(frame, _response), do: frame
 
   # What the socket answers a pre-output usage-limit refusal with, read the way
   # the socket projects the delivered frame (`ProviderUsageLimit.frame_projection/2`):

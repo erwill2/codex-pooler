@@ -1,6 +1,9 @@
 defmodule CodexPooler.Accounting.Usage.Observatory.Presentation do
   @moduledoc false
 
+  alias CodexPooler.Accounting.ClientIdentity
+  alias CodexPooler.Accounting.Reporting.Amount
+
   def build(window, summary, sparse_buckets, models, outcomes, model_buckets \\ []) do
     summary = normalize_row(summary)
     normalized_buckets = buckets(window, sparse_buckets)
@@ -13,9 +16,12 @@ defmodule CodexPooler.Accounting.Usage.Observatory.Presentation do
       model_buckets: model_bucket_rows(model_buckets),
       trends: trends(normalized_buckets),
       models: model_distribution(models, summary.total_tokens),
-      outcomes: Enum.map(outcomes, &outcome/1)
+      outcomes: outcomes(outcomes)
     }
   end
+
+  @spec outcomes([map()]) :: [map()]
+  def outcomes(rows), do: Enum.map(rows, &outcome/1)
 
   defp model_bucket_rows(rows) when is_list(rows) do
     Enum.map(rows, fn row ->
@@ -168,6 +174,7 @@ defmodule CodexPooler.Accounting.Usage.Observatory.Presentation do
     Enum.map(rows, fn row ->
       %{
         label: row.label,
+        display_name: Map.get(row, :display_name, row.label),
         request_count: integer(row.request_count),
         total_tokens: integer(row.total_tokens),
         share_percent: percentage(row.total_tokens, total_tokens),
@@ -194,6 +201,8 @@ defmodule CodexPooler.Accounting.Usage.Observatory.Presentation do
     %{
       timestamp: row.timestamp,
       model: row.model,
+      model_display_name: Map.get(row, :model_display_name, row.model),
+      client: ClientIdentity.observatory_identity(Map.get(row, :user_agent)),
       endpoint_class: row.endpoint_class,
       status: row.status,
       code: row.code,
@@ -244,7 +253,7 @@ defmodule CodexPooler.Accounting.Usage.Observatory.Presentation do
     end
   end
 
-  defp integer(%Decimal{} = value), do: value |> Decimal.round(0) |> Decimal.to_integer()
+  defp integer(%Decimal{} = value), do: Amount.integer(value)
   defp integer(value) when is_integer(value), do: value
   defp integer(value) when is_float(value), do: round(value)
   defp integer(_value), do: 0

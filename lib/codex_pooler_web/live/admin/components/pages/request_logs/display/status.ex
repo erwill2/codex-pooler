@@ -1,19 +1,22 @@
 defmodule CodexPoolerWeb.Admin.RequestLogsDisplay.Status do
   @moduledoc false
 
-  @status_options ~w(in_progress succeeded failed client_cancelled rejected)
+  use Gettext, backend: CodexPoolerWeb.Gettext
+
+  @status_options ~w(accepted in_progress succeeded failed client_cancelled rejected)
   # `failed` lists failures without the client cancellations, which have their
   # own option (`RequestOutcome`); the menu says so where the choice is made.
-  @status_option_details %{
-    "failed" => %{detail: "excl. client cancelled", title: "Failed requests, not counting requests the client cancelled"},
-    "client_cancelled" => %{detail: "not a failure", title: "Requests the client closed before the response finished; recorded as failed, not counted as failures"}
-  }
   @default_request_status_presentation %{
     icon: "hero-question-mark-circle",
     icon_class: "mx-auto size-5 text-base-content/60",
     filter_icon_color: "text-base-content/60"
   }
   @request_status_presentations %{
+    "accepted" => %{
+      icon: "hero-clock",
+      icon_class: "mx-auto size-5 text-info",
+      filter_icon_color: "text-info"
+    },
     "succeeded" => %{
       icon: "hero-check-circle",
       icon_class: "mx-auto size-5 text-success",
@@ -41,6 +44,7 @@ defmodule CodexPoolerWeb.Admin.RequestLogsDisplay.Status do
     }
   }
 
+  @spec selected_status_filter_option(String.t() | nil) :: map()
   def selected_status_filter_option(status) do
     status_filter_options()
     |> Enum.find(&(&1.value == status))
@@ -52,10 +56,11 @@ defmodule CodexPoolerWeb.Admin.RequestLogsDisplay.Status do
     })
   end
 
+  @spec status_filter_options() :: [map()]
   def status_filter_options do
     [
       %{
-        label: "Any status",
+        label: gettext("Any status"),
         value: "",
         icon: "hero-question-mark-circle",
         icon_class: "text-base-content/60"
@@ -68,18 +73,36 @@ defmodule CodexPoolerWeb.Admin.RequestLogsDisplay.Status do
               icon: request_status_icon(status),
               icon_class: request_status_filter_icon_color(status)
             },
-            Map.get(@status_option_details, status, %{})
+            status_option_details(status)
           )
         end)
     ]
   end
 
+  @spec selected_model_filter_option(String.t() | nil) :: map()
   def selected_model_filter_option(model) do
     %{label: model_filter_label(model), value: model || "", icon: "hero-cpu-chip"}
   end
 
-  def status_label("client_cancelled"), do: "Client cancelled"
+  @spec status_description(String.t() | nil) :: String.t() | nil
+  def status_description("accepted"), do: gettext("Accepted; execution reservation is pending.")
+  def status_description("client_cancelled"), do: gettext("An automatic client interruption or connection loss can produce this outcome. It does not imply zero usage. Excluded from failure totals.")
+  def status_description(_status), do: nil
+
+  @spec status_label(String.t()) :: String.t()
+  def status_label("accepted"), do: gettext("Accepted")
+  def status_label("in_progress"), do: gettext("In progress")
+  def status_label("succeeded"), do: gettext("Succeeded")
+  def status_label("failed"), do: gettext("Failed")
+  def status_label("rejected"), do: gettext("Rejected")
+  def status_label("client_cancelled"), do: gettext("Client cancelled")
+  def status_label("unknown"), do: gettext("Unknown")
   def status_label(status), do: status |> String.replace("_", " ") |> String.capitalize()
+
+  defp status_option_details("accepted"), do: %{detail: gettext("reservation pending"), title: status_description("accepted")}
+  defp status_option_details("failed"), do: %{detail: gettext("excl. client cancelled"), title: gettext("Failed requests, not counting requests the client cancelled")}
+  defp status_option_details("client_cancelled"), do: %{detail: gettext("excl. failure totals"), title: status_description("client_cancelled")}
+  defp status_option_details(_status), do: %{}
 
   def request_status_icon(status), do: request_status_presentation(status).icon
 
@@ -100,7 +123,7 @@ defmodule CodexPoolerWeb.Admin.RequestLogsDisplay.Status do
     status
     |> blank_to_nil()
     |> case do
-      nil -> "Any status"
+      nil -> gettext("Any status")
       status -> status_label(status)
     end
   end
@@ -109,7 +132,7 @@ defmodule CodexPoolerWeb.Admin.RequestLogsDisplay.Status do
     model
     |> blank_to_nil()
     |> case do
-      nil -> "Any model"
+      nil -> gettext("Any model")
       model -> model
     end
   end

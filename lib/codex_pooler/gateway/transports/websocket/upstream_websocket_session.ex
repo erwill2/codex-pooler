@@ -6,6 +6,7 @@ defmodule CodexPooler.Gateway.Transports.Websocket.UpstreamWebsocketSession do
   require Logger
 
   alias CodexPooler.Accounting.ClientRetry
+  alias CodexPooler.Gateway.OpenAICompatibility.DeploymentPolicyDenial
   alias CodexPooler.Gateway.Runtime.Finalization.ResponseUsage
   alias CodexPooler.Gateway.Runtime.NativeResponseSteering
   alias CodexPooler.Gateway.Runtime.Streaming.BufferTelemetry
@@ -17,7 +18,9 @@ defmodule CodexPooler.Gateway.Transports.Websocket.UpstreamWebsocketSession do
   alias CodexPooler.Gateway.Transports.Streaming.RetainedBody
   alias CodexPooler.Gateway.Transports.Streaming.RuntimeAdmissionProof
   alias CodexPooler.Gateway.Transports.Streaming.StreamProtocol
+  alias CodexPooler.Gateway.Transports.Streaming.StreamProtocol.CompactionAudioError
   alias CodexPooler.Gateway.Transports.Streaming.StreamProtocol.ErrorCodes
+  alias CodexPooler.Gateway.Transports.Streaming.StreamProtocol.PublicResponses
   alias CodexPooler.Gateway.Transports.Streaming.StreamProtocol.PublicResponsesToolCompletion
   alias CodexPooler.Gateway.Transports.Streaming.StreamProtocol.SSEParser
   alias CodexPooler.Gateway.Transports.Streaming.StreamProtocol.UpstreamErrorParam
@@ -73,6 +76,8 @@ defmodule CodexPooler.Gateway.Transports.Websocket.UpstreamWebsocketSession do
   @ten_minutes_ms :timer.minutes(10)
   @fifteen_minutes_ms :timer.minutes(15)
   @thirty_minutes_ms :timer.minutes(30)
+  # Leave five minutes before the provider's 60-minute connection limit.
+  @bridge_connection_max_age_ms :timer.minutes(55)
   @type response_headers :: [{binary(), binary()}]
   @type decoded_frame :: map() | :non_object_json | :undecodable
   @type message_mapper :: (binary() -> binary()) | nil
@@ -104,7 +109,8 @@ defmodule CodexPooler.Gateway.Transports.Websocket.UpstreamWebsocketSession do
           optional(:upstream_websocket_connection) => upstream_websocket_connection(),
           optional(:websocket_frame_headers) => map(),
           optional(:upstream_error_code) => String.t() | nil,
-          optional(:upstream_error_param) => String.t() | nil
+          optional(:upstream_error_param) => String.t() | nil,
+          optional(:request_local_terminal?) => boolean()
         }
   @type request_failure :: %{
           required(:body) => binary(),
@@ -125,7 +131,8 @@ defmodule CodexPooler.Gateway.Transports.Websocket.UpstreamWebsocketSession do
              required(:cause) => CloseDiagnostics.cause(),
              required(:lifecycle_id) => Ecto.UUID.t(),
              required(:generation) => pos_integer(),
-             required(:connection_requests) => pos_integer()
+             required(:connection_requests) => pos_integer(),
+             optional(:steering_peer_close) => {pid(), integer(), binary()}
            }}
 
   # `connection_close_subscriber: pid` names the one process that learns when
@@ -878,6 +885,9 @@ defmodule CodexPooler.Gateway.Transports.Websocket.UpstreamWebsocketSession do
     {:noreply, state}
   end
 
+  # A completed/cancelled request never acknowledges a queued wait challenge.
+  def handle_info({:compaction_pending_probe, _receiver, _challenge, _token, _request_id, _attempt_id, _sequence}, state), do: {:noreply, state}
+
   def handle_info(message, %{conn: conn} = state) do
     case Mint.WebSocket.stream(conn, message) do
       {:ok, conn, responses} ->
@@ -954,6 +964,7 @@ defmodule CodexPooler.Gateway.Transports.Websocket.UpstreamWebsocketSession do
   defp drain_pending_native_steering(state), do: state
 
   defp request_on_connection(state, key, %Request{} = request, request_caller) do
+    state = maybe_rotate_bridge_connection(state, key, request)
     reused_connection? = reusable_connection?(state, key)
     reconnect_pending? = Map.get(state, :reconnect_pending?, false)
     connection_usage = %{reused: reused_connection?, reconnected: reconnect_pending?}
@@ -969,6 +980,28 @@ defmodule CodexPooler.Gateway.Transports.Websocket.UpstreamWebsocketSession do
     end
   end
 
+  # The session serializes requests, so the old turn has settled before this
+  # close. Keep the connection for a request that depends on its context.
+  defp maybe_rotate_bridge_connection(
+         %{key: key, conn: _conn, connection_started_at_monotonic_ms: started_at} = state,
+         key,
+         %Request{
+           upstream_websocket_bridge?: true,
+           connection_bound_continuation?: false,
+           expected_connection_lifecycle: nil,
+           websocket_delivery_mode: :relay
+         }
+       )
+       when is_integer(started_at) do
+    if System.monotonic_time(:millisecond) - started_at >= @bridge_connection_max_age_ms do
+      close_between_requests(state, :bridge_connection_age_limit)
+    else
+      state
+    end
+  end
+
+  defp maybe_rotate_bridge_connection(state, _key, _request), do: state
+
   defp collect_compaction?(%Request{websocket_delivery_mode: mode})
        when mode in [:collect_compaction, :collect_full_history],
        do: true
@@ -980,6 +1013,19 @@ defmodule CodexPooler.Gateway.Transports.Websocket.UpstreamWebsocketSession do
   defp new_collected_body(%Request{} = request) do
     if collect_compaction?(request), do: CollectedBody.empty(), else: CollectedBody.disabled()
   end
+
+  # The mapper names the authenticated native origin. A TurnSnapshot carries
+  # an optional model ETag and is intentionally absent on compact requests.
+  defp compaction_pending_observer(%Request{websocket_delivery_mode: mode, request_id: request_id, attempt_id: attempt_id} = request)
+       when mode in [:collect_compaction, :collect_full_history] do
+    observer = Map.get(request, :compaction_pending_observer)
+
+    if is_function(observer, 1) and request.message_mapper == (&StreamProtocol.canonicalize_native_codex_responses_json_message/1) and
+         match?({:ok, _}, Ecto.UUID.cast(request_id)) and match?({:ok, _}, Ecto.UUID.cast(attempt_id)),
+       do: observer
+  end
+
+  defp compaction_pending_observer(%Request{}), do: nil
 
   defp reusable_connection?(%{key: key, conn: _conn}, key), do: true
   defp reusable_connection?(_state, _key), do: false
@@ -995,6 +1041,7 @@ defmodule CodexPooler.Gateway.Transports.Websocket.UpstreamWebsocketSession do
 
     receive_state = %ReceiveState{
       writer: request.writer,
+      compaction_pending_observer: compaction_pending_observer(request),
       timeouts: request.timeouts,
       message_mapper: request.message_mapper,
       public_tool_completion: new_public_tool_completion(request),
@@ -1602,7 +1649,7 @@ defmodule CodexPooler.Gateway.Transports.Websocket.UpstreamWebsocketSession do
   defp await_sent_request(state, receive_state) do
     :erlang.garbage_collect(self())
     state = schedule_keepalive(state)
-    receive_state = renew_receive_deadline(receive_state)
+    receive_state = receive_state |> renew_receive_deadline() |> arm_compaction_pending()
 
     {result, state} =
       case receive_state.upgrade_frames do
@@ -1816,7 +1863,18 @@ defmodule CodexPooler.Gateway.Transports.Websocket.UpstreamWebsocketSession do
     end
   end
 
-  defp receive_events(%{conn: conn} = state, %ReceiveState{} = receive_state) do
+  defp receive_events(state, %ReceiveState{compaction_pending_observer: nil} = receive_state), do: receive_live_events(state, receive_state)
+
+  defp receive_events(state, %ReceiveState{} = receive_state) do
+    if request_caller_down?(receive_state) do
+      {request_caller_down_result(state, receive_state), invalidate_cancelled_request(state, receive_state, :receive)}
+    else
+      receive_live_events(state, receive_state)
+    end
+  end
+
+  defp receive_live_events(%{conn: conn} = state, %ReceiveState{} = receive_state) do
+    receive_state = maybe_observe_compaction_pending(receive_state)
     socket = mint_socket(conn)
     request_caller_pid = receive_state.request_caller_pid
     request_caller_monitor = receive_state.request_caller_monitor
@@ -1845,6 +1903,10 @@ defmodule CodexPooler.Gateway.Transports.Websocket.UpstreamWebsocketSession do
       {:ssl_error, ^socket, _reason} = message ->
         handle_event_message(state, receive_state, message)
 
+      {:compaction_pending_probe, receiver, challenge, token, request_id, attempt_id, sequence} ->
+        receive_state = acknowledge_compaction_pending(receive_state, receiver, challenge, token, request_id, attempt_id, sequence)
+        receive_events(state, receive_state)
+
       {:upstream_websocket_pong_deadline, token} ->
         handle_pong_deadline_message(state, receive_state, token)
 
@@ -1863,28 +1925,149 @@ defmodule CodexPooler.Gateway.Transports.Websocket.UpstreamWebsocketSession do
       {:upstream_websocket_cancel_steering, lane, {request_id, attempt_id}, reason} when lane == receive_state.native_response_steering and request_id == receive_state.request_id and attempt_id == receive_state.attempt_id ->
         finish_receive_result({:failure, state, receive_state, reason})
     after
-      max(receive_state.receive_deadline_ms - System.monotonic_time(:millisecond), 0) ->
-        result =
-          {:error,
-           %{
-             body: receive_body(receive_state),
-             response_usage: receive_model_usage(receive_state),
-             reason: :upstream_websocket_receive_timeout,
-             headers: state.headers,
-             upstream_error_param: receive_state.terminal_upstream_error_param,
-             websocket_frame_headers: receive_state.websocket_frame_headers,
-             transport_failure:
-               transport_failure_metadata(
-                 :upstream_websocket_receive_timeout,
-                 state,
-                 receive_state,
-                 phase: :receive_timeout,
-                 termination_source: :pooler_receive_timeout
-               )
-           }}
+      receive_wait_ms(receive_state) ->
+        if System.monotonic_time(:millisecond) < receive_state.receive_deadline_ms,
+          do: receive_events(state, receive_state),
+          else: receive_timeout(state, receive_state)
+    end
+  end
 
-        result = finalize_native_steering_failure(result, receive_state)
-        {result, invalidate_state(state)}
+  defp receive_timeout(state, receive_state) do
+    result =
+      {:error,
+       %{
+         body: receive_body(receive_state),
+         response_usage: receive_model_usage(receive_state),
+         reason: :upstream_websocket_receive_timeout,
+         headers: state.headers,
+         upstream_error_param: receive_state.terminal_upstream_error_param,
+         websocket_frame_headers: receive_state.websocket_frame_headers,
+         transport_failure:
+           transport_failure_metadata(
+             :upstream_websocket_receive_timeout,
+             state,
+             receive_state,
+             phase: :receive_timeout,
+             termination_source: :pooler_receive_timeout
+           )
+       }}
+
+    result = finalize_native_steering_failure(result, receive_state)
+    {result, invalidate_state(state)}
+  end
+
+  # Only this submitted request's receive loop emits pending controls. There
+  # is no autonomous timer process and no provider-progress or writer call.
+  # A paused/dead receive loop emits nothing; its original deadline still wins
+  # when it resumes. Missed intervals are coalesced into one notification.
+  #
+  # The peer only learns the source deadline from a pulse, and provider text
+  # renews that deadline between pulses without telling it. The loop therefore
+  # wakes shortly before the deadline it last advertised: if provider text has
+  # renewed the deadline since, it advertises the new one in time, otherwise
+  # nothing is sent and the original deadline still wins.
+  defp arm_compaction_pending(%ReceiveState{compaction_pending_observer: observer} = receive_state) when is_function(observer, 1) do
+    now_ms = System.monotonic_time(:millisecond)
+
+    %{receive_state | compaction_pending_token: make_ref(), compaction_pending_sent_ms: now_ms, compaction_pending_authority_ms: nil}
+    |> schedule_compaction_pending(now_ms)
+  end
+
+  defp arm_compaction_pending(receive_state), do: receive_state
+
+  defp schedule_compaction_pending(%ReceiveState{} = receive_state, now_ms) do
+    receive_timeout_ms = receive_state.timeouts.receive_timeout_ms
+    interval_ms = compaction_pending_interval_ms()
+    margin_ms = min(1_000, div(receive_timeout_ms, 4))
+    floor_ms = min(interval_ms, max(div(receive_timeout_ms, 8), 50))
+    advertised_ms = receive_state.compaction_pending_authority_ms || receive_state.receive_deadline_ms
+    next_ms = min(receive_state.compaction_pending_sent_ms + interval_ms, max(advertised_ms - margin_ms, now_ms + floor_ms))
+    %{receive_state | compaction_pending_next_ms: next_ms}
+  end
+
+  defp maybe_observe_compaction_pending(%ReceiveState{compaction_pending_next_ms: next_ms} = receive_state) when is_integer(next_ms) do
+    now_ms = System.monotonic_time(:millisecond)
+    remaining_ms = receive_state.receive_deadline_ms - now_ms
+
+    cond do
+      now_ms < next_ms or remaining_ms <= 0 ->
+        receive_state
+
+      compaction_pending_due?(receive_state, now_ms) ->
+        sequence = receive_state.compaction_pending_sequence + 1
+
+        receive_state.compaction_pending_observer.(%{
+          request_id: receive_state.request_id,
+          attempt_id: receive_state.attempt_id,
+          upstream_pid: self(),
+          token: receive_state.compaction_pending_token,
+          sequence: sequence,
+          remaining_ms: remaining_ms
+        })
+
+        schedule_compaction_pending(
+          %{receive_state | compaction_pending_sequence: sequence, compaction_pending_sent_ms: now_ms, compaction_pending_authority_ms: receive_state.receive_deadline_ms},
+          now_ms
+        )
+
+      true ->
+        schedule_compaction_pending(receive_state, now_ms)
+    end
+  end
+
+  defp maybe_observe_compaction_pending(receive_state), do: receive_state
+
+  # A pulse is due on the fixed interval, or earlier when provider text has renewed the
+  # source deadline past the one the peer last heard and that deadline is about to lapse.
+  defp compaction_pending_due?(receive_state, now_ms) do
+    now_ms >= receive_state.compaction_pending_sent_ms + compaction_pending_interval_ms() or
+      is_nil(receive_state.compaction_pending_authority_ms) or
+      receive_state.receive_deadline_ms > receive_state.compaction_pending_authority_ms
+  end
+
+  # The socket challenges the actual receive loop before using a notification.
+  # A delayed pulse cannot keep a stalled owner alive. The token is unique per
+  # submitted request, each sequence grants at most one acknowledgement, and
+  # neither probing nor acknowledgement changes the upstream receive deadline.
+  defp acknowledge_compaction_pending(
+         %ReceiveState{compaction_pending_token: token, request_id: request_id, attempt_id: attempt_id, compaction_pending_sequence: sequence} = receive_state,
+         receiver,
+         challenge,
+         token,
+         request_id,
+         attempt_id,
+         sequence
+       )
+       when is_reference(token) and is_reference(challenge) and is_pid(receiver) and sequence > 0 do
+    remaining_ms = receive_state.receive_deadline_ms - System.monotonic_time(:millisecond)
+
+    if remaining_ms > 0 and sequence > receive_state.compaction_pending_ack_sequence do
+      send(receiver, {:compaction_pending_ack, challenge, token, request_id, attempt_id, sequence, remaining_ms})
+      %{receive_state | compaction_pending_ack_sequence: sequence}
+    else
+      receive_state
+    end
+  end
+
+  defp acknowledge_compaction_pending(receive_state, _receiver, _challenge, _token, _request_id, _attempt_id, _sequence), do: receive_state
+
+  defp receive_wait_ms(receive_state) do
+    deadline_ms =
+      case receive_state.compaction_pending_next_ms do
+        pending_ms when is_integer(pending_ms) -> min(receive_state.receive_deadline_ms, pending_ms)
+        nil -> receive_state.receive_deadline_ms
+      end
+
+    max(deadline_ms - System.monotonic_time(:millisecond), 0)
+  end
+
+  defp compaction_pending_interval_ms do
+    :codex_pooler
+    |> Application.get_env(__MODULE__, [])
+    |> Keyword.get(:compaction_pending_interval_ms, 15_000)
+    |> case do
+      interval when is_integer(interval) and interval > 0 and interval <= 15_000 -> interval
+      _invalid -> 15_000
     end
   end
 
@@ -2257,10 +2440,12 @@ defmodule CodexPooler.Gateway.Transports.Websocket.UpstreamWebsocketSession do
         headers: Map.get(state, :headers, []),
         upstream_error_code: receive_state.terminal_upstream_error_code,
         upstream_error_param: receive_state.terminal_upstream_error_param,
+        request_local_terminal?: receive_state.request_local_terminal?,
         public_tool_completion_reason: receive_state.public_tool_completion_reason,
         websocket_frame_headers: receive_state.websocket_frame_headers
       }
       |> maybe_put_success_response_id(terminal, receive_state.response_id)
+      |> put_compaction_audio_error(receive_state.compaction_audio_error_kind)
 
     {result, state} = retain_native_steering_terminal(state, receive_state, result)
 
@@ -2317,7 +2502,7 @@ defmodule CodexPooler.Gateway.Transports.Websocket.UpstreamWebsocketSession do
           result
         end
 
-      idle = %{receive_state | body: RetainedBody.empty(), response_usage: nil, request_caller_pid: nil, request_caller_monitor: nil, terminal_upstream_error_code: nil, terminal_upstream_error_param: nil}
+      idle = %{receive_state | body: RetainedBody.empty(), response_usage: nil, request_caller_pid: nil, request_caller_monitor: nil, terminal_upstream_error_code: nil, terminal_upstream_error_param: nil, request_local_terminal?: false}
       state = apply_native_steering_success(state, result)
       {result, Map.put(state, :native_response_steering_receive, idle)}
     else
@@ -2577,7 +2762,7 @@ defmodule CodexPooler.Gateway.Transports.Websocket.UpstreamWebsocketSession do
   defp close_async(state, {:trailing, halt}, :peer_close_frame, details) do
     lifecycle = connection_lifecycle_state(state)
     Logger.info("upstream websocket coalesced close drained reason_code=peer_close_frame halt=#{halt} close_code=#{coalesced_close_code(Keyword.get(details, :close_code))} lifecycle_id=#{lifecycle.lifecycle_id} generation=#{lifecycle.generation}")
-    close_and_signal(state, :peer_close_frame, &close_state/1)
+    close_and_signal(state, :peer_close_frame, &close_state/1, details)
   end
 
   defp close_async(state, {:trailing, _halt}, cause, details), do: close_between_requests(state, cause, details)
@@ -2587,13 +2772,13 @@ defmodule CodexPooler.Gateway.Transports.Websocket.UpstreamWebsocketSession do
   # 206-356); a close inside a request is recorded on the attempt instead.
   defp close_between_requests(state, cause, details \\ []) do
     :ok = CloseDiagnostics.log_close(state, cause, details)
-    close_and_signal(state, cause, &close_state/1)
+    close_and_signal(state, cause, &close_state/1, details)
   end
 
   # The signal is built from the state before the close, which drops the
   # connection's request count, and sent once the connection is closed.
-  defp close_and_signal(state, cause, close) do
-    signal = connection_closed_signal(state, cause)
+  defp close_and_signal(state, cause, close, details \\ []) do
+    signal = connection_closed_signal(state, cause, details)
     closed = close.(state)
     :ok = send_connection_closed_signal(signal)
     closed
@@ -2602,18 +2787,27 @@ defmodule CodexPooler.Gateway.Transports.Websocket.UpstreamWebsocketSession do
   # Nothing to tell without a subscriber or a live connection, for a cause
   # that ends no anchor, or for a connection that never carried a request: a
   # connection that sent nothing produced no response to anchor on.
-  defp connection_closed_signal(%{conn: _conn, connection_close_subscriber: subscriber} = state, cause)
+  defp connection_closed_signal(%{conn: _conn, connection_close_subscriber: subscriber} = state, cause, details)
        when is_pid(subscriber) do
     requests = Map.get(state, :connection_request_count, 0)
 
     if is_integer(requests) and requests > 0 and CloseDiagnostics.anchor_invalidating_cause?(cause) do
-      {subscriber, {:upstream_websocket_connection_closed, self(), %{cause: cause, lifecycle_id: state.lifecycle_id, generation: state.generation, connection_requests: requests}}}
+      signal = %{cause: cause, lifecycle_id: state.lifecycle_id, generation: state.generation, connection_requests: requests}
+      signal = put_steering_peer_close(signal, state, details)
+      {subscriber, {:upstream_websocket_connection_closed, self(), signal}}
     else
       nil
     end
   end
 
-  defp connection_closed_signal(_state, _cause), do: nil
+  defp connection_closed_signal(_state, _cause, _details), do: nil
+
+  # The lane forwards this same close asynchronously. Carry its authority on
+  # the lifecycle signal too, so an idle downstream cannot race it with 1001.
+  defp put_steering_peer_close(%{cause: :peer_close_frame} = signal, %{native_response_steering_receive: %ReceiveState{steering_requested?: true, native_response_steering: lane}}, details) when is_pid(lane),
+    do: Map.put(signal, :steering_peer_close, {lane, Keyword.get(details, :close_code) || 1000, Keyword.get(details, :close_reason) || ""})
+
+  defp put_steering_peer_close(signal, _state, _details), do: signal
 
   defp send_connection_closed_signal({subscriber, message}) do
     send(subscriber, message)
@@ -2853,6 +3047,8 @@ defmodule CodexPooler.Gateway.Transports.Websocket.UpstreamWebsocketSession do
         terminal_discriminator
       )
 
+    collected_text = public_owner_accounting_text(collected_text, mapped_decoded, receive_state.message_mapper)
+
     receive_state =
       raw_decoded
       |> maybe_put_terminal_upstream_error(receive_state)
@@ -2870,6 +3066,7 @@ defmodule CodexPooler.Gateway.Transports.Websocket.UpstreamWebsocketSession do
         {:halt, {:failure, state, receive_state, reason}}
 
       :error ->
+        receive_state = observe_quota_progress(receive_state, raw_decoded)
         receive_state = maybe_mark_downstream_output_started(receive_state, raw_decoded)
         receive_state = observe_native_client_retry(receive_state, raw_decoded)
         observe_frame(receive_state, raw_text, raw_decoded)
@@ -2917,6 +3114,21 @@ defmodule CodexPooler.Gateway.Transports.Websocket.UpstreamWebsocketSession do
   end
 
   defp observe_steer_control(receive_state, _decoded, _topology), do: receive_state
+
+  # The owner forwards the diagnostic to the final public sink, but retains
+  # the same generic terminal it used before this presentation-only opt-in.
+  # In particular, raw 403/error extras must not become new rejection metadata.
+  defp public_owner_accounting_text(text, %{} = decoded, mapper) do
+    if public_openai_responses_mapper?(mapper) and DeploymentPolicyDenial.frame?(decoded) and not PublicResponses.provider_rejection_frame?(decoded) and not PublicResponses.provider_usage_limit_frame?(decoded) do
+      generic = PublicResponses.normalize_terminal_errors(Map.get(decoded, "type"), Map.drop(decoded, ["status", "status_code"]))
+      {normalized, _decoded} = PublicResponses.normalize_json_message(CodexPooler.JSON.encode!(generic), generic)
+      normalized
+    else
+      text
+    end
+  end
+
+  defp public_owner_accounting_text(text, _decoded, _mapper), do: text
 
   defp collected_text(
          %ReceiveState{delivery: %Delivery{mode: :collect_full_history}},
@@ -3051,28 +3263,47 @@ defmodule CodexPooler.Gateway.Transports.Websocket.UpstreamWebsocketSession do
   defp retryable_first_text_frame(_raw_text, %ReceiveState{}), do: :error
 
   defp retryable_pre_visible_terminal_event(event, receive_state, decoded) do
-    case quota_exhausted_first_event(event, decoded) do
+    case quota_exhausted_first_event(event, decoded, receive_state) do
       {:ok, failure} -> {:ok, {:quota_exhausted_first_event, failure}}
       :error -> retryable_auth_first_event(event, receive_state)
     end
   end
 
-  defp quota_exhausted_first_event(event, decoded) do
+  defp quota_exhausted_first_event(_event, _decoded, %ReceiveState{quota_progress_observed?: true}), do: :error
+
+  defp quota_exhausted_first_event(event, decoded, _receive_state) do
     with {:ok, %{code: code} = failure} <- StreamProtocol.terminal_failure_event(event),
          true <- code in ["usage_limit_reached", "usage_limit_exceeded"],
-         true <- valid_quota_usage_shape?(decoded) do
-      {:ok, Map.put(failure, :quota_rejection_before_output?, true)}
+         true <- quota_envelopes_empty?(decoded) do
+      {:ok, Map.merge(failure, %{quota_rejection_before_output?: true, quota_rejection_proof_version: 2})}
     else
       _other -> :error
     end
   end
 
-  defp valid_quota_usage_shape?(%{} = decoded) do
-    valid_quota_usage_field?(decoded) and
+  # Collection and internal control frames can hide progress from the
+  # downstream write tracker. Neither a later quota refusal nor its own
+  # terminal output can certify that this account did no work.
+  defp observe_quota_progress(%ReceiveState{quota_progress_observed?: true} = state, _decoded), do: state
+
+  defp observe_quota_progress(state, decoded) do
+    preamble? = StreamProtocol.lifecycle_only_event?(decoded) or StreamProtocol.retry_window_preamble_event?(decoded)
+    %{state | quota_progress_observed?: not (preamble? and quota_envelopes_empty?(decoded))}
+  end
+
+  defp quota_envelopes_empty?(%{} = decoded) do
+    quota_envelope_empty?(decoded) and
       case Map.get(decoded, "response") do
-        %{} = response -> valid_quota_usage_field?(response)
-        _absent -> true
+        nil -> true
+        %{} = response -> quota_envelope_empty?(response)
+        _malformed -> false
       end
+  end
+
+  defp quota_envelopes_empty?(_decoded), do: false
+
+  defp quota_envelope_empty?(envelope) do
+    Map.get(envelope, "output") in [nil, []] and is_nil(Map.get(envelope, "item")) and valid_quota_usage_field?(envelope)
   end
 
   defp valid_quota_usage_field?(envelope) do
@@ -3170,6 +3401,16 @@ defmodule CodexPooler.Gateway.Transports.Websocket.UpstreamWebsocketSession do
   defp mark_terminal_seen(%ReceiveState{} = receive_state),
     do: %{receive_state | terminal_seen?: true}
 
+  defp put_compaction_audio_error(result, nil), do: result
+  defp put_compaction_audio_error(result, kind), do: Map.put(result, :compaction_audio_error_kind, kind)
+
+  defp compaction_audio_error(%ReceiveState{delivery: %Delivery{mode: mode}, message_mapper: mapper}, decoded)
+       when mode in [:collect_compaction, :collect_full_history] do
+    if mapper == (&StreamProtocol.canonicalize_native_codex_responses_json_message/1), do: CompactionAudioError.classify(decoded)
+  end
+
+  defp compaction_audio_error(_state, _decoded), do: nil
+
   defp maybe_put_terminal_upstream_error(%{} = decoded, %ReceiveState{} = receive_state) do
     case Map.get(decoded, "type") do
       type when type in ["response.failed", "response.incomplete", "error"] ->
@@ -3179,6 +3420,8 @@ defmodule CodexPooler.Gateway.Transports.Websocket.UpstreamWebsocketSession do
               receive_state.terminal_upstream_error_code ||
                 StreamProtocol.upstream_error_code(decoded),
             terminal_upstream_error_param: receive_state.terminal_upstream_error_param || UpstreamErrorParam.extract(decoded),
+            compaction_audio_error_kind: compaction_audio_error(receive_state, decoded),
+            request_local_terminal?: ErrorCodes.request_local_terminal?(type, decoded),
             provider_refusal?: receive_state.provider_refusal? or provider_refusal_frame?(decoded)
         }
 
@@ -3557,11 +3800,24 @@ defmodule CodexPooler.Gateway.Transports.Websocket.UpstreamWebsocketSession do
   end
 
   defp close_state(%{conn: conn} = state) do
+    retire_socket(Mint.HTTP.get_socket(conn))
     {:ok, _conn} = Mint.HTTP.close(conn)
     close_connection_state(state)
   end
 
   defp close_state(state), do: close_connection_state(state)
+
+  defp retire_socket(socket) when is_port(socket) do
+    :inet.setopts(socket, linger: {true, 0})
+  end
+
+  # This connection is being retired. Do not wait for its queued output or
+  # a TLS close notification behind that output; active sends keep their
+  # original options. Shutdown marks TLS closed before Mint releases it.
+  defp retire_socket(socket) do
+    :ssl.setopts(socket, linger: {true, 0}, send_timeout: 50, send_timeout_close: true)
+    :ssl.shutdown(socket, :read_write)
+  end
 
   # A compaction collected on the closing connection and not confirmed yet
   # keeps its admission as the one confirmation it can still accept

@@ -1,6 +1,6 @@
 # Codex Pooler Answer Reference
 
-Last reviewed: 2026-09-28
+Last reviewed: 2026-10-22
 Canonical docs: https://www.codex-pooler.com/docs/
 Canonical llms index: https://www.codex-pooler.com/llms.txt
 

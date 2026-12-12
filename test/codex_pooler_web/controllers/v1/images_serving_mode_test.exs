@@ -12,6 +12,34 @@ defmodule CodexPoolerWeb.V1.ImagesServingModeTest do
   alias CodexPooler.Pools.ModelServingOverride
   alias CodexPooler.Repo
 
+  for mode <- ["full", "lite"], shape <- [:single, :array, :mask] do
+    @mode mode
+    @shape shape
+    test "oversized #{@shape} multipart edit is refused before #{@mode} dispatch or reservation", %{conn: conn} do
+      upstream = start_upstream(image_stream(:absent))
+      setup = setup_host(upstream, @mode)
+      limit = 50 * 1024 * 1024
+
+      parts =
+        case @shape do
+          :single -> [{"image", limit + 1}]
+          :array -> [{"image[]", div(limit, 2)}, {"image[]", div(limit, 2) + 1}]
+          :mask -> [{"image", div(limit, 2)}, {"mask", div(limit, 2) + 1}]
+        end
+
+      response =
+        conn
+        |> auth(setup)
+        |> put_req_header("content-type", "multipart/form-data; boundary=image-limit")
+        |> post("/v1/images/edits", edit_upload_multipart(parts))
+
+      assert %{"error" => %{"code" => "request_too_large", "param" => "image"}} = json_response(response, 413)
+      assert FakeUpstream.count(upstream) == 0
+      assert Repo.aggregate(from(r in Request, where: r.pool_id == ^setup.pool.id), :count) == 0
+      assert Repo.aggregate(from(e in LedgerEntry, where: e.pool_id == ^setup.pool.id), :count) == 0
+    end
+  end
+
   for mode <- ["full", "lite"], operation <- ["generations", "edits"] do
     @mode mode
     @operation operation
@@ -113,12 +141,65 @@ defmodule CodexPoolerWeb.V1.ImagesServingModeTest do
     end
   end
 
+  for mode <- ["full", "lite"],
+      operation <- ["generations", "edits"],
+      shape <- [:url_only, :mixed_url, :mixed_missing, :mixed_empty] do
+    @mode mode
+    @operation operation
+    @shape shape
+    test "#{@mode} #{@operation} rejects #{@shape} image output without fetching URLs", %{conn: conn} do
+      download = start_upstream({:json, 200, %{"unexpected" => true}})
+      url = FakeUpstream.url(download) <> "/private-image.png?signature=synthetic-private"
+      valid = %{"type" => "image_generation_call", "status" => "completed", "result" => Base.encode64(png(0, 0, 255))}
+      invalid = Map.put(valid, "result", url)
+
+      output =
+        case @shape do
+          :url_only -> [invalid]
+          :mixed_url -> [valid, invalid]
+          :mixed_missing -> [valid, Map.delete(invalid, "result")]
+          :mixed_empty -> [valid, Map.put(invalid, "result", "")]
+        end
+
+      upstream = start_upstream(image_output_stream(output))
+      setup = setup_host(upstream, @mode)
+      response = image_request(auth(conn, setup), @operation, png(255, 0, 0))
+
+      assert json_response(response, 502) == %{
+               "error" => %{
+                 "code" => "image_generation_failed",
+                 "message" => "upstream request failed",
+                 "type" => "server_error"
+               }
+             }
+
+      assert FakeUpstream.count(download) == 0
+      assert [captured] = FakeUpstream.requests(upstream)
+      assert captured.path == "/backend-api/codex/responses"
+      assert [request] = Repo.all(Request)
+      assert request.status == "failed"
+      assert request.response_status_code == 502
+      assert request.last_error_code == "image_generation_failed"
+      assert [attempt] = Repo.all(Attempt)
+      assert attempt.status == "failed"
+      assert attempt.upstream_status_code == 200
+      assert attempt.network_error_code == "image_generation_failed"
+      assert_usage_settled_once(request, attempt)
+
+      for metadata <- [request.request_metadata, attempt.response_metadata] do
+        refute inspect(metadata) =~ url
+        refute inspect(metadata) =~ valid["result"]
+      end
+    end
+  end
+
   for mode <- ["full", "lite"], chunk_size <- [257, 8191] do
     @mode mode
     @chunk_size chunk_size
     test "#{@mode} image output larger than retained diagnostics survives #{@chunk_size} byte chunks",
          %{conn: conn} do
-      encoded = Base.encode64(:binary.copy(<<0, 1, 2, 3>>, 30_000))
+      encoded = Base.encode64(large_png())
+      assert byte_size(encoded) > 1_000_000
       {:sse, chunks} = image_stream(encoded)
       stream = IO.iodata_to_binary(chunks)
       upstream = start_upstream({:sse, split_chunks(stream, @chunk_size)})
@@ -196,11 +277,11 @@ defmodule CodexPoolerWeb.V1.ImagesServingModeTest do
   for mode <- ["full", "lite"],
       {model, options, fidelity} <-
         Enum.map(
-          ~w(gpt-image-1 gpt-image-1.5 gpt-image-1-mini gpt-image-2 gpt-image-2.5-flare gpt-image-2.5-sunburst),
+          ~w(gpt-image-1 gpt-image-1.5 gpt-image-1-mini gpt-image-2 gpt-image-2.6-flare gpt-image-2.6-sunburst),
           &{&1, :mask, nil}
         ) ++
           for(
-            model <- ~w(gpt-image-2 gpt-image-2.5-flare gpt-image-2.5-sunburst gpt-image-1-mini),
+            model <- ~w(gpt-image-2 gpt-image-2.6-flare gpt-image-2.6-sunburst gpt-image-1-mini),
             options <- [:fidelity, :both],
             fidelity <- ["low", "high"],
             do: {model, options, fidelity}
@@ -261,7 +342,7 @@ defmodule CodexPoolerWeb.V1.ImagesServingModeTest do
         |> put_req_header("content-type", "multipart/form-data; boundary=edit-options")
         |> post("/v1/images/edits", IO.iodata_to_binary([parts, files, "--edit-options--\r\n"]))
 
-      if @image_model in ~w(gpt-image-2 gpt-image-2.5-flare gpt-image-2.5-sunburst gpt-image-1-mini) and
+      if @image_model in ~w(gpt-image-2 gpt-image-2.6-flare gpt-image-2.6-sunburst gpt-image-1-mini) and
            @options != :mask do
         assert %{"error" => %{"param" => "input_fidelity", "type" => "invalid_request_error"}} =
                  json_response(response, 400)
@@ -389,6 +470,24 @@ defmodule CodexPoolerWeb.V1.ImagesServingModeTest do
     IO.iodata_to_binary([fields, image, "--#{boundary}--\r\n"])
   end
 
+  defp edit_upload_multipart(parts) do
+    fields =
+      for {key, value} <- [{"model", "gpt-image-1"}, {"prompt", "synthetic image"}] do
+        "--image-limit\r\nContent-Disposition: form-data; name=\"#{key}\"\r\n\r\n#{value}\r\n"
+      end
+
+    files =
+      for {key, bytes} <- parts do
+        [
+          "--image-limit\r\nContent-Disposition: form-data; name=\"#{key}\"; filename=\"sample.png\"\r\nContent-Type: image/png\r\n\r\n",
+          :binary.copy(<<0>>, bytes),
+          "\r\n"
+        ]
+      end
+
+    IO.iodata_to_binary([fields, files, "--image-limit--\r\n"])
+  end
+
   defp image_tools(payload, "full"), do: payload["tools"]
 
   defp image_tools(payload, "lite") do
@@ -401,6 +500,10 @@ defmodule CodexPoolerWeb.V1.ImagesServingModeTest do
         do: [],
         else: [%{"type" => "image_generation_call", "status" => "completed", "result" => result}]
 
+    image_output_stream(output)
+  end
+
+  defp image_output_stream(output) do
     FakeUpstream.sse_stream([
       {"response.completed",
        %{
@@ -428,6 +531,18 @@ defmodule CodexPoolerWeb.V1.ImagesServingModeTest do
 
     assert {settlement.input_tokens, settlement.output_tokens, settlement.total_tokens} ==
              {7, 13, 20}
+  end
+
+  defp large_png do
+    pixels = for index <- 1..36_864, into: <<>>, do: :crypto.hash(:sha256, <<index::32>>)
+    scanlines = for <<row::binary-size(3072) <- pixels>>, into: <<>>, do: <<0, row::binary>>
+
+    IO.iodata_to_binary([
+      <<137, 80, 78, 71, 13, 10, 26, 10>>,
+      png_chunk("IHDR", <<1024::32, 384::32, 8, 2, 0, 0, 0>>),
+      png_chunk("IDAT", :zlib.compress(scanlines)),
+      png_chunk("IEND", <<>>)
+    ])
   end
 
   defp png(red, green, blue) do

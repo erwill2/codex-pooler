@@ -7,7 +7,7 @@ config :codex_pooler, CodexPoolerWeb.Endpoint,
     rewrite_on: [:x_forwarded_host, :x_forwarded_port, :x_forwarded_proto],
     exclude: [
       hosts: ["localhost", "127.0.0.1"],
-      paths: ["/metrics"],
+      paths: ["/healthz", "/readyz", "/metrics"],
       # Runtime DISABLE_FORCE_SSL and wss-over-proxy are handled here (force_ssl is compile-time).
       conn: {CodexPoolerWeb.Plugs.ForwardedSSL, :force_ssl_excluded?, []}
     ]

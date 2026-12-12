@@ -43,6 +43,7 @@ export const TOOLS: Tool[] = [
 	{ logo: "aider", name: "Aider", guide: docs("/clients/aider/") },
 	{ logo: "continue", name: "Continue", guide: docs("/clients/continue/") },
 	{ logo: "cline", name: "Cline", guide: docs("/clients/cline/") },
+	{ logo: "freehand", name: "Freehand", guide: docs("/clients/freehand/") },
 	{ logo: "goose", name: "Goose", guide: docs("/clients/goose/") },
 	{
 		logo: "deepseek-harness",
@@ -65,5 +66,10 @@ export const TOOLS: Tool[] = [
 		logo: "vercel",
 		name: "Vercel AI SDK",
 		guide: docs("/clients/openai-compatible/"),
+	},
+	{
+		logo: "home-assistant",
+		name: "Home Assistant",
+		guide: docs("/clients/home-assistant/"),
 	},
 ];

@@ -30,7 +30,7 @@ defmodule CodexPoolerWeb.Runtime.BackendCodexHttpDuplicateTurnTest do
   alias CodexPooler.FakeUpstream
   alias CodexPooler.Gateway
   alias CodexPooler.Gateway.Payloads.RequestOptions
-  alias CodexPooler.Gateway.Persistence.{CodexSession, RoutingCircuitState}
+  alias CodexPooler.Gateway.Persistence.{CodexSession, CodexTurn, RoutingCircuitState}
   alias CodexPooler.Gateway.Transports.Streaming.WebsocketCodec
   alias CodexPooler.Repo
 
@@ -593,27 +593,33 @@ defmodule CodexPoolerWeb.Runtime.BackendCodexHttpDuplicateTurnTest do
     assert {:ok, _uuid} = Ecto.UUID.cast(past_the_bound.correlation_id)
   end
 
-  # A predecessor left live by a killed node keeps `completed_at` null until the
-  # `*/15` `runtime_cleanup` cron finalizes it. Refusing every retry in that
-  # window would be a terminal error on the default transport with no duplicate
-  # spend to prevent, so an unfinished predecessor falls open.
-  test "a retry while the predecessor is still unfinished is served", %{conn: conn} do
+  # Visibility does not prove an executor stopped. Identical resends keep the
+  # fence both before and after output, unlike a grown post-terminal re-sample.
+  for visible? <- [false, true] do
+    test "an identical retry while its predecessor is unfinished is refused (visible output: #{visible?})", %{conn: conn} do
+      assert_unfinished_retry_fenced(conn, unquote(visible?))
+    end
+  end
+
+  defp assert_unfinished_retry_fenced(conn, visible?) do
     upstream =
       start_upstream(
         FakeUpstream.strict_sequence([
-          FakeUpstream.json_response(%{"id" => "resp_live_one"}),
-          FakeUpstream.json_response(%{"id" => "resp_live_two"})
+          stream_success_sse(),
+          stream_success_sse()
         ])
       )
 
     setup = gateway_setup(upstream)
     session = session_id()
 
-    assert json_response(post_turn(conn, setup, session, @turn_id), 200)
+    assert response(post_turn(conn, setup, session, @turn_id, stream: true), 200)
 
     # Strand the predecessor exactly as a killed node leaves it: accepted work,
     # no completion, nothing for `runtime_cleanup` to have swept yet.
     [predecessor] = pool_requests(setup)
+    predecessor_turn = Repo.get_by!(CodexTurn, request_id: predecessor.id)
+    assert %DateTime{} = predecessor_turn.first_visible_output_at
 
     {1, _} =
       Repo.update_all(
@@ -621,9 +627,20 @@ defmodule CodexPoolerWeb.Runtime.BackendCodexHttpDuplicateTurnTest do
         set: [status: "in_progress", completed_at: nil]
       )
 
-    assert json_response(post_turn(conn, setup, session, @turn_id), 200)
-    assert FakeUpstream.count(upstream) == 2
-    assert length(pool_requests(setup)) == 2
+    {1, _} =
+      Repo.update_all(
+        from(t in CodexTurn, where: t.request_id == ^predecessor.id),
+        set: [status: "in_progress", first_visible_output_at: if(visible?, do: predecessor_turn.first_visible_output_at, else: nil), completed_at: nil, final_attempt_id: nil]
+      )
+
+    counts = pool_accounting_counts(setup)
+    turn = Repo.get_by!(CodexTurn, request_id: predecessor.id)
+
+    assert %{"error" => %{"code" => "duplicate_turn"}} = json_response(post_turn(conn, setup, session, @turn_id, stream: true), 409)
+    assert FakeUpstream.count(upstream) == 1
+    assert pool_accounting_counts(setup) == counts
+    assert Repo.get_by!(CodexTurn, request_id: predecessor.id) == turn
+    refute Repo.exists?(from(link in CodexPooler.Accounting.RequestClientRetryLink, where: link.predecessor_request_id == ^predecessor.id))
   end
 
   # The released client sends the canonical turn metadata in the request body's

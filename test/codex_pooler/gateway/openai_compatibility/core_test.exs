@@ -60,7 +60,7 @@ defmodule CodexPooler.Gateway.OpenAICompatibilityTest do
       ~w(audio frequency_penalty function_call functions logit_bias logprobs max_completion_tokens max_tokens messages metadata modalities model moderation n parallel_tool_calls prediction presence_penalty prompt_cache_key prompt_cache_options prompt_cache_retention reasoning_effort response_format safety_identifier seed service_tier stop store stream stream_options temperature tool_choice tools top_logprobs top_p user verbosity web_search_options)
 
     openai_responses_fields =
-      ~w(background context_management conversation include input instructions max_output_tokens metadata model moderation parallel_tool_calls previous_response_id prompt prompt_cache_key prompt_cache_options prompt_cache_retention reasoning safety_identifier service_tier store stream stream_options temperature text tool_choice tools top_logprobs top_p truncation user)
+      ~w(background background_options context_management conversation image include input instructions max_output_tokens metadata model moderation parallel_tool_calls previous_response_id prompt prompt_cache_key prompt_cache_options prompt_cache_retention reasoning safety_identifier service_tier store stream stream_options temperature text tool_choice tools top_logprobs top_p truncation user)
 
     assert MapSet.subset?(
              MapSet.new(openai_chat_fields),
@@ -151,6 +151,206 @@ defmodule CodexPooler.Gateway.OpenAICompatibilityTest do
 
       assert result.payload["reasoning"] == %{"context" => expected_context}
     end)
+  end
+
+  for {shape, item} <- [{"string", "synthetic"}, {"null", nil}, {"number", 1}, {"nested array", []}, {"boolean", true}] do
+    @tag :input_entry_shape
+    test "Responses rejects a #{shape} input array entry" do
+      assert {:error, %{status: 400, code: "invalid_request", param: "input", message: "input item shape is not translatable"}} =
+               Responses.coerce(%{"model" => "gpt-fixture-text", "input" => [unquote(Macro.escape(item))]})
+    end
+  end
+
+  @tag :input_entry_shape
+  test "Responses preserves valid typed input array entries" do
+    input = [%{"type" => "message", "role" => "user", "content" => [%{"type" => "input_text", "text" => "synthetic"}]}]
+    assert {:ok, result} = Responses.coerce(%{"model" => "gpt-fixture-text", "input" => input})
+    assert result.payload["input"] == input
+  end
+
+  for call_count <- [0, 2], content_shape <- [:string, :parts] do
+    @tag :assistant_tool_text
+    test "Responses preserves #{content_shape} assistant text before #{call_count} tool calls" do
+      content = if unquote(content_shape) == :string, do: "synthetic assistant text", else: [%{"type" => "text", "text" => "synthetic assistant text"}]
+      calls = for index <- Enum.take(1..2, unquote(call_count)), do: %{"id" => "call_#{index}", "type" => "function", "function" => %{"name" => "lookup", "arguments" => "{}"}}
+      item = %{"role" => "assistant", "content" => content, "tool_calls" => calls, "phase" => "commentary", "metadata" => %{"turn_id" => "synthetic-turn"}}
+
+      assert {:ok, result} = Responses.coerce(%{"model" => "gpt-fixture-text", "input" => [item]})
+      assert [message | function_calls] = result.payload["input"]
+      assert message == %{"type" => "message", "role" => "assistant", "content" => [%{"type" => "output_text", "text" => "synthetic assistant text"}], "phase" => "commentary", "metadata" => item["metadata"]}
+      assert Enum.map(function_calls, & &1["type"]) == List.duplicate("function_call", unquote(call_count))
+      assert Enum.map(function_calls, & &1["call_id"]) == Enum.map(calls, & &1["id"])
+      assert Enum.all?(function_calls, &(&1["metadata"] == item["metadata"]))
+    end
+  end
+
+  @tag :assistant_tool_text
+  test "Responses keeps empty assistant tool-call content and native replay behavior" do
+    call = %{"id" => "call_empty_content", "type" => "function", "function" => %{"name" => "lookup", "arguments" => "{}"}}
+    expected_call = %{"type" => "function_call", "call_id" => call["id"], "name" => "lookup", "arguments" => "{}"}
+
+    for content <- [:absent, nil, "", []] do
+      item = %{"role" => "assistant", "tool_calls" => [call]}
+      item = if content == :absent, do: item, else: Map.put(item, "content", content)
+      assert {:ok, result} = Responses.coerce(%{"model" => "gpt-fixture-text", "input" => [item]})
+      assert result.payload["input"] == [expected_call]
+    end
+
+    native = [%{"type" => "message", "role" => "assistant", "content" => [%{"type" => "output_text", "text" => "synthetic native text"}]}, expected_call]
+    assert {:ok, result} = Responses.coerce(%{"model" => "gpt-fixture-text", "input" => native})
+    assert result.payload["input"] == native
+  end
+
+  @tag :assistant_tool_text
+  test "Responses refuses malformed assistant content beside tool calls" do
+    for content <- [1, %{}, [%{"type" => "text", "text" => nil}]] do
+      assert {:error, %{status: 400, code: "invalid_request", param: "input"}} = Responses.coerce(%{"model" => "gpt-fixture-text", "input" => [%{"role" => "user", "content" => "synthetic"}, %{"role" => "assistant", "content" => content, "tool_calls" => []}]})
+    end
+  end
+
+  for id_field <- ["tool_call_id", "call_id"], output_present? <- [false, true] do
+    @tag :tool_content_presence
+    test "Responses refuses tool #{id_field} without content with output_present=#{output_present?}" do
+      item = %{"role" => "tool", unquote(id_field) => "call_content_presence"}
+      item = if unquote(output_present?), do: Map.put(item, "output", "synthetic output"), else: item
+      assert {:error, %{status: 400, code: "invalid_request", param: "input"}} = Responses.coerce(%{"model" => "gpt-fixture-text", "input" => [item]})
+    end
+  end
+
+  @tag :tool_content_presence
+  test "Responses preserves present tool content including explicit null and native output" do
+    for {content, output} <- [{nil, ""}, {"", ""}, {"synthetic output", "synthetic output"}, {%{"output" => "synthetic output", "exit_code" => 0}, "synthetic output"}, {%{"output" => ""}, ""}, {[%{"type" => "text", "text" => "synthetic output"}], [%{"type" => "input_text", "text" => "synthetic output"}]}] do
+      item = %{"role" => "tool", "tool_call_id" => "call_content_presence", "content" => content, "output" => "ignored top-level output"}
+      assert {:ok, result} = Responses.coerce(%{"model" => "gpt-fixture-text", "input" => [item]})
+      assert result.payload["input"] == [%{"type" => "function_call_output", "call_id" => "call_content_presence", "output" => output}]
+    end
+
+    native = %{"type" => "function_call_output", "call_id" => "call_content_presence", "output" => "synthetic native output"}
+    assert {:ok, result} = Responses.coerce(%{"model" => "gpt-fixture-text", "input" => [native]})
+    assert result.payload["input"] == [native]
+  end
+
+  @tag :tool_content_presence
+  test "Chat retains its missing and null tool content refusal and valid string contract" do
+    item = %{"role" => "tool", "tool_call_id" => "call_content_presence", "output" => "synthetic output"}
+
+    for message <- [item, Map.put(item, "content", nil)] do
+      assert {:error, %{status: 400, code: "invalid_request", param: "messages"}} = Chat.coerce(%{"model" => "gpt-fixture-text", "messages" => [message]})
+    end
+
+    for content <- ["", "synthetic output"] do
+      assert {:ok, result} = Chat.coerce(%{"model" => "gpt-fixture-text", "messages" => [Map.put(item, "content", content)]})
+      assert hd(result.payload["input"])["output"] == [%{"type" => "input_text", "text" => content}]
+    end
+  end
+
+  for source <- ["messages", "input"], lifted? <- [false, true] do
+    @tag :chat_top_level_instructions
+    test "Chat #{source} preserves top-level instructions with lifted=#{lifted?}" do
+      messages = if(unquote(lifted?), do: [%{"role" => "system", "content" => "synthetic system"}, %{"role" => "developer", "content" => "synthetic developer"}], else: []) ++ [%{"role" => "user", "content" => "synthetic user"}]
+      payload = %{"model" => "gpt-fixture-text", unquote(source) => messages, "instructions" => "synthetic top"}
+      assert {:ok, result} = Chat.coerce(payload)
+      assert result.payload["instructions"] == if(unquote(lifted?), do: "synthetic top\nsynthetic system\nsynthetic developer", else: "synthetic top")
+      assert Enum.map(result.payload["input"], & &1["role"]) == ["user"]
+    end
+  end
+
+  @tag :chat_top_level_instructions
+  test "Chat preserves absent null and empty instructions behavior with lifted text" do
+    for source <- ["messages", "input"], instructions <- [:absent, nil, ""] do
+      payload = %{"model" => "gpt-fixture-text", source => [%{"role" => "system", "content" => "synthetic system"}, %{"role" => "developer", "content" => "synthetic developer"}, %{"role" => "user", "content" => "synthetic user"}]}
+      payload = if instructions == :absent, do: payload, else: Map.put(payload, "instructions", instructions)
+      assert {:ok, result} = Chat.coerce(payload)
+      assert result.payload["instructions"] == "synthetic system\nsynthetic developer"
+    end
+  end
+
+  @tag :chat_top_level_instructions
+  test "Chat messages preserves explicit null and empty instructions like input fallback" do
+    for instructions <- [nil, ""] do
+      assert {:ok, result} = Chat.coerce(%{"model" => "gpt-fixture-text", "messages" => [%{"role" => "user", "content" => "synthetic user"}], "instructions" => instructions})
+      assert Map.fetch(result.payload, "instructions") == {:ok, instructions}
+    end
+  end
+
+  for layout <- [:flat, :namespace], root <- [:absent, nil, true, 7, "schema", [], %{"type" => "string"}] do
+    tool = %{"type" => "function", "name" => "strict_root_fixture", "strict" => true}
+    tool = if root == :absent, do: tool, else: Map.put(tool, "parameters", root)
+
+    @tag :strict_root_diagnostic
+    test "Responses strict #{layout} root #{inspect(root)} reports its indexed parameters path" do
+      tool = unquote(Macro.escape(tool))
+      {tools, param} = if unquote(layout) == :flat, do: {[%{"type" => "web_search"}, tool], "tools.1.parameters"}, else: {[%{"type" => "namespace", "name" => "fixture_namespace", "description" => "Synthetic namespace", "tools" => [%{"type" => "custom", "name" => "custom_fixture"}, tool]}], "tools.0.tools.1.parameters"}
+      assert {:error, %{status: 400, code: "invalid_function_parameters", param: ^param}} = Responses.coerce(%{"model" => "gpt-fixture-text", "input" => "synthetic", "tools" => tools})
+    end
+  end
+
+  @tag :strict_root_diagnostic
+  test "strict root diagnostics preserve malformed tools and non-strict boundaries" do
+    strict = %{"type" => "function", "name" => "strict_root_fixture", "strict" => true, "parameters" => nil}
+    malformed = [Map.put(strict, "name", ""), Map.delete(strict, "name"), Map.put(strict, "name", 1), Map.put(strict, "type", "unknown"), Map.put(strict, "unexpected", true), %{"type" => "function", "function" => Map.drop(strict, ["type"])}, %{"type" => "namespace", "name" => "fixture_namespace", "description" => "", "tools" => [strict]}]
+
+    for tool <- malformed do
+      assert {:error, %{status: 400, code: "invalid_request", param: "tools"}} = Responses.coerce(%{"model" => "gpt-fixture-text", "input" => "synthetic", "tools" => [tool]})
+    end
+
+    for tool <- [Map.delete(strict, "strict"), strict |> Map.put("strict", false) |> Map.delete("parameters")] do
+      assert {:error, %{status: 400, code: "invalid_request", param: "tools"}} = Responses.coerce(%{"model" => "gpt-fixture-text", "input" => "synthetic", "tools" => [tool]})
+    end
+
+    assert {:ok, _} = Responses.coerce(%{"model" => "gpt-fixture-text", "input" => "synthetic", "tools" => [strict |> Map.put("strict", false) |> Map.put("parameters", true)]})
+  end
+
+  @tag :strict_root_diagnostic
+  test "supported translated Chat object and typed invalid roots retain their existing path" do
+    for {root, expected} <- [{%{"type" => "object", "properties" => %{}, "required" => [], "additionalProperties" => false}, :ok}, {%{"type" => "string"}, :strict_error}, {nil, :shape_error}, {:absent, :shape_error}] do
+      function = %{"name" => "strict_root_fixture", "strict" => true}
+      function = if root == :absent, do: function, else: Map.put(function, "parameters", root)
+      result = Chat.coerce(%{"model" => "gpt-fixture-text", "messages" => [%{"role" => "user", "content" => "synthetic"}], "tools" => [%{"type" => "function", "function" => function}]})
+
+      case expected do
+        :ok -> assert {:ok, _} = result
+        :strict_error -> assert {:error, %{code: "invalid_function_parameters", param: "tools.0.parameters"}} = result
+        :shape_error -> assert {:error, %{code: "invalid_request", param: "tools"}} = result
+      end
+    end
+  end
+
+  for surface <- [:responses, :chat_messages, :chat_fallback], lifted? <- [false, true], {shape, instructions} <- [{"integer", 1}, {"float", 1.5}, {"boolean", true}, {"object", %{}}, {"array", []}, {"message array", [%{"role" => "developer", "content" => "synthetic"}]}] do
+    @tag :instructions_type_contract
+    test "#{surface} refuses #{shape} instructions before lifted=#{lifted?} normalization" do
+      input = if(unquote(lifted?), do: [%{"role" => "system", "content" => "synthetic system"}, %{"role" => "developer", "content" => "synthetic developer"}], else: []) ++ [%{"role" => "user", "content" => "synthetic user"}]
+      input_field = if unquote(surface) == :chat_messages, do: "messages", else: "input"
+      payload = %{"model" => "gpt-fixture-text", input_field => input, "instructions" => unquote(Macro.escape(instructions))}
+      adapter = if unquote(surface) == :responses, do: Responses, else: Chat
+
+      for result <- [adapter.validate(payload), adapter.coerce(payload)] do
+        assert {:error, %{status: 400, code: "invalid_request", param: "instructions", message: "instructions must be a string or null"}} = result
+      end
+    end
+  end
+
+  @tag :instructions_type_contract
+  test "Responses and Chat preserve valid instructions and lifted ordering" do
+    for surface <- [:responses, :chat_messages, :chat_fallback], lifted? <- [false, true], instructions <- [:absent, nil, "", "synthetic top"] do
+      input = if(lifted?, do: [%{"role" => "system", "content" => "synthetic system"}, %{"role" => "developer", "content" => "synthetic developer"}], else: []) ++ [%{"role" => "user", "content" => "synthetic user"}]
+      input_field = if surface == :chat_messages, do: "messages", else: "input"
+      payload = %{"model" => "gpt-fixture-text", input_field => input}
+      payload = if instructions == :absent, do: payload, else: Map.put(payload, "instructions", instructions)
+      adapter = if surface == :responses, do: Responses, else: Chat
+      assert {:ok, result} = adapter.coerce(payload)
+
+      expected =
+        cond do
+          lifted? and instructions == "synthetic top" -> "synthetic top\nsynthetic system\nsynthetic developer"
+          lifted? -> "synthetic system\nsynthetic developer"
+          instructions == :absent -> if(surface == :chat_fallback, do: "", else: :absent)
+          true -> instructions
+        end
+
+      assert Map.get(result.payload, "instructions", :absent) == expected
+      assert Enum.map(result.payload["input"], & &1["role"]) == ["user"]
+    end
   end
 
   @tag :responses_coercion
@@ -1446,7 +1646,7 @@ defmodule CodexPooler.Gateway.OpenAICompatibilityTest do
                })
     end
 
-    for field <- ["background", "conversation", "prompt"] do
+    for field <- ["background", "background_options", "conversation", "image", "prompt"] do
       assert {:error, %{status: 400, code: "unsupported_parameter", param: ^field}} =
                Responses.coerce(%{
                  "model" => "gpt-fixture-text",
@@ -1854,7 +2054,7 @@ defmodule CodexPooler.Gateway.OpenAICompatibilityTest do
                "turn_id" => "turn_custom"
              }
 
-      refute Map.has_key?(custom_call, "status")
+      assert custom_call["status"] == "completed"
 
       assert custom_output["name"] == "lookup"
       assert custom_output["output"] == "synthetic custom output"
@@ -1863,35 +2063,6 @@ defmodule CodexPooler.Gateway.OpenAICompatibilityTest do
       assert custom_output["internal_chat_message_metadata_passthrough"] == %{
                "turn_id" => "turn_custom_output"
              }
-    end
-
-    @tag :custom_tool_replay
-    test "custom tool replay drops in_progress status metadata" do
-      payload = %{
-        "model" => "gpt-fixture-text",
-        "previous_response_id" => "resp_fixture_custom_tool_in_progress",
-        "store" => false,
-        "input" => [
-          %{
-            "type" => "custom_tool_call",
-            "call_id" => "call_fixture_custom_in_progress",
-            "name" => "lookup",
-            "input" => "{}",
-            "status" => "in_progress"
-          },
-          %{
-            "type" => "custom_tool_call_output",
-            "call_id" => "call_fixture_custom_in_progress",
-            "output" => "ok"
-          }
-        ]
-      }
-
-      assert {:ok, result} = Responses.coerce(payload)
-      assert [custom_call, custom_output] = result.payload["input"]
-      assert custom_call["type"] == "custom_tool_call"
-      assert custom_output["type"] == "custom_tool_call_output"
-      refute Map.has_key?(custom_call, "status")
     end
 
     @tag :custom_tool_replay
@@ -1930,6 +2101,21 @@ defmodule CodexPooler.Gateway.OpenAICompatibilityTest do
             "type" => "custom_tool_call",
             "call_id" => "call_fixture_custom",
             "name" => "lookup"
+          },
+          %{
+            "type" => "custom_tool_call_output",
+            "call_id" => "call_fixture_custom",
+            "output" => "ok"
+          }
+        ],
+        [
+          %{
+            "type" => "custom_tool_call",
+            "call_id" => "call_fixture_custom",
+            "namespace" => "browser.search",
+            "name" => "lookup",
+            "input" => "{}",
+            "status" => "in_progress"
           },
           %{
             "type" => "custom_tool_call_output",
@@ -2396,7 +2582,7 @@ defmodule CodexPooler.Gateway.OpenAICompatibilityTest do
       refute inspect(coerced["input"]) =~ "synthetic-encrypted-reasoning"
     end
 
-    test "OMP stateless replay drops known function call status metadata" do
+    test "OMP stateless replay preserves completed function calls and omits incomplete status" do
       payload = %{
         "model" => "gpt-fixture-text",
         "store" => false,
@@ -2426,18 +2612,6 @@ defmodule CodexPooler.Gateway.OpenAICompatibilityTest do
             "call_id" => "call_fixture_incomplete",
             "output" => "synthetic incomplete tool output"
           },
-          %{
-            "type" => "function_call",
-            "call_id" => "call_fixture_in_progress",
-            "name" => "lookup_fixture",
-            "arguments" => "{\"value\":\"in_progress\"}",
-            "status" => "in_progress"
-          },
-          %{
-            "type" => "function_call_output",
-            "call_id" => "call_fixture_in_progress",
-            "output" => "synthetic in-progress tool output"
-          },
           %{"role" => "user", "content" => "synthetic follow-up"}
         ]
       }
@@ -2449,14 +2623,11 @@ defmodule CodexPooler.Gateway.OpenAICompatibilityTest do
                %{"type" => "function_call_output"},
                %{"type" => "function_call"} = incomplete_call,
                %{"type" => "function_call_output"},
-               %{"type" => "function_call"} = in_progress_call,
-               %{"type" => "function_call_output"},
                %{"type" => "message", "role" => "user"}
              ] = coerced["input"]
 
-      refute Map.has_key?(completed_call, "status")
+      assert completed_call["status"] == "completed"
       refute Map.has_key?(incomplete_call, "status")
-      refute Map.has_key?(in_progress_call, "status")
     end
 
     @tag :codex_native_replay
@@ -2597,7 +2768,7 @@ defmodule CodexPooler.Gateway.OpenAICompatibilityTest do
 
     test "OMP GPT-6 clean first turn preserves supported Responses fields" do
       payload = %{
-        "model" => "gpt-6-sol",
+        "model" => "gpt-6.1-sol",
         "input" => [
           %{
             "role" => "user",
@@ -3897,8 +4068,8 @@ defmodule CodexPooler.Gateway.OpenAICompatibilityTest do
              }
     end
 
-    test "previous_response_id without semantic tool output is preserved for continuation" do
-      payloads = [
+    test "previous_response_id without semantic tool output is rejected" do
+      invalid_payloads = [
         %{
           "previous_response_id" => "resp_fixture_ordinary",
           "input" => "synthetic ordinary continuation"
@@ -3906,21 +4077,7 @@ defmodule CodexPooler.Gateway.OpenAICompatibilityTest do
         %{
           "previous_response_id" => "resp_fixture_message_only",
           "input" => [%{"role" => "user", "content" => "synthetic ordinary continuation"}]
-        }
-      ]
-
-      Enum.each(payloads, fn payload ->
-        assert {:ok, result} =
-                 payload
-                 |> Map.put("model", "gpt-fixture-text")
-                 |> Responses.coerce()
-
-        assert result.payload["previous_response_id"] == payload["previous_response_id"]
-      end)
-    end
-
-    test "blank or non-string previous_response_id is still rejected" do
-      invalid_payloads = [
+        },
         %{
           "previous_response_id" => "",
           "input" => [
@@ -4429,10 +4586,6 @@ defmodule CodexPooler.Gateway.OpenAICompatibilityTest do
         assert result.payload["tools"] == [namespace_tool]
         assert result.payload["tool_choice"] == tool_choice
 
-        assert result.request_options.openai_compatibility.custom_tool_namespaces == %{
-                 custom_tool["name"] => namespace_name
-               }
-
         assert RequestOptions.openai_compatibility_metadata(result.request_options) == %{}
       end)
     end
@@ -4759,7 +4912,7 @@ defmodule CodexPooler.Gateway.OpenAICompatibilityTest do
       refute match?({:ok, %{payload: _payload}}, result)
     end
 
-    test "executable tools and namespace containers reject exact name collisions before choice lookup" do
+    test "same-scope executable names, custom names and namespace containers reject collisions before choice lookup" do
       function = fn name -> flat_function_tool(name, %{}, nil) end
       custom = fn name -> %{"type" => "custom", "name" => name} end
 
@@ -4777,10 +4930,10 @@ defmodule CodexPooler.Gateway.OpenAICompatibilityTest do
         {"duplicate custom tools", [custom.("shared"), custom.("shared")]},
         {"duplicate namespace containers", [namespace.("shared_namespace", ["first"]), namespace.("shared_namespace", ["second"])]},
         {"duplicate children in one namespace", [namespace.("first_namespace", ["shared", "shared"])]},
-        {"duplicate children across namespaces", [namespace.("first_namespace", ["shared"]), namespace.("second_namespace", ["shared"])]},
         {"function and custom", [function.("shared"), custom.("shared")]},
-        {"function and namespace child", [function.("shared"), namespace.("fixture_namespace", ["shared"])]},
-        {"custom and namespace child", [custom.("shared"), namespace.("fixture_namespace", ["shared"])]}
+        {"custom and namespace function", [custom.("shared"), namespace.("fixture_namespace", ["shared"])]},
+        {"function and namespace custom", [function.("shared"), %{namespace.("fixture_namespace", []) | "tools" => [custom.("shared")]}]},
+        {"customs across namespaces", [%{namespace.("first_namespace", []) | "tools" => [custom.("shared")]}, %{namespace.("second_namespace", []) | "tools" => [custom.("shared")]}]}
       ]
 
       Enum.each(collision_cases, fn {_label, tools} ->
@@ -4792,6 +4945,59 @@ defmodule CodexPooler.Gateway.OpenAICompatibilityTest do
                    "tool_choice" => %{"type" => "function", "name" => "missing_fixture"}
                  })
       end)
+    end
+
+    test "function names resolve within their declared namespace without changing schemas or tool order" do
+      top = flat_function_tool("shared", %{"type" => "object", "properties" => %{"count" => %{"type" => "number"}}}, false)
+      nested = flat_function_tool("shared", %{"type" => "object", "properties" => %{"item_id" => %{"type" => "string"}}}, false)
+      first = %{"type" => "namespace", "name" => "catalog", "description" => "Synthetic catalog functions", "tools" => [nested]}
+      second = %{first | "name" => "inventory"}
+
+      for tools <- [[top, first], [first, top], [first, second], [top, first, second]] do
+        assert {:ok, result} = Responses.coerce(%{"model" => "gpt-fixture-text", "input" => "synthetic input", "tools" => tools})
+        assert result.payload["tools"] == tools
+      end
+    end
+
+    for {label, name} <- [
+          {"a dot", "catalog.lookup"},
+          {"an embedded space", "lookup item"},
+          {"leading whitespace", " lookup"},
+          {"trailing whitespace", "lookup "},
+          {"a line break", "lookup\n"},
+          {"Unicode", "lookup_\u00E9"},
+          {"129 ASCII characters", String.duplicate("a", 129)}
+        ],
+        layout <- [:flat, :namespace] do
+      test "a #{layout} function name with #{label} is rejected without rewriting it" do
+        function = flat_function_tool(unquote(name), %{"type" => "object", "properties" => %{}}, false)
+        tools = if unquote(layout) == :flat, do: [function], else: [%{"type" => "namespace", "name" => "catalog", "description" => "Synthetic functions", "tools" => [function]}]
+        assert {:error, %{status: 400, code: "invalid_request", param: "tools", message: "function tool names must contain 1 to 128 ASCII letters, digits, underscores or hyphens"}} = Responses.coerce(%{"model" => "gpt-fixture-text", "input" => "synthetic input", "tools" => tools})
+      end
+    end
+
+    test "function names preserve exact spelling and named choices through the 128-character boundary" do
+      for name <- ["a", "LOOKUP_01-a", String.duplicate("a", 64), String.duplicate("a", 65), String.duplicate("a", 128)] do
+        function = flat_function_tool(name, %{"type" => "object", "properties" => %{}}, false)
+        choice = %{"type" => "function", "name" => name}
+        assert {:ok, result} = Responses.coerce(%{"model" => "gpt-fixture-text", "input" => "synthetic input", "tools" => [function], "tool_choice" => choice})
+        assert result.payload["tools"] == [function]
+        assert result.payload["tool_choice"] == choice
+      end
+    end
+
+    test "translated Chat function names use the same provider constraint without aliases" do
+      name = String.duplicate("a", 128)
+      function = %{"name" => name, "parameters" => %{"type" => "object", "properties" => %{}}}
+      payload = %{"model" => "gpt-fixture-text", "messages" => [%{"role" => "user", "content" => "synthetic"}], "tools" => [%{"type" => "function", "function" => function}], "tool_choice" => %{"type" => "function", "function" => %{"name" => name}}}
+      assert {:ok, result} = Chat.coerce(payload)
+      assert [%{"name" => ^name}] = result.payload["tools"]
+      assert result.payload["tool_choice"] == %{"type" => "function", "name" => name}
+
+      for invalid <- ["catalog.lookup", String.duplicate("a", 129)] do
+        tools = [%{"type" => "function", "function" => %{function | "name" => invalid}}]
+        assert {:error, %{code: "invalid_request", param: "tools"}} = Chat.coerce(Map.put(payload, "tools", tools))
+      end
     end
 
     test "exact executable names remain case and whitespace sensitive for collision and choice resolution" do
@@ -6283,333 +6489,103 @@ defmodule CodexPooler.Gateway.OpenAICompatibilityTest do
              List.duplicate(passthrough, 6)
   end
 
-  test "Responses strips reserved executed tool calls on native function call outputs" do
+  test "Responses rejects reserved executed tool calls on native function call outputs" do
     passthrough_key = "internal_chat_message_metadata_passthrough"
 
     for executed_tool_calls <- [nil, %{"synthetic" => true}] do
-      assert {:ok, result} =
-               Responses.coerce(
-                 responses_payload([
-                   %{
-                     "type" => "function_call_output",
-                     "call_id" => "call_native_reserved_fixture",
-                     "output" => "synthetic native output",
-                     passthrough_key => %{
-                       "turn_id" => "turn_native_reserved_fixture",
-                       "executed_tool_calls" => executed_tool_calls
-                     }
-                   }
-                 ])
-               )
+      input = %{
+        "type" => "function_call_output",
+        "call_id" => "call_native_reserved_fixture",
+        "output" => "synthetic native output",
+        passthrough_key => %{"executed_tool_calls" => executed_tool_calls}
+      }
 
-      assert [item] = result.payload["input"]
-      assert item[passthrough_key] == %{"turn_id" => "turn_native_reserved_fixture"}
-    end
-
-    for executed_tool_calls <- [nil, %{"synthetic" => true}] do
-      assert {:ok, result} =
-               Responses.coerce(
-                 responses_payload([
-                   %{
-                     "type" => "function_call_output",
-                     "call_id" => "call_native_reserved_fixture",
-                     "output" => "synthetic native output",
-                     passthrough_key => %{"executed_tool_calls" => executed_tool_calls}
-                   }
-                 ])
-               )
-
-      assert [item] = result.payload["input"]
-      refute Map.has_key?(item, passthrough_key)
+      assert {:error, %{status: 400, code: "invalid_request", param: "input"}} =
+               Responses.coerce(responses_payload([input]))
     end
   end
 
-  test "Responses strips reserved executed tool calls on translated assistant tool calls" do
+  test "Responses rejects reserved executed tool calls on translated assistant tool calls" do
     passthrough_key = "internal_chat_message_metadata_passthrough"
 
     for executed_tool_calls <- [nil, %{"synthetic" => true}] do
-      assert {:ok, result} =
-               Responses.coerce(
-                 responses_payload([
-                   %{
-                     "role" => "assistant",
-                     passthrough_key => %{
-                       "turn_id" => "turn_translated_assistant_reserved_fixture",
-                       "executed_tool_calls" => executed_tool_calls
-                     },
-                     "tool_calls" => [
-                       %{
-                         "id" => "call_translated_assistant_reserved_fixture",
-                         "type" => "function",
-                         "function" => %{"name" => "lookup_fixture", "arguments" => "{}"}
-                       }
-                     ]
-                   }
-                 ])
-               )
+      input = %{
+        "role" => "assistant",
+        passthrough_key => %{"executed_tool_calls" => executed_tool_calls},
+        "tool_calls" => [
+          %{
+            "id" => "call_translated_assistant_reserved_fixture",
+            "type" => "function",
+            "function" => %{"name" => "lookup_fixture", "arguments" => "{}"}
+          }
+        ]
+      }
 
-      assert [item] = result.payload["input"]
-      assert item["type"] == "function_call"
-      assert item[passthrough_key] == %{"turn_id" => "turn_translated_assistant_reserved_fixture"}
-    end
-
-    for executed_tool_calls <- [nil, %{"synthetic" => true}] do
-      assert {:ok, result} =
-               Responses.coerce(
-                 responses_payload([
-                   %{
-                     "role" => "assistant",
-                     passthrough_key => %{"executed_tool_calls" => executed_tool_calls},
-                     "tool_calls" => [
-                       %{
-                         "id" => "call_translated_assistant_reserved_fixture",
-                         "type" => "function",
-                         "function" => %{"name" => "lookup_fixture", "arguments" => "{}"}
-                       }
-                     ]
-                   }
-                 ])
-               )
-
-      assert [item] = result.payload["input"]
-      assert item["type"] == "function_call"
-      refute Map.has_key?(item, passthrough_key)
+      assert {:error, %{status: 400, code: "invalid_request", param: "input"}} =
+               Responses.coerce(responses_payload([input]))
     end
   end
 
-  test "Responses strips reserved executed tool calls on nested assistant tool call passthrough" do
-    passthrough_key = "internal_chat_message_metadata_passthrough"
-
-    assert {:ok, result} =
-             Responses.coerce(
-               responses_payload([
-                 %{
-                   "role" => "assistant",
-                   "tool_calls" => [
-                     %{
-                       "id" => "call_translated_assistant_child_reserved_fixture",
-                       "type" => "function",
-                       passthrough_key => %{
-                         "turn_id" => "turn_translated_assistant_child_reserved_fixture",
-                         "executed_tool_calls" => %{"synthetic" => true}
-                       },
-                       "function" => %{"name" => "lookup_fixture", "arguments" => "{}"}
-                     }
-                   ]
-                 }
-               ])
-             )
-
-    assert [item] = result.payload["input"]
-    assert item["type"] == "function_call"
-    assert item["call_id"] == "call_translated_assistant_child_reserved_fixture"
-
-    assert item[passthrough_key] == %{
-             "turn_id" => "turn_translated_assistant_child_reserved_fixture"
-           }
-  end
-
-  test "Responses strips reserved executed tool calls on translated tool outputs" do
+  test "Responses rejects reserved executed tool calls on translated tool outputs" do
     passthrough_key = "internal_chat_message_metadata_passthrough"
 
     for executed_tool_calls <- [nil, %{"synthetic" => true}] do
-      assert {:ok, result} =
-               Responses.coerce(
-                 responses_payload([
-                   %{
-                     "role" => "tool",
-                     "tool_call_id" => "call_translated_tool_reserved_fixture",
-                     "content" => "synthetic translated output",
-                     passthrough_key => %{
-                       "turn_id" => "turn_translated_tool_reserved_fixture",
-                       "executed_tool_calls" => executed_tool_calls
-                     }
-                   }
-                 ])
-               )
+      input = %{
+        "role" => "tool",
+        "tool_call_id" => "call_translated_tool_reserved_fixture",
+        "content" => "synthetic translated output",
+        passthrough_key => %{"executed_tool_calls" => executed_tool_calls}
+      }
 
-      assert [item] = result.payload["input"]
-      assert item["type"] == "function_call_output"
-      assert item[passthrough_key] == %{"turn_id" => "turn_translated_tool_reserved_fixture"}
-    end
-
-    for executed_tool_calls <- [nil, %{"synthetic" => true}] do
-      assert {:ok, result} =
-               Responses.coerce(
-                 responses_payload([
-                   %{
-                     "role" => "tool",
-                     "tool_call_id" => "call_translated_tool_reserved_fixture",
-                     "content" => "synthetic translated output",
-                     passthrough_key => %{"executed_tool_calls" => executed_tool_calls}
-                   }
-                 ])
-               )
-
-      assert [item] = result.payload["input"]
-      assert item["type"] == "function_call_output"
-      refute Map.has_key?(item, passthrough_key)
+      assert {:error, %{status: 400, code: "invalid_request", param: "input"}} =
+               Responses.coerce(responses_payload([input]))
     end
   end
 
-  test "Responses strips reserved executed tool calls on ordinary messages" do
+  test "Responses rejects reserved executed tool calls on ordinary messages" do
     passthrough_key = "internal_chat_message_metadata_passthrough"
 
     for executed_tool_calls <- [nil, %{"synthetic" => true}] do
-      assert {:ok, result} =
-               Responses.coerce(
-                 responses_payload([
-                   %{
-                     "type" => "message",
-                     "role" => "user",
-                     "content" => [%{"type" => "input_text", "text" => "synthetic message"}],
-                     passthrough_key => %{
-                       "turn_id" => "turn_message_reserved_fixture",
-                       "executed_tool_calls" => executed_tool_calls
-                     }
-                   }
-                 ])
-               )
+      input = %{
+        "type" => "message",
+        "role" => "user",
+        "content" => [%{"type" => "input_text", "text" => "synthetic message"}],
+        passthrough_key => %{"executed_tool_calls" => executed_tool_calls}
+      }
 
-      assert [item] = result.payload["input"]
-      assert item[passthrough_key] == %{"turn_id" => "turn_message_reserved_fixture"}
-    end
-
-    for executed_tool_calls <- [nil, %{"synthetic" => true}] do
-      assert {:ok, result} =
-               Responses.coerce(
-                 responses_payload([
-                   %{
-                     "type" => "message",
-                     "role" => "user",
-                     "content" => [%{"type" => "input_text", "text" => "synthetic message"}],
-                     passthrough_key => %{"executed_tool_calls" => executed_tool_calls}
-                   }
-                 ])
-               )
-
-      assert [item] = result.payload["input"]
-      refute Map.has_key?(item, passthrough_key)
+      assert {:error, %{status: 400, code: "invalid_request", param: "input"}} =
+               Responses.coerce(responses_payload([input]))
     end
   end
 
-  test "Responses strips reserved executed tool calls on top-level input files" do
+  test "Responses rejects reserved executed tool calls on top-level input files" do
     passthrough_key = "internal_chat_message_metadata_passthrough"
 
     for executed_tool_calls <- [nil, %{"synthetic" => true}] do
-      assert {:ok, result} =
-               Responses.coerce(
-                 responses_payload([
-                   %{
-                     "type" => "input_file",
-                     "file_id" => "file_reserved_fixture",
-                     passthrough_key => %{
-                       "turn_id" => "turn_file_reserved_fixture",
-                       "executed_tool_calls" => executed_tool_calls
-                     }
-                   }
-                 ])
-               )
+      input = %{
+        "type" => "input_file",
+        "file_id" => "file_reserved_fixture",
+        passthrough_key => %{"executed_tool_calls" => executed_tool_calls}
+      }
 
-      assert [item] = result.payload["input"]
-      assert item[passthrough_key] == %{"turn_id" => "turn_file_reserved_fixture"}
-    end
-
-    for executed_tool_calls <- [nil, %{"synthetic" => true}] do
-      assert {:ok, result} =
-               Responses.coerce(
-                 responses_payload([
-                   %{
-                     "type" => "input_file",
-                     "file_id" => "file_reserved_fixture",
-                     passthrough_key => %{"executed_tool_calls" => executed_tool_calls}
-                   }
-                 ])
-               )
-
-      assert [item] = result.payload["input"]
-      refute Map.has_key?(item, passthrough_key)
+      assert {:error, %{status: 400, code: "invalid_request", param: "input"}} =
+               Responses.coerce(responses_payload([input]))
     end
   end
 
-  test "Responses strips reserved executed tool calls on generic tool result shapes" do
+  test "Responses rejects reserved executed tool calls on generic tool result shapes" do
     passthrough_key = "internal_chat_message_metadata_passthrough"
 
     for executed_tool_calls <- [nil, %{"synthetic" => true}] do
-      assert {:ok, result} =
-               Responses.coerce(
-                 responses_payload([
-                   %{
-                     "call_id" => "call_generic_reserved_fixture",
-                     "result" => %{"ok" => true},
-                     passthrough_key => %{
-                       "turn_id" => "turn_generic_reserved_fixture",
-                       "executed_tool_calls" => executed_tool_calls
-                     }
-                   }
-                 ])
-               )
+      input = %{
+        "call_id" => "call_generic_reserved_fixture",
+        "result" => %{"ok" => true},
+        passthrough_key => %{"executed_tool_calls" => executed_tool_calls}
+      }
 
-      assert [item] = result.payload["input"]
-      assert item[passthrough_key] == %{"turn_id" => "turn_generic_reserved_fixture"}
+      assert {:error, %{status: 400, code: "invalid_request", param: "input"}} =
+               Responses.coerce(responses_payload([input]))
     end
-
-    for executed_tool_calls <- [nil, %{"synthetic" => true}] do
-      assert {:ok, result} =
-               Responses.coerce(
-                 responses_payload([
-                   %{
-                     "call_id" => "call_generic_reserved_fixture",
-                     "result" => %{"ok" => true},
-                     passthrough_key => %{"executed_tool_calls" => executed_tool_calls}
-                   }
-                 ])
-               )
-
-      assert [item] = result.payload["input"]
-      refute Map.has_key?(item, passthrough_key)
-    end
-  end
-
-  test "compaction replay strips reserved executed tool calls from passthrough" do
-    passthrough_key = "internal_chat_message_metadata_passthrough"
-
-    assert {:ok, result} =
-             Responses.coerce(%{
-               "model" => "gpt-fixture-text",
-               "input" => [
-                 %{
-                   "type" => "compaction",
-                   "encrypted_content" => "opaque-encrypted-fixture",
-                   "id" => "cmp_opaque_fixture",
-                   passthrough_key => %{
-                     "turn_id" => "turn_opaque_fixture",
-                     "executed_tool_calls" => []
-                   }
-                 }
-               ]
-             })
-
-    assert [item] = result.payload["input"]
-    assert item[passthrough_key] == %{"turn_id" => "turn_opaque_fixture"}
-
-    assert {:ok, stripped} =
-             Responses.coerce(%{
-               "model" => "gpt-fixture-text",
-               "input" => [
-                 %{
-                   "type" => "compaction",
-                   "encrypted_content" => "opaque-encrypted-fixture",
-                   "id" => "cmp_opaque_fixture",
-                   passthrough_key => %{"executed_tool_calls" => []}
-                 }
-               ]
-             })
-
-    assert [stripped_item] = stripped.payload["input"]
-    refute Map.has_key?(stripped_item, passthrough_key)
-    assert stripped_item["type"] == "compaction"
-    assert stripped_item["id"] == "cmp_opaque_fixture"
   end
 
   test "Responses rejects malformed Codex internal turn metadata on translated replay items" do
@@ -7450,6 +7426,9 @@ defmodule CodexPooler.Gateway.OpenAICompatibilityTest do
       ]
 
       for {format, mime} <- formats do
+        inline = %{"type" => "input_audio", "audio_url" => "data:" <> mime <> ";base64," <> Base.encode64(source)}
+        assert_responses_audio_summary(responses_payload([user_audio_message(inline)]), expected_audio_summary(mime, source), "expected canonical inline #{format}")
+
         assert_responses_audio_summary(
           responses_audio_payload(format, Base.encode64(source)),
           expected_audio_summary(mime, source),
@@ -8127,7 +8106,7 @@ defmodule CodexPooler.Gateway.OpenAICompatibilityTest do
     options = %{"mode" => "explicit", "ttl" => "30m"}
 
     payload = %{
-      "model" => "gpt-6-sol",
+      "model" => "gpt-6.1-sol",
       "prompt_cache_options" => options,
       "input" => [
         %{
@@ -8247,7 +8226,7 @@ defmodule CodexPooler.Gateway.OpenAICompatibilityTest do
         ] do
       assert {:ok, result} =
                Responses.coerce(%{
-                 "model" => "gpt-6-sol",
+                 "model" => "gpt-6.1-sol",
                  "input" => "fixture",
                  "prompt_cache_options" => options
                })
@@ -8262,7 +8241,7 @@ defmodule CodexPooler.Gateway.OpenAICompatibilityTest do
     breakpoint = prompt_cache_breakpoint()
 
     payload = %{
-      "model" => "gpt-6-sol",
+      "model" => "gpt-6.1-sol",
       "prompt_cache_options" => %{"mode" => "explicit", "ttl" => "30m"},
       "messages" => [
         %{
@@ -8319,7 +8298,7 @@ defmodule CodexPooler.Gateway.OpenAICompatibilityTest do
 
   test "Chat preserves message-part grouping around repeated special tool parts" do
     payload = %{
-      "model" => "gpt-6-sol",
+      "model" => "gpt-6.1-sol",
       "messages" => [
         %{
           "role" => "user",
@@ -8385,7 +8364,7 @@ defmodule CodexPooler.Gateway.OpenAICompatibilityTest do
     ]
 
     for {message, expected} <- cases do
-      assert {:error, ^expected} = Chat.coerce(%{"model" => "gpt-6-sol", "messages" => [message]})
+      assert {:error, ^expected} = Chat.coerce(%{"model" => "gpt-6.1-sol", "messages" => [message]})
     end
   end
 
@@ -8410,7 +8389,7 @@ defmodule CodexPooler.Gateway.OpenAICompatibilityTest do
                 param: "messages"
               }} =
                Chat.coerce(%{
-                 "model" => "gpt-6-sol",
+                 "model" => "gpt-6.1-sol",
                  "messages" => [
                    %{"role" => "tool", "tool_call_id" => "call_fixture", "content" => [part]}
                  ]
@@ -8468,7 +8447,7 @@ defmodule CodexPooler.Gateway.OpenAICompatibilityTest do
     for {options, expected} <- cases do
       assert {:error, ^expected} =
                Responses.coerce(%{
-                 "model" => "gpt-6-sol",
+                 "model" => "gpt-6.1-sol",
                  "input" => "fixture",
                  "prompt_cache_options" => options
                })
@@ -8511,7 +8490,7 @@ defmodule CodexPooler.Gateway.OpenAICompatibilityTest do
     for {breakpoint, expected} <- invalid_breakpoints do
       assert {:error, ^expected} =
                Responses.coerce(%{
-                 "model" => "gpt-6-sol",
+                 "model" => "gpt-6.1-sol",
                  "input" => [
                    %{
                      "role" => "user",
@@ -8593,7 +8572,7 @@ defmodule CodexPooler.Gateway.OpenAICompatibilityTest do
                 message: "message content part is not translatable",
                 param: "input"
               }} =
-               Responses.coerce(%{"model" => "gpt-6-sol", "input" => [message]})
+               Responses.coerce(%{"model" => "gpt-6.1-sol", "input" => [message]})
     end
 
     for item <- [
@@ -8650,7 +8629,7 @@ defmodule CodexPooler.Gateway.OpenAICompatibilityTest do
                 code: "invalid_request",
                 message: "message content part is not translatable",
                 param: "input"
-              }} = Responses.coerce(%{"model" => "gpt-6-sol", "input" => [item]})
+              }} = Responses.coerce(%{"model" => "gpt-6.1-sol", "input" => [item]})
     end
   end
 
@@ -8666,13 +8645,13 @@ defmodule CodexPooler.Gateway.OpenAICompatibilityTest do
     ]
 
     assert {:ok, %{payload: payload}} =
-             Responses.coerce(%{"model" => "gpt-6-sol", "input" => [%{"role" => "user", "content" => parts}]})
+             Responses.coerce(%{"model" => "gpt-6.1-sol", "input" => [%{"role" => "user", "content" => parts}]})
 
     assert [%{"role" => "user", "content" => ^parts}] = payload["input"]
 
     assert {:error, %{message: "message content part is not translatable"}} =
              Responses.coerce(%{
-               "model" => "gpt-6-sol",
+               "model" => "gpt-6.1-sol",
                "input" => [
                  %{
                    "role" => "user",
@@ -8866,7 +8845,9 @@ defmodule CodexPooler.Gateway.OpenAICompatibilityTest do
     unless actual == expected, do: flunk(message)
   end
 
+  defp unsupported_value("background_options"), do: %{"completion_window" => "2h", "continuation_id" => "cont_fixture"}
   defp unsupported_value("conversation"), do: "conv_fixture"
+  defp unsupported_value("image"), do: %{"context_compression" => "enabled"}
   defp unsupported_value("n"), do: 2
   defp unsupported_value("prediction"), do: %{"type" => "content", "content" => "synthetic"}
   defp unsupported_value("prompt"), do: %{"id" => "prompt_fixture"}

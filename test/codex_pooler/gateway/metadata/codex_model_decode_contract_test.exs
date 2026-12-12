@@ -1,10 +1,10 @@
 defmodule CodexPooler.Gateway.Metadata.CodexModelDecodeContractTest do
-  # findings#258 row 258-34: the released Codex client decodes the whole
+  # The released Codex client decodes the whole
   # catalog as one `ModelsResponse`, so one entry it cannot decode discards
   # every entry. Every body the catalog builders serve must satisfy the
   # client's `ModelInfo` decode, and for a client inside the verified window an
   # entry that does not is left out instead of served. The vectors' verdicts
-  # were checked against the released 0.156.1, 0.157.0, 0.157.1, 0.158.0, 0.159.0, 0.159.3, 0.160.0, 0.160.1 and 0.161.0 decoders (`codex debug
+  # are checked against released decoders (`codex debug
   # models` with `model_catalog_json`, the same serde path as the network
   # fetch): every vector the contract rejects the client rejects, and every
   # tolerated vector and served body the client decodes.
@@ -46,6 +46,89 @@ defmodule CodexPooler.Gateway.Metadata.CodexModelDecodeContractTest do
   end
 
   describe "violations/1" do
+    test "the checked catalog preserves the persistent turn budget first decoded by 0.177" do
+      slug = "sample-persistent-model"
+      source = CodexCatalogShapes.synced_source(slug)
+      budget = %{"instructions" => "Synthetic instructions", "deadline_template" => "Finish by {{ deadline }}", "budget_seconds" => 60, "refresh_interval_seconds" => 0}
+
+      for value <- [nil, budget, %{budget | "budget_seconds" => -1}, Map.delete(budget, "deadline_template")] do
+        entry = put_in(source, ["model_messages", "persistent_turn_budget"], value)
+        assert {:ok, catalog} = build([{model(slug), entry}], :decode_checked)
+        assert [%{"model_messages" => %{"persistent_turn_budget" => ^value}}] = catalog.body["models"]
+      end
+    end
+
+    test "the checked catalog preserves optional metadata first interpreted by 0.176" do
+      slug = "sample-catalog-options"
+      source = CodexCatalogShapes.synced_source(slug)
+
+      for {deferred, compress, threshold} <- [{true, false, 500}, {nil, nil, nil}, {nil, "unknown", -1}] do
+        entry = source |> Map.put("deferred_message_user_tools", deferred) |> Map.put("compress_skill_paths", compress) |> put_in(["model_messages", "auto_review"], %{"deny_threshold_basis_points" => threshold})
+        assert {:ok, catalog} = build([{model(slug), entry}], :decode_checked)
+        assert [%{"deferred_message_user_tools" => ^deferred, "compress_skill_paths" => ^compress, "model_messages" => %{"auto_review" => %{"deny_threshold_basis_points" => ^threshold}}}] = catalog.body["models"]
+      end
+    end
+
+    test "the checked catalog preserves code mode and async tool metadata introduced in 0.175" do
+      slug = "sample-async-tool-model"
+      source = CodexCatalogShapes.synced_source(slug)
+
+      for {flag, message} <- [{true, %{"description" => "Synthetic message"}}, {"unrecognized", %{"description" => 7}}, {false, nil}] do
+        entry = source |> Map.put("code_mode_all_tools_schema", flag) |> put_in(["model_messages", "tools"], %{"send_message_to_user_async" => message})
+        assert {:ok, catalog} = build([{model(slug), entry}], :decode_checked)
+        assert [%{"code_mode_all_tools_schema" => ^flag, "model_messages" => %{"tools" => %{"send_message_to_user_async" => ^message}}}] = catalog.body["models"]
+      end
+    end
+
+    test "the checked catalog preserves optional collaboration guidance and stop-agent metadata" do
+      slug = "sample-collaboration-model"
+      source = CodexCatalogShapes.synced_source(slug)
+
+      for {initial, stop} <- [{"Synthetic guidance", %{"description" => "Synthetic description"}}, {false, %{"description" => 7}}, {nil, nil}] do
+        entry = source |> put_in(["model_messages", "collaboration_modes", "initial"], initial) |> put_in(["model_messages", "tools"], %{"multi_agent" => %{"stop_agent" => stop}})
+        assert {:ok, catalog} = build([{model(slug), entry}], :decode_checked)
+        assert [%{"model_messages" => %{"collaboration_modes" => %{"initial" => ^initial}, "tools" => %{"multi_agent" => %{"stop_agent" => ^stop}}}}] = catalog.body["models"]
+      end
+    end
+
+    test "the checked catalog preserves search and tool settings interpreted differently by 0.172 and 0.173" do
+      slug = "sample-tool-settings"
+      source = CodexCatalogShapes.synced_source(slug)
+
+      for {provider, budget, namespaces} <- [{"future_provider", 512, %{"functions" => "Synthetic guidance"}}, {"standalone", -1, %{"functions" => 7}}] do
+        tools = %{"description_prefix_budget_bytes" => budget, "indirect_description_prefixes" => %{"builtin_tool_namespaces" => namespaces}}
+        entry = source |> Map.put("web_search_provider", provider) |> put_in(["model_messages", "tools"], tools)
+        assert {:ok, catalog} = build([{model(slug), entry}], :decode_checked)
+        assert [%{"web_search_provider" => ^provider, "model_messages" => %{"tools" => ^tools}}] = catalog.body["models"]
+      end
+    end
+
+    test "the checked catalog preserves provider access-program availability across decoder versions" do
+      slug = "sample-availability-model"
+      source = CodexCatalogShapes.synced_source(slug)
+      programs = %{"cyber" => []}
+
+      # Older clients ignore the nested field. The common contract leaves its
+      # value intact even when only a newer decoder would reject its type.
+      for availability <- [%{}, %{"daybreak_availability" => "enrollment_required"}, %{"daybreak_availability" => "future_status"}, %{"daybreak_availability" => nil}] do
+        metadata = Map.merge(programs, availability)
+        entry = Map.put(source, "available_access_programs", metadata)
+        assert {:ok, catalog} = build([{model(slug), entry}], :decode_checked)
+        assert [%{"available_access_programs" => ^metadata}] = catalog.body["models"]
+      end
+    end
+
+    test "the checked catalog preserves the multi-agent code mode flag across decoder versions" do
+      slug = "sample-code-mode-model"
+      source = CodexCatalogShapes.synced_source(slug)
+
+      for flag <- [nil, true, false, "unrecognized"] do
+        entry = Map.put(source, "multi_agent_tools_in_code_mode", flag)
+        assert {:ok, catalog} = build([{model(slug), entry}], :decode_checked)
+        assert [%{"multi_agent_tools_in_code_mode" => ^flag}] = catalog.body["models"]
+      end
+    end
+
     test "the common decoder ignores current-only guidance while preserving its value" do
       for guidance <- [nil, "Synthetic guidance", 7, false, %{}] do
         entry = "sample-guidance-model" |> CodexCatalogShapes.synced_source() |> put_in(["model_messages", "content_filter_guidance"], guidance)
@@ -53,6 +136,16 @@ defmodule CodexPooler.Gateway.Metadata.CodexModelDecodeContractTest do
         assert {:ok, catalog} = build([{model("sample-guidance-model"), entry}], :decode_checked)
         assert [served] = catalog.body["models"]
         assert served["model_messages"]["content_filter_guidance"] == guidance
+      end
+    end
+
+    test "the common decoder preserves permission prefixes added inside its window" do
+      for prefixes <- [nil, "Synthetic {{ approved_prefixes }}", 7, false, %{}] do
+        entry = "sample-permissions-model" |> CodexCatalogShapes.synced_source() |> put_in(["model_messages", "permissions"], %{"approved_prefixes" => prefixes})
+        assert CodexModelDecodeContract.violations(entry) == []
+        assert {:ok, catalog} = build([{model("sample-permissions-model"), entry}], :decode_checked)
+        assert [served] = catalog.body["models"]
+        assert served["model_messages"]["permissions"]["approved_prefixes"] == prefixes
       end
     end
 
@@ -86,15 +179,23 @@ defmodule CodexPooler.Gateway.Metadata.CodexModelDecodeContractTest do
       end
     end
 
-    test "states the verified client window" do
-      assert CodexModelDecodeContract.verified_range() == {{0, 154, 0}, {0, 161, 0}}
+    test "the managed client release stays inside the independently verified window" do
+      samples = CodexCatalogShapes.version_samples()
+      current = Version.parse!(samples.current)
+      assert CodexModelDecodeContract.verified_version?({current.major, current.minor, current.patch}), "qualify the managed Codex release's decoder before extending the verified window"
+    end
 
-      for version <- [{0, 154, 0}, {0, 155, 1}, {0, 156, 0}, {0, 156, 1}, {0, 157, 0}, {0, 157, 1}, {0, 158, 0}, {0, 159, 0}, {0, 159, 3}, {0, 160, 0}, {0, 160, 1}, {0, 161, 0}] do
-        assert CodexModelDecodeContract.verified_version?(version), inspect(version)
+    test "accepts both verified boundaries and refuses versions outside them" do
+      samples = CodexCatalogShapes.version_samples()
+
+      for version <- [samples.since, samples.through] do
+        parsed = Version.parse!(version)
+        assert CodexModelDecodeContract.verified_version?({parsed.major, parsed.minor, parsed.patch}), version
       end
 
-      for version <- [{0, 153, 4}, {0, 161, 1}, {0, 162, 0}, {1, 0, 0}] do
-        refute CodexModelDecodeContract.verified_version?(version), inspect(version)
+      for version <- [samples.before, samples.after, "1.0.0"] do
+        parsed = Version.parse!(version)
+        refute CodexModelDecodeContract.verified_version?({parsed.major, parsed.minor, parsed.patch}), version
       end
     end
   end

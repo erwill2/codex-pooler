@@ -52,8 +52,6 @@ defmodule CodexPooler.Gateway.Payloads.CompactionTrigger do
   def compaction_input_mode(%{}), do: :full_history
 
   @spec compaction_result_transport(payload()) :: compaction_result_transport()
-  def compaction_result_transport(%{"stream" => true}), do: :sse
-
   def compaction_result_transport(%{"input" => input} = payload) when is_list(input) do
     if Enum.any?(input, &match?(%{"type" => "compaction_trigger"}, &1)),
       do: :sse,
@@ -247,8 +245,7 @@ defmodule CodexPooler.Gateway.Payloads.CompactionTrigger do
       length(input) < 2 ->
         {:error, invalid_trigger_error()}
 
-      require_visible? and compaction_input_mode(payload) != :incremental and
-          not visible_input_before_trigger?(input) ->
+      require_visible? and not visible_input_before_trigger?(input) ->
         {:error, invalid_trigger_error()}
 
       true ->
@@ -333,8 +330,7 @@ defmodule CodexPooler.Gateway.Payloads.CompactionTrigger do
   defp visible_text?(value) when is_binary(value), do: String.trim(value) != ""
   defp visible_text?(_value), do: false
 
-  defp compact_payload(payload),
-    do: project_responses_payload(payload, compaction_result_transport(payload))
+  defp compact_payload(payload), do: project_responses_payload(payload)
 
   defp remove_compaction_triggers(%{"input" => input} = payload) when is_list(input) do
     Map.put(payload, "input", Enum.reject(input, &match?(%{"type" => "compaction_trigger"}, &1)))

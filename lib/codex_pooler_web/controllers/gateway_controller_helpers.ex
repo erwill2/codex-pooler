@@ -12,6 +12,7 @@ defmodule CodexPoolerWeb.GatewayControllerHelpers do
   alias CodexPooler.Gateway.ErrorClassification
   alias CodexPooler.Gateway.ErrorSanitizer
   alias CodexPooler.Gateway.Metadata
+  alias CodexPooler.Gateway.NativeWebsocketSizeRecovery
   alias CodexPooler.Gateway.OperationalSettings
   alias CodexPooler.Gateway.Payloads.RequestOptions
   alias CodexPooler.Gateway.Payloads.TransportEnvelope
@@ -213,15 +214,24 @@ defmodule CodexPoolerWeb.GatewayControllerHelpers do
       )
       |> maybe_mark_websocket_openai_origin(opts)
 
-    case maybe_put_websocket_models_etag(conn, auth, request_options) do
-      {:ok, conn} ->
+    with :ok <- NativeWebsocketSizeRecovery.handshake(auth, conn.request_path, request_options),
+         {:ok, conn} <- maybe_put_websocket_models_etag(conn, auth, request_options) do
+      upgrade_opts = websocket_upgrade_opts()
+
+      conn
+      |> put_resp_header("x-codex-turn-state", turn_state)
+      |> maybe_put_websocket_message_limit(upgrade_opts)
+      |> WebSockAdapter.upgrade(
+        CodexPoolerWeb.CodexResponsesSocket,
+        %{auth: auth, opts: request_options, firewall_client_ip: conn.remote_ip},
+        upgrade_opts
+      )
+      |> halt()
+    else
+      :http_required ->
         conn
-        |> put_resp_header("x-codex-turn-state", turn_state)
-        |> WebSockAdapter.upgrade(
-          CodexPoolerWeb.CodexResponsesSocket,
-          %{auth: auth, opts: request_options, firewall_client_ip: conn.remote_ip},
-          websocket_upgrade_opts()
-        )
+        |> put_resp_header("connection", "close")
+        |> send_resp(426, "")
         |> halt()
 
       {:error, reason} ->
@@ -234,6 +244,13 @@ defmodule CodexPoolerWeb.GatewayControllerHelpers do
         code: "websocket_upgrade_required",
         message: Exception.message(error)
       })
+  end
+
+  defp maybe_put_websocket_message_limit(conn, upgrade_opts) do
+    case NativeWebsocketSizeRecovery.advertised_limit_bytes(conn.request_path, Keyword.fetch!(upgrade_opts, :max_frame_size)) do
+      nil -> conn
+      limit -> put_resp_header(conn, "x-codex-websocket-max-message-bytes", Integer.to_string(limit))
+    end
   end
 
   defp maybe_put_websocket_models_etag(conn, auth, %RequestOptions{} = request_options) do

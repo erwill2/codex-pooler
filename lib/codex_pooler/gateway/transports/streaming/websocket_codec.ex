@@ -1319,10 +1319,10 @@ defmodule CodexPooler.Gateway.Transports.Streaming.WebsocketCodec do
 
   defp namespace_restoring_writer(
          push_frame,
-         %RequestOptions{openai_compatibility: %{custom_tool_namespaces: namespaces}}
+         %RequestOptions{openai_compatibility: %{tool_namespaces: namespaces}}
        )
        when is_function(push_frame, 1) and map_size(namespaces) > 0 do
-    fn data -> push_frame.(restore_custom_tool_call_namespaces(data, namespaces)) end
+    fn data -> push_frame.(restore_tool_call_namespaces(data, namespaces)) end
   end
 
   defp namespace_restoring_writer(push_frame, %RequestOptions{}), do: push_frame
@@ -1345,10 +1345,10 @@ defmodule CodexPooler.Gateway.Transports.Streaming.WebsocketCodec do
     )
   end
 
-  defp restore_custom_tool_call_namespaces(data, namespaces) do
+  defp restore_tool_call_namespaces(data, namespaces) do
     case CodexPooler.JSON.decode(data) do
       {:ok, %{} = decoded} ->
-        restored = Responses.restore_custom_tool_call_namespaces(decoded, namespaces)
+        restored = Responses.restore_tool_call_namespaces(decoded, namespaces)
         if restored === decoded, do: data, else: CodexPooler.JSON.encode!(restored)
 
       _invalid ->
@@ -1626,7 +1626,6 @@ defmodule CodexPooler.Gateway.Transports.Streaming.WebsocketCodec do
 
   defp prepare_public_compaction_bridge(%{payload: payload} = coerced) do
     coerced = put_public_compaction_input_mode(coerced)
-    result_transport = CompactionTrigger.compaction_result_transport(payload)
 
     case CompactionTrigger.prepare_bridge("/v1/responses", payload) do
       :passthrough ->
@@ -1634,14 +1633,12 @@ defmodule CodexPooler.Gateway.Transports.Streaming.WebsocketCodec do
 
       {:ok, compact_payload} ->
         downstream_payload = coerced.payload
-
-        compact_payload =
-          CompactionTrigger.project_responses_payload(compact_payload, result_transport)
+        compact_payload = project_public_compaction_payload(coerced, compact_payload)
 
         request_options =
           coerced.request_options
           |> RequestOptions.retarget("/backend-api/codex/responses/compact", compact_payload)
-          |> put_public_compaction_transport(result_transport)
+          |> put_public_compaction_transport()
           |> RequestOptions.put_payload_context(
             compaction_trigger_bridge?: true,
             compaction_result_transport: :sse,
@@ -1673,25 +1670,29 @@ defmodule CodexPooler.Gateway.Transports.Streaming.WebsocketCodec do
       request_options
       | payload_context: %{
           payload_context
-          | compaction_input_mode: public_compaction_input_mode(payload)
+          | compaction_input_mode: CompactionTrigger.compaction_input_mode(payload)
         }
     }
 
     %{coerced | request_options: request_options}
   end
 
-  defp public_compaction_input_mode(%{"input" => input} = payload) when is_list(input) do
-    if ToolResultShape.any?(input) do
-      CompactionTrigger.compaction_input_mode(payload)
-    else
-      :full_history
-    end
+  defp project_public_compaction_payload(
+         %{
+           request_options: %RequestOptions{
+             payload_context: %{compaction_input_mode: :incremental}
+           }
+         },
+         compact_payload
+       ) do
+    CompactionTrigger.project_responses_payload(compact_payload, :sse)
   end
+
+  defp project_public_compaction_payload(_coerced, compact_payload), do: compact_payload
 
   defp put_public_compaction_transport(
          %RequestOptions{payload_context: %{compaction_input_mode: :incremental}} =
-           request_options,
-         _result_transport
+           request_options
        ) do
     RequestOptions.put_transport(request_options,
       transport: "websocket",
@@ -1702,7 +1703,7 @@ defmodule CodexPooler.Gateway.Transports.Streaming.WebsocketCodec do
     )
   end
 
-  defp put_public_compaction_transport(%RequestOptions{} = request_options, _result_transport) do
+  defp put_public_compaction_transport(%RequestOptions{} = request_options) do
     RequestOptions.put_transport(request_options,
       transport: "http_compact_json",
       upstream_endpoint: "/backend-api/codex/responses",

@@ -15,6 +15,7 @@ defmodule CodexPoolerWeb.CodexResponsesSocket do
   alias CodexPooler.Gateway.Runtime.DuplicateTurnTelemetry
   alias CodexPooler.Gateway.Runtime.NativeResponseSteering
   alias CodexPooler.Gateway.Runtime.Service
+  alias CodexPooler.Gateway.Runtime.SessionLeaseHeartbeat
   alias CodexPooler.Gateway.Transports.Streaming.PreparedWebsocketFrame
   alias CodexPooler.Gateway.Transports.Streaming.StreamProtocol
   alias CodexPooler.Gateway.Transports.Streaming.StreamProtocol.ErrorCodes
@@ -35,6 +36,7 @@ defmodule CodexPoolerWeb.CodexResponsesSocket do
   alias CodexPooler.Gateway.Websocket
   alias CodexPooler.Gateway.Websocket.Adapter
   alias CodexPooler.Gateway.Websocket.DeliveryReceipt
+  alias CodexPooler.Gateway.Websocket.DeliveryReceiptHandoff
   alias CodexPooler.Gateway.Websocket.DirectCleanup
   alias CodexPooler.Gateway.Websocket.DownstreamSession
   alias CodexPooler.Gateway.Websocket.NativeCompactionRefusalLog
@@ -76,10 +78,11 @@ defmodule CodexPoolerWeb.CodexResponsesSocket do
   # `websocket_idle_timeout_ms`. ThousandIsland re-arms it only on bytes from
   # the client, never on a frame this socket pushes, and the released client
   # sends nothing while it reads a response, so a turn streaming longer than the
-  # bound was closed in the middle (findings#302). Every third of the bound the
-  # socket pings the client when a turn delivered client-visible frames since
-  # the previous tick: the client's pong re-arms the read timer. A turn that
-  # showed nothing gets no ping, so a stalled turn is still closed by the bound.
+  # bound was closed in the middle (findings#302). The first delivered frame
+  # immediately pings the client; every third of the bound the socket pings
+  # again only for later frames delivered since the previous tick. The client's
+  # pong re-arms the read timer. No output buys no ping, and a single frame
+  # cannot buy a second extension at the following tick.
   # The same tick tells each owner-forwarded task that progressed
   # (`DownstreamProgress`): a remote owner's submission waits on those notices.
   # The tick carries the counts it saw instead of keeping them in the state
@@ -113,6 +116,45 @@ defmodule CodexPoolerWeb.CodexResponsesSocket do
   defp progressed_tasks(delivered_frames, previous_frames),
     do: for({task, frames} <- delivered_frames, frames > Map.get(previous_frames, task, 0), do: task)
 
+  # Queue the first Ping immediately, but let Bandit write the data before
+  # the next callback confirms its receipt. Batching data and Ping would lose
+  # a successfully written terminal if the client closes before the Ping write.
+  defp schedule_first_downstream_progress({:push, _messages, next_state} = result, state) do
+    previous = first_keepalive_frames_by_identity(state)
+
+    for {identity, frames} <- first_keepalive_frames_by_identity(next_state),
+        frames > 0 and Map.get(previous, identity, 0) == 0 do
+      send(self(), {__MODULE__, :first_downstream_keepalive, identity})
+    end
+
+    result
+  end
+
+  defp schedule_first_downstream_progress(result, _state), do: result
+
+  defp first_keepalive_frames_by_identity(state) do
+    frames = Map.new(Map.get(state, :downstream_delivery_evidence, %{}), fn {task, evidence} -> {{:task, task}, Map.get(evidence, :frames, 0)} end)
+
+    case Map.get(state, :native_response_steering_active) do
+      %{identity: identity, evidence: evidence} -> Map.put(frames, {:steering, state.native_response_steering, identity}, evidence.frames)
+      _none -> frames
+    end
+  end
+
+  defp first_keepalive_current?({:task, task} = identity, state),
+    do: response_task_delivery_candidate?(state, task) and Map.get(first_keepalive_frames_by_identity(state), identity, 0) > 0
+
+  defp first_keepalive_current?({:steering, _lane, _identity} = identity, state),
+    do: Map.get(first_keepalive_frames_by_identity(state), identity, 0) > 0
+
+  defp first_keepalive_current?(_identity, _state), do: false
+
+  # A successful text write can be read by the client before its close takes
+  # the port and the write watch inspects the queue. Preserve that evidence:
+  # a Ping on this already closed port would only manufacture a write failure.
+  defp outbound_ping_allowed?,
+    do: is_nil(WebsocketDownstreamWriteWatch.failure()) and not WebsocketDownstreamWriteWatch.closed_before_latest_write_read?()
+
   defp initialize_socket(state) do
     started_at = System.monotonic_time(:millisecond)
 
@@ -130,12 +172,23 @@ defmodule CodexPoolerWeb.CodexResponsesSocket do
         |> initialize_revocation_state()
 
       {:ok, %{codex_session: session, upstream_websocket_session: upstream_websocket_session}} ->
-        state
-        |> put_socket_lifecycle_state()
-        |> put_response_task_state()
-        |> Map.put(:codex_session, session)
-        |> Map.put(:upstream_websocket_session, upstream_websocket_session)
-        |> initialize_revocation_state()
+        case Websocket.start_websocket_session_heartbeat(session, state.opts) do
+          {:ok, heartbeat} ->
+            heartbeat_monitor = Process.monitor(heartbeat)
+
+            state
+            |> put_socket_lifecycle_state()
+            |> put_response_task_state()
+            |> Map.put(:codex_session, session)
+            |> Map.put(:upstream_websocket_session, upstream_websocket_session)
+            |> Map.put(:session_lease_heartbeat, heartbeat)
+            |> Map.put(:session_lease_heartbeat_monitor, heartbeat_monitor)
+            |> initialize_revocation_state()
+
+          {:error, reason} ->
+            :ok = UpstreamWebsocketSession.close(upstream_websocket_session)
+            init_error(reason, state, started_at)
+        end
 
       {:error, reason} ->
         init_error(reason, state, started_at)
@@ -158,7 +211,7 @@ defmodule CodexPoolerWeb.CodexResponsesSocket do
     :ok = confirm_written_delivery_evidence(state)
 
     case WebsocketControlPath.run(:serve, fn -> handle_socket_frame(frame, state) end) do
-      {:ok, result} -> mark_stopped(result)
+      {:ok, result} -> result |> schedule_first_downstream_progress(state) |> mark_stopped()
       {:error, _reason} -> mark_stopped({:stop, :normal, {1011, "websocket control unavailable"}, state})
     end
   end
@@ -329,6 +382,13 @@ defmodule CodexPoolerWeb.CodexResponsesSocket do
   end
 
   @impl WebSock
+  def handle_control(_frame, %{socket_stopped?: true} = state), do: {:ok, state}
+  # Socket-lifetime evidence only: a prior pong does not prove the client was
+  # responsive throughout this attempt or identify why delivery stopped.
+  def handle_control({_payload, [opcode: :pong]}, state), do: {:ok, Map.put(state, :downstream_pong_observed?, true)}
+  def handle_control(_frame, state), do: {:ok, state}
+
+  @impl WebSock
   def handle_info(_message, %{socket_stopped?: true} = state), do: {:ok, state}
 
   def handle_info(message, state) do
@@ -336,7 +396,7 @@ defmodule CodexPoolerWeb.CodexResponsesSocket do
     :ok = confirm_written_delivery_evidence(state)
 
     case WebsocketControlPath.run(:serve, fn -> handle_socket_info(message, state) end) do
-      {:ok, result} -> mark_stopped(result)
+      {:ok, result} -> result |> schedule_first_downstream_progress(state) |> mark_stopped()
       {:error, _reason} -> mark_stopped({:stop, :normal, {1011, "websocket control unavailable"}, state})
     end
   end
@@ -358,17 +418,26 @@ defmodule CodexPoolerWeb.CodexResponsesSocket do
   # row 303-4).
   defp handle_socket_info(:confirm_content_filter_terminal_write, state), do: {:ok, state}
 
+  defp handle_socket_info({__MODULE__, :first_downstream_keepalive, identity}, state) do
+    if outbound_ping_allowed?() and first_keepalive_current?(identity, state) do
+      {:push, {:ping, ""}, state}
+    else
+      {:ok, state}
+    end
+  end
+
   defp handle_socket_info({__MODULE__, :downstream_keepalive, interval_ms, previous_frames}, state) do
     delivered_frames = delivered_frames_by_task(state)
     :ok = schedule_downstream_keepalive(interval_ms, delivered_frames)
 
-    case progressed_tasks(delivered_frames, previous_frames) do
-      [] ->
-        {:ok, state}
+    if owner_forwarded_socket?(state) do
+      Enum.each(progressed_tasks(delivered_frames, previous_frames), &DownstreamProgress.notify/1)
+    end
 
-      tasks ->
-        if owner_forwarded_socket?(state), do: Enum.each(tasks, &DownstreamProgress.notify/1)
-        {:push, {:ping, ""}, state}
+    if outbound_ping_allowed?() and Enum.any?(delivered_frames, fn {task, frames} -> frames > max(Map.get(previous_frames, task, 0), 1) end) do
+      {:push, {:ping, ""}, state}
+    else
+      {:ok, state}
     end
   end
 
@@ -416,6 +485,56 @@ defmodule CodexPoolerWeb.CodexResponsesSocket do
     state
     |> reread_api_key_authorization()
     |> close_if_revoked_idle()
+  end
+
+  # Pending is transport control, not response output. A fresh challenge must
+  # reach the producing receive loop (through the active owner when forwarded).
+  defp handle_socket_info({:native_compaction_pending, task, ref, source, event}, state) when is_pid(task) and is_reference(ref) do
+    if pending_compaction_task?(state, task, ref, source) and valid_pending_event?(event) and current_pending_receipt?(state, task, event) do
+      previous = Map.get(Map.get(state, :native_compaction_pending, %{}), task)
+
+      if fresh_pending_event?(previous, event) do
+        challenge = make_ref()
+        entry = %{ref: ref, source: source, event: event, challenge: challenge, started_at: System.monotonic_time(:millisecond)}
+        send_pending_compaction_probe(task, entry)
+        {:ok, Map.update(state, :native_compaction_pending, %{task => entry}, &Map.put(&1, task, entry))}
+      else
+        {:ok, state}
+      end
+    else
+      {:ok, state}
+    end
+  end
+
+  defp handle_socket_info({:compaction_pending_ack, challenge, token, request_id, attempt_id, sequence, remaining_ms}, state) when is_reference(challenge) do
+    found = Enum.find(Map.get(state, :native_compaction_pending, %{}), fn {_task, entry} -> entry.challenge == challenge end)
+
+    with {task, %{event: %{token: ^token, request_id: ^request_id, attempt_id: ^attempt_id, sequence: ^sequence}} = entry} <- found,
+         true <- is_integer(remaining_ms) and remaining_ms > 0,
+         true <- System.monotonic_time(:millisecond) < entry.started_at + min(1_000, remaining_ms),
+         true <- pending_compaction_task?(state, task, entry.ref, entry.source),
+         true <- current_pending_receipt?(state, task, entry.event) do
+      entry = entry |> Map.put(:challenge, nil) |> Map.put(:deadline, entry.started_at + remaining_ms)
+      state = put_in(state.native_compaction_pending[task], entry)
+      send(self(), {:compaction_pending_written, task, token, sequence})
+      {:push, {:text, ~s({"type":"codex.compaction.pending"})}, state}
+    else
+      _stale -> {:ok, state}
+    end
+  end
+
+  defp handle_socket_info({:compaction_pending_written, task, token, sequence}, state) do
+    with %{event: %{token: ^token, sequence: ^sequence}, deadline: deadline, ref: ref, source: source} = entry <- Map.get(Map.get(state, :native_compaction_pending, %{}), task),
+         true <- pending_compaction_task?(state, task, ref, source),
+         true <- current_pending_receipt?(state, task, entry.event),
+         true <- WebsocketDownstreamWriteWatch.writes_confirmed?(),
+         remaining when remaining > 0 <- deadline - System.monotonic_time(:millisecond) do
+      if source != :direct, do: DownstreamProgress.notify_pending(task, remaining)
+      state = put_in(state.native_compaction_pending[task], Map.delete(entry, :deadline))
+      if outbound_ping_allowed?(), do: {:push, {:ping, ""}, state}, else: {:ok, state}
+    else
+      _unconfirmed -> {:ok, state}
+    end
   end
 
   # Chunks are attributed to their producing turn by pid. A chunk from a task the
@@ -572,15 +691,15 @@ defmodule CodexPoolerWeb.CodexResponsesSocket do
     outcome = native_terminal_delivery_outcome(key, pushed)
     evidence = written_delivery_evidence(key, pushed)
     _recorded = record_downstream_delivery_receipt(identity, evidence, state, outcome)
-    NativeResponseSteering.delivery_complete(lane, identity, outcome)
-    state = Map.delete(state, :native_response_steering_active)
+    acknowledge_legacy_native_delivery(state, lane, identity, outcome)
+    state = state |> Map.delete(:native_response_steering_active) |> Map.update(:receipt_handoffs, %{}, &Map.delete(&1, identity.request_id))
 
     native_response_steering_completion_result(result, pushed, state)
     |> close_if_revoked_idle()
   end
 
   defp handle_socket_info({:native_response_steering_close, lane, code, reason}, %{native_response_steering: lane} = state) when code in 1000..4999 and is_binary(reason) do
-    {:stop, :normal, {code, reason}, state}
+    close_if_revoked_idle({:stop, :normal, {code, reason}, state})
   end
 
   defp handle_socket_info({:native_response_steering_control, lane, data}, %{native_response_steering: lane} = state), do: native_push(Adapter.native_downstream_response_chunk(data, fn -> false end, usage_limit_originator(state)), state)
@@ -595,34 +714,21 @@ defmodule CodexPoolerWeb.CodexResponsesSocket do
     {:stop, :normal, {1011, "native response steering unavailable"}, state}
   end
 
+  defp handle_socket_info({:downstream_receipt_enrolled, task, identity, token}, state) when is_pid(task) and is_reference(token) do
+    {:ok, remember_delivery_handoff(state, task, identity, token)}
+  end
+
   defp handle_socket_info({:direct_request_cleanup, pid, ref, receipt}, state) do
     {:ok, accept_direct_cleanup(state, pid, ref, receipt)}
   end
 
   defp handle_socket_info({:codex_response_done, pid, result}, state) when is_pid(pid) do
-    _trace =
-      NativeCompactionTrace.emit(:finalization_finished, %{
-        pid_role: :response_task,
-        response_task_pid: pid,
-        activity_token: get_in(state, [:response_task_activities, pid]),
-        outcome: response_result_outcome(result)
-      })
-
-    state =
-      state
-      |> mark_response_task_result_ready(pid)
-      |> put_response_task_cleanup_result(pid, result)
-
-    cleanup_receipt = unacknowledged_delivery_cleanup_receipt(state, pid)
-    {completion_source, _response_result} = socket_response_result(result)
-
-    result =
-      pid
-      |> handle_response_done(result, state)
-      |> maybe_schedule_response_delivery(pid, completion_source)
-      |> maybe_record_unacknowledged_delivery(pid, cleanup_receipt)
-
-    close_if_revoked_idle(result)
+    if tracked_response_task?(state, pid) or active_public_turn?(state, pid) or Map.get(state, :websocket_owner_reconnect_turn_pid) == pid do
+      complete_known_response_task(pid, result, state)
+    else
+      acknowledge_retired_response_task(state, pid)
+      {:ok, state}
+    end
   end
 
   defp handle_socket_info({:websocket_response_delivery_complete, pid, token}, state)
@@ -674,6 +780,13 @@ defmodule CodexPoolerWeb.CodexResponsesSocket do
         :ok = WebsocketConnectionLogger.log_downstream_closed_after_owner_exit(owner_exit_log_metadata(state, %{reason_code: :owner_crashed, owner: owner}))
         close_if_revoked_idle({:stop, :normal, close_detail, state})
     end
+  end
+
+  defp handle_socket_info(
+         {:DOWN, ref, :process, pid, _reason},
+         %{session_lease_heartbeat_monitor: ref, session_lease_heartbeat: pid} = state
+       ) do
+    {:stop, :normal, {1011, "websocket session lease unavailable"}, state}
   end
 
   defp handle_socket_info({:DOWN, ref, :process, pid, _reason}, state) do
@@ -776,6 +889,43 @@ defmodule CodexPoolerWeb.CodexResponsesSocket do
 
   defp native_response_steering_failure_close_detail(reason), do: Adapter.close_detail(reason)
 
+  defp acknowledge_retired_response_task(state, pid) do
+    case get_in(state, [:response_task_activities, pid]) do
+      token when is_reference(token) ->
+        _result = ActivityRegistry.acknowledge_retired_delivery(pid, token, name: response_task_activity_registry(state))
+        :ok
+
+      _none ->
+        :ok
+    end
+  end
+
+  defp complete_known_response_task(pid, result, state) do
+    _trace =
+      NativeCompactionTrace.emit(:finalization_finished, %{
+        pid_role: :response_task,
+        response_task_pid: pid,
+        activity_token: get_in(state, [:response_task_activities, pid]),
+        outcome: response_result_outcome(result)
+      })
+
+    state =
+      state
+      |> mark_response_task_result_ready(pid)
+      |> put_response_task_cleanup_result(pid, result)
+
+    cleanup_receipt = unacknowledged_delivery_cleanup_receipt(state, pid)
+    {completion_source, _response_result} = socket_response_result(result)
+
+    result =
+      pid
+      |> handle_response_done(result, state)
+      |> maybe_schedule_response_delivery(pid, completion_source)
+      |> maybe_record_unacknowledged_delivery(pid, cleanup_receipt)
+
+    close_if_revoked_idle(result)
+  end
+
   defp handle_response_done(pid, result, state) do
     case api_key_revocation_disposition(result) do
       {:revoked, disabling_epoch} ->
@@ -846,12 +996,16 @@ defmodule CodexPoolerWeb.CodexResponsesSocket do
   def terminate(reason, state) do
     _result = WebsocketControlPath.run(:terminate, fn -> terminate_socket(reason, state) end)
     :ok
+  after
+    stop_local_session_lease_heartbeat(state)
   end
 
   defp terminate_socket(reason, state) do
+    state = absorb_delivery_handoffs(state)
     :ok = record_written_error_frame_receipts(state)
     :ok = confirm_written_delivery_evidence(state)
     :ok = log_downstream_idle_timeout(reason, state)
+    state = capture_downstream_idle_timeout(reason, state)
 
     _trace =
       NativeCompactionTrace.emit(:cleanup_finished, %{pid_role: :socket, outcome: :finished})
@@ -878,24 +1032,28 @@ defmodule CodexPoolerWeb.CodexResponsesSocket do
         outcome = native_terminal_delivery_outcome(key, entry.evidence)
         evidence = written_delivery_evidence(key, entry.evidence)
         _recorded = record_downstream_delivery_receipt(entry.identity, evidence, state, outcome)
-        NativeResponseSteering.delivery_complete(lane, entry.identity, outcome)
+        acknowledge_legacy_native_delivery(state, lane, entry.identity, outcome)
       end
 
       NativeResponseSteering.cancel(lane, :client_disconnected)
     end
 
-    WebsocketControlPath.cleanup(fn -> cleanup_websocket_session(reason, state) end)
+    WebsocketControlPath.cleanup(fn ->
+      cleanup_websocket_session(reason, state)
+      record_settled_idle_attribution(state)
+    end)
 
     cancel_abandoned_response_tasks(state, remaining_tasks)
 
     close_upstream_websocket_session(state)
 
     state = acknowledge_response_task_cleanup(state)
+    remaining_tasks = remaining_tasks |> MapSet.reject(&ActivityRegistry.delivery_settling?(&1, name: response_task_activity_registry(state)))
 
     {remaining_tasks, state} =
       remaining_response_tasks_after_cleanup(state, reason, remaining_tasks)
 
-    cancel_response_tasks(remaining_tasks, :websocket_terminated)
+    {remaining_tasks, state} = finish_settling_response_tasks(state, reason, remaining_tasks)
 
     {remaining_tasks, state} =
       await_response_tasks(state, reason, remaining_tasks, response_task_drain_ms(state))
@@ -941,6 +1099,75 @@ defmodule CodexPoolerWeb.CodexResponsesSocket do
 
   defp log_downstream_idle_timeout(_reason, _state), do: :ok
 
+  defp capture_downstream_idle_timeout(:timeout, state) do
+    activity = if Map.get(state, :downstream_pong_observed?, false), do: "pong_observed", else: "unknown"
+
+    state = Map.put(state, :idle_interruption_activity, activity)
+
+    state =
+      if is_pid(Map.get(state, :websocket_owner_pid)) do
+        case WebsocketOwnerSession.capture_downstream_idle_timeout(state.websocket_owner_pid, state.websocket_owner_downstream, activity) do
+          {result, %CodexPooler.Gateway.Websocket.OwnerCleanup{} = witness} ->
+            log_idle_attribution_result(result)
+            Map.put(state, :idle_interruption_owner_witness, witness)
+
+          result ->
+            log_idle_attribution_result(result)
+            state
+        end
+      else
+        state
+      end
+
+    if entry = Map.get(state, :native_response_steering_active) do
+      key = {state.native_response_steering, entry.identity.request_id}
+
+      unless pushed_terminal_evidence?(written_delivery_evidence(key, entry.evidence)) do
+        NativeResponseSteering.capture_downstream_idle_timeout(state.native_response_steering, entry.identity, activity)
+        |> log_idle_attribution_result()
+      end
+    end
+
+    receipts =
+      for pid <- Map.get(state, :tasks, MapSet.new()),
+          not pushed_terminal_evidence?(written_delivery_evidence(pid, downstream_delivery_evidence(state, pid))),
+          receipt = get_in(state, [:direct_cleanup_receipts, pid]) do
+        receipt
+      end
+
+    Map.put(state, :idle_interruption_receipts, receipts)
+  rescue
+    _exception ->
+      Logger.warning("websocket downstream idle timeout attribution unavailable")
+      state
+  catch
+    :exit, _reason ->
+      Logger.warning("websocket downstream idle timeout attribution unavailable")
+      state
+  end
+
+  defp capture_downstream_idle_timeout(_reason, state), do: state
+
+  defp record_settled_idle_attribution(%{idle_interruption_activity: activity} = state) do
+    witnesses = Map.get(state, :idle_interruption_receipts, [])
+
+    witnesses =
+      case Map.get(state, :idle_interruption_owner_witness) do
+        nil -> witnesses
+        witness -> [witness | witnesses]
+      end
+
+    Enum.each(witnesses, fn witness ->
+      DirectCleanup.record_settled_downstream_idle_timeout(witness, activity)
+      |> log_idle_attribution_result()
+    end)
+  end
+
+  defp record_settled_idle_attribution(_state), do: :ok
+
+  defp log_idle_attribution_result({:error, _reason}), do: Logger.warning("websocket downstream idle timeout attribution unavailable")
+  defp log_idle_attribution_result(_result), do: :ok
+
   # A client that loses the socket before any output resends the same request
   # on a new socket; Codex 0.156.0 does so after about 200 ms. The owner must
   # have armed the replay entitlement by then, or the resend meets the
@@ -985,6 +1212,23 @@ defmodule CodexPoolerWeb.CodexResponsesSocket do
     else
       await_response_tasks(state, reason, remaining_tasks, response_task_drain_ms(state))
     end
+  end
+
+  defp finish_settling_response_tasks(state, reason, tasks) do
+    registry = response_task_activity_registry(state)
+
+    deadline =
+      Enum.reduce(tasks, System.monotonic_time(:millisecond), fn pid, deadline ->
+        case ActivityRegistry.cancel_unless_settling(pid, :websocket_terminated, name: registry) do
+          {:settling, settlement_deadline} -> max(deadline, settlement_deadline)
+          :cancelled -> deadline
+        end
+      end)
+
+    # Keep this socket's real write evidence until the task hands its result
+    # back. The existing drain acknowledges and persists the receipt; dropping
+    # the task here would retain accounting but lose resend authority.
+    await_response_tasks(state, reason, tasks, max(deadline - System.monotonic_time(:millisecond), 0))
   end
 
   # Both post-cleanup drain budgets default to the module constants and can be
@@ -1073,8 +1317,7 @@ defmodule CodexPoolerWeb.CodexResponsesSocket do
       case authoritative_delivery_target(state, pid, registry) do
         {:ok, token, ^pid} ->
           outcome = response_task_cleanup_outcome(state, pid, token, pid, registry)
-          ResponseTask.acknowledge_delivery(pid, token, outcome)
-          :ok = record_drained_delivery_receipt(state, pid, outcome)
+          :ok = handoff_response_task_delivery(state, pid, pid, token, outcome, termination_receipt_outcome(state, pid, outcome))
           Map.update(state, :terminate_pending_receipts, MapSet.new(), &MapSet.delete(&1, pid))
 
         _watcher_or_unknown ->
@@ -1542,10 +1785,36 @@ defmodule CodexPoolerWeb.CodexResponsesSocket do
   # `clear_pending_owner_handoff/3` cannot return a push from where they run.
   defp close_if_revoked_idle(result) do
     result
+    |> retire_aborted_public_turn_result()
     |> flush_discarded_submissions()
     |> close_revoked_socket_result()
     |> close_upstream_closed_socket_result()
     |> close_owner_exited_socket_result()
+  end
+
+  defp retire_aborted_public_turn_result({:ok, state}),
+    do: {:ok, maybe_retire_aborted_public_turn(state)}
+
+  defp retire_aborted_public_turn_result({:push, frames, state}),
+    do: {:push, frames, maybe_retire_aborted_public_turn(state)}
+
+  defp retire_aborted_public_turn_result(result), do: result
+
+  # Keep the aborted task as a tombstone while either its work or its owner
+  # can still answer. Once both are gone, PID/binding checks reject their late
+  # messages and the public socket can accept a new turn. Retirement must run
+  # for both signal orders, including delivery completion after owner DOWN.
+  defp maybe_retire_aborted_public_turn(state) do
+    if public_owner_turn_open?(state) and public_turn_aborted?(state) and
+         Adapter.owner_lost?(state) and not active_response_task?(state) do
+      state = clear_finished_public_turn(state)
+
+      if not socket_revoked?(state) and not :queue.is_empty(Map.get(state, :queued_response_payloads, :queue.new())),
+        do: state |> maybe_recover_lost_owner() |> maybe_start_queued_response_task(),
+        else: state
+    else
+      state
+    end
   end
 
   defp flush_discarded_submissions({:ok, state}) do
@@ -1569,6 +1838,11 @@ defmodule CodexPoolerWeb.CodexResponsesSocket do
       {[], state} -> {:stop, reason, close_detail, state}
       {frames, state} -> {:stop, reason, close_detail, frames, state}
     end
+  end
+
+  defp flush_discarded_submissions({:stop, reason, close_detail, messages, state}) do
+    {frames, state} = take_discarded_submissions(state)
+    {:stop, reason, close_detail, List.wrap(messages) ++ frames, state}
   end
 
   # The untouched state is returned verbatim when nothing was discarded: this
@@ -1673,12 +1947,13 @@ defmodule CodexPoolerWeb.CodexResponsesSocket do
   # socket idle closes it: a caller runs the note and then the funnel.
   defp note_upstream_connection_closed(
          state,
-         %{cause: cause, lifecycle_id: lifecycle_id, generation: generation},
+         %{cause: cause, lifecycle_id: lifecycle_id, generation: generation} = signal,
          forwarding
        )
        when is_atom(cause) and is_binary(lifecycle_id) and is_integer(generation) and generation > 0 and
               forwarding in [:off, :on] do
     upstream_close = %{cause: cause, lifecycle_id: lifecycle_id, generation: generation, forwarding: forwarding}
+    upstream_close = put_upstream_signal_close_detail(upstream_close, signal, state)
 
     cond do
       not CloseDiagnostics.anchor_invalidating_cause?(cause) ->
@@ -1694,6 +1969,15 @@ defmodule CodexPoolerWeb.CodexResponsesSocket do
   end
 
   defp note_upstream_connection_closed(state, _signal, _forwarding), do: state
+
+  defp put_upstream_signal_close_detail(upstream_close, signal, %{native_response_steering: lane}) when is_pid(lane) do
+    case WebsocketOwnerContract.upstream_closed_signal(signal) do
+      {:ok, %{steering_peer_close: {^lane, code, reason}}} -> Map.put(upstream_close, :close_detail, {code, reason})
+      _other -> upstream_close
+    end
+  end
+
+  defp put_upstream_signal_close_detail(upstream_close, _signal, _state), do: upstream_close
 
   # A client frame after the signal shows the client is still using the
   # socket: its request meets the fresh upstream connection as it did before
@@ -1733,7 +2017,7 @@ defmodule CodexPoolerWeb.CodexResponsesSocket do
     case upstream_close_decision(state) do
       :wait -> {:ok, state}
       {:skip, skip_reason} -> {:ok, state |> drop_upstream_close(upstream_close, skip_reason) |> maybe_start_queued_response_task()}
-      :close -> {:stop, :normal, Adapter.close_detail(:upstream_connection_closed), close_after_upstream_close(state, upstream_close)}
+      :close -> {:stop, :normal, Map.get(upstream_close, :close_detail, Adapter.close_detail(:upstream_connection_closed)), close_after_upstream_close(state, upstream_close)}
     end
   end
 
@@ -1746,7 +2030,7 @@ defmodule CodexPoolerWeb.CodexResponsesSocket do
         {:push, messages, state |> drop_upstream_close(upstream_close, skip_reason) |> maybe_start_queued_response_task()}
 
       :close ->
-        {:stop, :normal, Adapter.close_detail(:upstream_connection_closed), List.wrap(messages), close_after_upstream_close(state, upstream_close)}
+        {:stop, :normal, Map.get(upstream_close, :close_detail, Adapter.close_detail(:upstream_connection_closed)), List.wrap(messages), close_after_upstream_close(state, upstream_close)}
     end
   end
 
@@ -2107,6 +2391,60 @@ defmodule CodexPoolerWeb.CodexResponsesSocket do
     {:ok, state}
   end
 
+  defp pending_compaction_task?(state, task, ref, source) do
+    pending_compaction_socket_open?(state) and tracked_response_task?(state, task) and Process.alive?(task) and
+      MapSet.member?(Map.get(state, :response_task_compaction_collectors, MapSet.new()), task) and
+      not MapSet.member?(Map.get(state, :response_task_terminals_accepted, MapSet.new()), task) and
+      not Map.has_key?(Map.get(state, :response_task_delivery_outcomes, %{}), task) and
+      match?(%{ref: ^ref}, Map.get(Map.get(state, :direct_cleanup_contexts, %{}), task)) and
+      pending_compaction_source?(state, source)
+  end
+
+  defp pending_compaction_socket_open?(state),
+    do: not Adapter.public_responses_stream?(state) and not socket_revoked?(state) and not Map.get(state, :websocket_owner_drain_observed?, false)
+
+  defp pending_compaction_source?(state, :direct), do: not owner_forwarded_socket?(state)
+
+  defp pending_compaction_source?(%{websocket_owner_pid: owner, websocket_owner_downstream: %{epoch: epoch, correlation_id: correlation}}, {owner, correlation, epoch}), do: true
+  defp pending_compaction_source?(_state, _source), do: false
+
+  defp current_pending_receipt?(state, task, event),
+    do: pending_receipt_matches?(Map.get(Map.get(state, :direct_cleanup_receipts, %{}), task), event)
+
+  defp pending_receipt_matches?(%{request_id: request_id, attempt_id: attempt_id}, %{request_id: request_id, attempt_id: attempt_id}), do: true
+  defp pending_receipt_matches?(%{attempt_id: _attempt_id}, _event), do: false
+  defp pending_receipt_matches?(%{request_id: request_id}, %{request_id: request_id}), do: true
+  defp pending_receipt_matches?(nil, _event), do: true
+  defp pending_receipt_matches?(_receipt, _event), do: false
+
+  defp reset_pending_compaction_attempt(state, task, receipt) do
+    case Map.get(Map.get(state, :native_compaction_pending, %{}), task) do
+      %{event: event} ->
+        if pending_receipt_matches?(receipt, event), do: state, else: Map.update!(state, :native_compaction_pending, &Map.delete(&1, task))
+
+      nil ->
+        state
+    end
+  end
+
+  defp valid_pending_event?(%{request_id: request_id, attempt_id: attempt_id, upstream_pid: upstream, token: token, sequence: sequence, remaining_ms: remaining}) do
+    is_binary(request_id) and is_binary(attempt_id) and is_pid(upstream) and is_reference(token) and is_integer(sequence) and sequence > 0 and is_integer(remaining) and remaining > 0
+  end
+
+  defp valid_pending_event?(_event), do: false
+
+  defp fresh_pending_event?(nil, _event), do: true
+  defp fresh_pending_event?(%{event: %{token: token, request_id: request_id, attempt_id: attempt_id, upstream_pid: upstream, sequence: previous}}, %{token: token, request_id: request_id, attempt_id: attempt_id, upstream_pid: upstream, sequence: sequence}), do: sequence > previous
+  defp fresh_pending_event?(_previous, _event), do: false
+
+  defp send_pending_compaction_probe(_task, %{source: :direct, challenge: challenge, event: event}) do
+    send(event.upstream_pid, {:compaction_pending_probe, self(), challenge, event.token, event.request_id, event.attempt_id, event.sequence})
+  end
+
+  defp send_pending_compaction_probe(task, %{source: {owner, _correlation, _epoch} = source, ref: ref, challenge: challenge, event: event}) do
+    send(owner, {:owner_compaction_pending_probe, task, ref, source, event, challenge, self()})
+  end
+
   # A provider frame the native client never receives (the served account's
   # `codex.rate_limits`, `Adapter.native_downstream_response_chunk/2`) is an
   # internal control: the bookkeeping before it left the turn's latches,
@@ -2301,6 +2639,26 @@ defmodule CodexPoolerWeb.CodexResponsesSocket do
     native_turn_error_result(state, pid, reason)
   end
 
+  defp handle_non_public_response_done(pid, {:response_task_result, {:error, %{native_websocket_disposition: :size_recovery} = reason}}, state),
+    do: handle_non_public_response_done(pid, {:error, reason}, state)
+
+  # Only the confirmed preclaim denial can mint this internal disposition.
+  # Mark stopping before acknowledging delivery: acknowledgment normally starts
+  # queued work, which must not run while the socket instructs an HTTP retry.
+  defp handle_non_public_response_done(pid, {:error, %{native_websocket_disposition: :size_recovery} = reason}, state) do
+    message = {:text, CodexPooler.JSON.encode!(client_error_event(reason, state))}
+
+    state =
+      state
+      |> Map.put(:socket_stopped?, true)
+      |> record_downstream_terminal(pid, "error")
+      |> remove_tracked_response_task(pid)
+      |> remove_native_turn_output(pid)
+      |> drop_queued_responses()
+
+    {:stop, :normal, {1011, "upstream websocket message limit"}, [message], state}
+  end
+
   defp handle_non_public_response_done(pid, {:response_task_result, {:error, reason}}, state) do
     log_failed_native_websocket_turn(state, pid, reason)
     native_turn_error_result(state, pid, reason)
@@ -2440,6 +2798,12 @@ defmodule CodexPoolerWeb.CodexResponsesSocket do
   defp reopen_public_owner_attempt(state), do: Map.put(state, :public_turn_owner_complete?, false)
 
   defp finish_public_turn(state) do
+    state
+    |> clear_finished_public_turn()
+    |> maybe_start_queued_response_task()
+  end
+
+  defp clear_finished_public_turn(state) do
     task_pid = Map.get(state, :public_response_task_pid)
 
     state
@@ -2452,7 +2816,6 @@ defmodule CodexPoolerWeb.CodexResponsesSocket do
     |> Map.put(:public_turn_aborted?, false)
     |> Map.put(:public_turn_output_committed?, false)
     |> schedule_response_task_delivery(task_pid)
-    |> maybe_start_queued_response_task()
   end
 
   defp active_public_turn?(state, pid) when is_pid(pid) do
@@ -4095,7 +4458,7 @@ defmodule CodexPoolerWeb.CodexResponsesSocket do
   # the closed connection's response and waits for the close to take its
   # place (`cancel_upstream_close/2`, findings#270 row 270-302).
   defp maybe_start_queued_response_task(state) do
-    if socket_revoked?(state) or active_response_task?(state) or
+    if Map.get(state, :socket_stopped?, false) or socket_revoked?(state) or active_response_task?(state) or
          public_turn_open?(state) or is_map(Map.get(state, :upstream_close_pending)) do
       state
     else
@@ -4286,7 +4649,8 @@ defmodule CodexPoolerWeb.CodexResponsesSocket do
          pid,
          %PreparedWebsocketFrame{variant: :native_response_create, semantic_turn_key: <<_::256>> = key, payload: payload, request_options: %RequestOptions{} = options}
        ) do
-    state = Map.update(state, :response_task_turns, %{pid => key}, &Map.put(&1, pid, key))
+    turn = {key, options.continuity.request_claim_key}
+    state = Map.update(state, :response_task_turns, %{pid => turn}, &Map.put(&1, pid, turn))
 
     # Carried forward only when it is the very progress this frame's row
     # records, so the socket never knows a turn's history its rows do not.
@@ -4322,9 +4686,10 @@ defmodule CodexPoolerWeb.CodexResponsesSocket do
   defp record_completed_native_response(state, pid, data) do
     with {:ok, outcome} <- StreamProtocol.terminal_outcome(data),
          true <- anchorable_native_outcome?(outcome),
-         <<_::256>> = key <- state |> Map.get(:response_task_turns, %{}) |> Map.get(pid),
+         {<<_::256>> = key, claim} <- state |> Map.get(:response_task_turns, %{}) |> Map.get(pid),
          {:ok, %{"response" => %{"id" => id}}} when is_binary(id) and id != "" <- CodexPooler.JSON.decode(data) do
       record = %{semantic_turn_key: key, response_digest: NativeCodexTurnMetadata.response_id_digest(id)}
+      record = if outcome.kind == :incomplete, do: Map.put(record, :interrupted_request_claim, claim), else: record
 
       # The progress of the request that produced this response, so the next
       # frame anchored on it can be read in full-history terms (row 206-412).
@@ -4767,6 +5132,10 @@ defmodule CodexPoolerWeb.CodexResponsesSocket do
     {:stop, reason, detail, complete_response_task_delivery_for_pid(state, pid)}
   end
 
+  defp maybe_schedule_response_delivery({:stop, reason, detail, messages, state}, pid, _completion_source) do
+    {:stop, reason, detail, messages, complete_response_task_delivery_for_pid(state, pid)}
+  end
+
   defp maybe_schedule_response_delivery(result, pid, completion_source) do
     map_socket_result_state(result, fn state ->
       if response_delivery_safe?(result, state, pid, completion_source) do
@@ -4882,8 +5251,15 @@ defmodule CodexPoolerWeb.CodexResponsesSocket do
   end
 
   defp clear_downstream_delivery_evidence(state, pid) do
-    Map.update(state, :downstream_delivery_evidence, %{}, &Map.delete(&1, pid))
+    state
+    |> Map.update(:downstream_delivery_evidence, %{}, &Map.delete(&1, pid))
+    |> clear_task_delivery_handoffs(pid)
   end
+
+  defp clear_task_delivery_handoffs(%{receipt_handoffs: handoffs} = state, pid),
+    do: %{state | receipt_handoffs: Map.reject(handoffs, fn {_request, entry} -> entry.task == pid end)}
+
+  defp clear_task_delivery_handoffs(state, _pid), do: state
 
   # Besides the count, the evidence keeps the highest class of frame pushed
   # (`DeliveryReceipt.frame_class/1`): a turn cut after only lifecycle, item or
@@ -4991,6 +5367,21 @@ defmodule CodexPoolerWeb.CodexResponsesSocket do
     end
   end
 
+  defp remember_delivery_handoff(state, task, identity, token) do
+    state
+    |> Map.put(:receipt_handoff_socket, self())
+    |> Map.update(:receipt_handoffs, %{identity.request_id => %{task: task, identity: identity, token: token}}, &Map.put(&1, identity.request_id, %{task: task, identity: identity, token: token}))
+  end
+
+  defp absorb_delivery_handoffs(state) do
+    receive do
+      {:downstream_receipt_enrolled, task, identity, token} when is_pid(task) and is_reference(token) ->
+        state |> remember_delivery_handoff(task, identity, token) |> absorb_delivery_handoffs()
+    after
+      0 -> state
+    end
+  end
+
   defp record_downstream_delivery_receipt(state, pid, ack_outcome) do
     state
     |> Map.get(:direct_cleanup_receipts, %{})
@@ -5048,17 +5439,47 @@ defmodule CodexPoolerWeb.CodexResponsesSocket do
   defp pushed_terminal_evidence?(_evidence), do: false
 
   defp record_downstream_delivery_receipt(
-         %{request_id: request_id} = cleanup,
+         %{request_id: _request_id} = cleanup,
          evidence,
          state,
          ack
-       ) do
-    DeliveryReceipt.record(
+       ),
+       do: record_downstream_delivery_receipt(cleanup, evidence, state, ack, :fallback)
+
+  defp record_downstream_delivery_receipt(_cleanup, _evidence, _state, _ack), do: :ok
+
+  defp record_downstream_delivery_receipt(%{request_id: request_id} = cleanup, evidence, state, ack, recipient) do
+    state = resolve_delivery_handoff(state, cleanup)
+
+    {context, receipt} = downstream_delivery_packet(cleanup, evidence, state, ack)
+
+    case Map.get(Map.get(state, :receipt_handoffs, %{}), request_id) do
+      %{token: token, identity: identity} when state.receipt_handoff_socket == self() ->
+        recipient = native_receipt_recipient(state, identity, ack, recipient)
+        result = DeliveryReceiptHandoff.publish(token, context, receipt, recipient, name: response_task_activity_registry(state))
+        if result != :ok, do: Logger.warning("websocket delivery receipt handoff failed reason=unavailable")
+        :ok
+
+      %{token: token} ->
+        _result = DeliveryReceiptHandoff.settle_cleanup(token, context, receipt, name: response_task_activity_registry(state))
+        :ok
+
+      _legacy ->
+        DeliveryReceipt.record(context, receipt)
+    end
+  end
+
+  defp downstream_delivery_packet(%{request_id: request_id} = cleanup, evidence, state, ack) do
+    context =
       %{
         request_id: request_id,
         attempt_id: Map.get(cleanup, :attempt_id),
+        replay_generation: Map.get(cleanup, :replay_generation),
+        delivery_failure: Map.get(cleanup, :delivery_failure),
         codex_session_id: codex_session_id(state)
-      },
+      }
+
+    receipt =
       %{
         outcome: downstream_delivery_outcome(ack, evidence),
         terminal_class: evidence.terminal_class,
@@ -5069,10 +5490,47 @@ defmodule CodexPoolerWeb.CodexResponsesSocket do
       |> Map.merge(pushed_completed_items(evidence))
       |> Map.merge(Map.take(evidence, [:write_failure, :write_failed_at, :incomplete_reason, :end_turn]))
       |> DeliveryReceipt.build()
-    )
+
+    {context, receipt}
   end
 
-  defp record_downstream_delivery_receipt(_cleanup, _evidence, _state, _ack), do: :ok
+  defp downstream_delivery_packet(_cleanup, _evidence, _state, _ack), do: nil
+
+  defp resolve_delivery_handoff(state, cleanup) do
+    identity = Map.take(cleanup, [:request_id, :attempt_id, :replay_generation])
+
+    case ActivityRegistry.delivery_receipt_token(identity, name: response_task_activity_registry(state)) do
+      {:ok, token} -> remember_delivery_handoff(state, get_in(state, [:receipt_handoffs, identity.request_id, :task]) || self(), identity, token)
+      :unknown -> state
+    end
+  end
+
+  defp acknowledge_legacy_native_delivery(state, lane, identity, outcome) do
+    state = resolve_delivery_handoff(state, identity)
+    unless Map.has_key?(Map.get(state, :receipt_handoffs, %{}), identity.request_id), do: NativeResponseSteering.delivery_complete(lane, identity, outcome)
+  end
+
+  defp native_receipt_recipient(%{native_response_steering: lane, native_response_steering_active: %{identity: identity}}, identity, outcome, :fallback),
+    do: {:native, lane, identity, outcome}
+
+  defp native_receipt_recipient(_state, _identity, _outcome, recipient), do: recipient
+
+  defp handoff_response_task_delivery(state, pid, ack_pid, token, outcome, receipt_outcome) do
+    cleanup = get_in(state, [:direct_cleanup_receipts, pid])
+    state = if is_map(cleanup), do: resolve_delivery_handoff(state, cleanup), else: state
+    evidence = written_delivery_evidence(pid, downstream_delivery_evidence(state, pid))
+
+    if is_map(cleanup) and Map.has_key?(Map.get(state, :receipt_handoffs, %{}), cleanup.request_id) do
+      record_downstream_delivery_receipt(cleanup, evidence, state, receipt_outcome, {:response_task, ack_pid, token, outcome})
+    else
+      acknowledge_response_task_delivery(ack_pid, token, outcome)
+
+      unless recorded_legacy_termination_receipt?(state, pid, cleanup, evidence, receipt_outcome),
+        do: record_downstream_delivery_receipt(state, pid, receipt_outcome)
+
+      :ok
+    end
+  end
 
   # A digest that could not be derived stays in the list as `nil` and is
   # dropped by the receipt, so the list no longer matches the count.
@@ -5181,8 +5639,7 @@ defmodule CodexPoolerWeb.CodexResponsesSocket do
         ack_pid = Map.get(Map.get(state, :response_task_delivery_recipients, %{}), pid, pid)
         outcome = Map.get(Map.get(state, :response_task_delivery_outcomes, %{}), pid, :delivered)
 
-        :ok = acknowledge_response_task_delivery(ack_pid, token, outcome)
-        :ok = record_downstream_delivery_receipt(state, pid, outcome)
+        :ok = handoff_response_task_delivery(state, pid, ack_pid, token, outcome, outcome)
 
         _trace =
           NativeCompactionTrace.emit(:delivery_finished, %{
@@ -5252,26 +5709,22 @@ defmodule CodexPoolerWeb.CodexResponsesSocket do
 
       {:ok, token, ack_pid, status} when status in [:cancelling, :socket_state] ->
         acknowledge_and_record_termination(state, registry, pid, token, ack_pid)
-        state
 
       {:ok, token, ack_pid, _running} ->
         ResponseTask.acknowledge_delivery(ack_pid, token, :aborted)
         put_termination_receipt_pending(state, pid)
 
       :unknown ->
-        :ok = record_downstream_delivery_receipt(state, pid, termination_receipt_outcome(state, pid, :aborted))
-
-        # No token can be acknowledged yet. Remember only the bound receipt:
-        # a later local-owner handoff still receives its ACK from the drain.
-        if is_binary(get_in(state, [:direct_cleanup_receipts, pid, :attempt_id])),
-          do: Map.update(state, :terminate_acknowledged_tasks, MapSet.new([pid]), &MapSet.put(&1, pid)),
-          else: state
+        record_termination_receipt(state, pid, termination_receipt_outcome(state, pid, :aborted))
     end
   end
 
   defp acknowledge_and_remember(state, registry, pid, token) do
-    acknowledge_and_record_termination(state, registry, pid, token, pid)
-    Map.update(state, :terminate_acknowledged_tasks, MapSet.new([pid]), &MapSet.put(&1, pid))
+    result = acknowledge_and_record_termination(state, registry, pid, token, pid)
+    cleanup = get_in(state, [:direct_cleanup_receipts, pid])
+    state = if is_map(cleanup), do: resolve_delivery_handoff(state, cleanup), else: state
+    request_id = if is_map(cleanup), do: cleanup.request_id
+    if Map.has_key?(Map.get(state, :receipt_handoffs, %{}), request_id), do: remember_termination_receipt(result, pid), else: result
   end
 
   defp receipt_recorded_at_termination?(state, pid) do
@@ -5289,10 +5742,63 @@ defmodule CodexPoolerWeb.CodexResponsesSocket do
   end
 
   defp acknowledge_and_record_termination(state, registry, pid, token, ack_pid) do
+    original_state = state
     outcome = response_task_cleanup_outcome(state, pid, token, ack_pid, registry)
-    ResponseTask.acknowledge_delivery(ack_pid, token, outcome)
-    record_downstream_delivery_receipt(state, pid, termination_receipt_outcome(state, pid, outcome))
+    cleanup = get_in(state, [:direct_cleanup_receipts, pid])
+    state = if is_map(cleanup), do: resolve_delivery_handoff(state, cleanup), else: state
+
+    if is_map(cleanup) and Map.has_key?(Map.get(state, :receipt_handoffs, %{}), cleanup.request_id) do
+      :ok = handoff_response_task_delivery(state, pid, ack_pid, token, outcome, termination_receipt_outcome(state, pid, outcome))
+      original_state
+    else
+      acknowledge_response_task_delivery(ack_pid, token, outcome)
+      record_termination_receipt(state, pid, termination_receipt_outcome(state, pid, outcome))
+    end
   end
+
+  defp record_termination_receipt(state, pid, outcome) do
+    original_state = state
+    cleanup = get_in(state, [:direct_cleanup_receipts, pid])
+    state = if is_map(cleanup), do: resolve_delivery_handoff(state, cleanup), else: state
+    evidence = written_delivery_evidence(pid, downstream_delivery_evidence(state, pid))
+
+    cond do
+      is_map(cleanup) and Map.has_key?(Map.get(state, :receipt_handoffs, %{}), cleanup.request_id) ->
+        :ok = record_downstream_delivery_receipt(cleanup, evidence, state, outcome)
+        remember_termination_receipt(original_state, pid)
+
+      legacy_receipt_context?(cleanup) ->
+        packet = downstream_delivery_packet(cleanup, evidence, state, outcome)
+        {context, receipt} = packet
+
+        case DeliveryReceipt.record_result(context, receipt) do
+          :ok -> state |> Map.update(:terminate_legacy_receipt_proofs, %{pid => packet}, &Map.put(&1, pid, packet)) |> remember_termination_receipt(pid)
+          {:error, _reason} -> state
+        end
+
+      true ->
+        :ok = record_downstream_delivery_receipt(state, pid, outcome)
+        original_state
+    end
+  end
+
+  defp legacy_receipt_context?(%{attempt_id: attempt} = cleanup) when is_binary(attempt), do: is_nil(Map.get(cleanup, :replay_generation))
+  defp legacy_receipt_context?(_cleanup), do: false
+
+  defp remember_termination_receipt(state, pid),
+    do: Map.update(state, :terminate_acknowledged_tasks, MapSet.new([pid]), &MapSet.put(&1, pid))
+
+  # The transient proof is bounded by this terminating socket's tasks. An ACK or
+  # log alone proves no SQL write; only the exact successfully persisted legacy
+  # metadata packet may suppress a repeat operation while a late task still
+  # receives its ACK. Generation-authorized persistence can return a no-write
+  # disposition, so it never creates this legacy proof.
+  defp recorded_legacy_termination_receipt?(state, pid, cleanup, evidence, outcome) when is_map(cleanup) do
+    MapSet.member?(Map.get(state, :terminate_acknowledged_tasks, MapSet.new()), pid) and
+      get_in(state, [:terminate_legacy_receipt_proofs, pid]) == downstream_delivery_packet(cleanup, evidence, state, outcome)
+  end
+
+  defp recorded_legacy_termination_receipt?(_state, _pid, _cleanup, _evidence, _outcome), do: false
 
   # A terminating socket acknowledges a task whose result it never saw
   # `:aborted` (it cannot certify a settlement it did not observe, findings#225
@@ -5392,12 +5898,6 @@ defmodule CodexPoolerWeb.CodexResponsesSocket do
       {:ok, token, ack_pid} -> {:ok, token, ack_pid, :socket_state}
       :unknown -> :unknown
     end
-  end
-
-  defp record_drained_delivery_receipt(state, pid, outcome) do
-    if MapSet.member?(Map.get(state, :terminate_acknowledged_tasks, MapSet.new()), pid),
-      do: :ok,
-      else: record_downstream_delivery_receipt(state, pid, termination_receipt_outcome(state, pid, outcome))
   end
 
   defp response_task_cleanup_outcome(state, pid, token, pid, registry) do
@@ -5786,8 +6286,8 @@ defmodule CodexPoolerWeb.CodexResponsesSocket do
         |> Map.get(:public_response_stream_id)
         |> Adapter.public_responses_turn_state()
         |> Map.put(
-          :custom_tool_namespaces,
-          prepared.request_options.openai_compatibility.custom_tool_namespaces
+          :tool_namespaces,
+          prepared.request_options.openai_compatibility.tool_namespaces
         )
 
       state
@@ -5982,15 +6482,31 @@ defmodule CodexPoolerWeb.CodexResponsesSocket do
   # Preserve the server write observation even when a response task exits
   # without handing over its settlement result. This is not a client ack.
   defp record_unreported_task_receipt(state, pid) do
-    unless Map.has_key?(Map.get(state, :response_task_cleanup_results, %{}), pid),
+    unless Map.has_key?(Map.get(state, :response_task_cleanup_results, %{}), pid) or accepted_task_delivery_receipt?(state, pid),
       do: record_downstream_delivery_receipt(state, pid, termination_receipt_outcome(state, pid, :aborted))
 
     :ok
   end
 
+  # Task-removal fallback has no ACK recipient and no new write evidence. An
+  # exact accepted packet already belongs to its responsible actor; do not
+  # replace it with the empty evidence left after handling that delivery.
+  defp accepted_task_delivery_receipt?(state, pid) do
+    with false <- Map.has_key?(Map.get(state, :downstream_delivery_evidence, %{}), pid),
+         %{} = cleanup <- get_in(state, [:direct_cleanup_receipts, pid]),
+         registry = response_task_activity_registry(state),
+         {:ok, token} <- ActivityRegistry.delivery_receipt_token(Map.take(cleanup, [:request_id, :attempt_id, :replay_generation]), name: registry),
+         {context, _receipt} <- downstream_delivery_packet(cleanup, downstream_delivery_evidence(state, pid), state, :aborted),
+         {:accepted, _phase} <- ActivityRegistry.accepted_delivery_receipt(token, context, name: registry) do
+      true
+    else
+      _not_accepted -> false
+    end
+  end
+
   defp clear_direct_cleanup(state, pid) do
     Enum.reduce(
-      [:direct_cleanup_contexts, :direct_cleanup_receipts, :response_task_cleanup_results],
+      [:direct_cleanup_contexts, :direct_cleanup_receipts, :response_task_cleanup_results, :native_compaction_pending],
       state,
       fn key, current ->
         if Map.has_key?(current, key),
@@ -6495,13 +7011,24 @@ defmodule CodexPoolerWeb.CodexResponsesSocket do
   # is durable by then, where it used to be written only after the interrupt
   # (findings#270 row 270-364).
   defp stop_previsible_direct_task(state, pid, context) do
-    case DirectCleanup.grant_upstream_stop(context) do
+    cleanup = get_in(state, [:direct_cleanup_receipts, pid])
+    evidence = written_delivery_evidence(pid, downstream_delivery_evidence(state, pid))
+    packet = downstream_delivery_packet(cleanup, evidence, state, :aborted)
+
+    case DirectCleanup.grant_upstream_stop(context, packet) do
       :busy ->
         cancel_direct_response(state, pid, context)
 
-      :stop ->
-        record_downstream_delivery_receipt(state, pid, :aborted)
-        DirectCleanup.terminate_admission(context, "client_disconnected")
+      {:error, reason} ->
+        {:error, reason}
+
+      {:stop, envelope} ->
+        _result = DeliveryReceiptHandoff.settle_cleanup(envelope.token, envelope.context, envelope.receipt, name: context.registry)
+
+        case DirectCleanup.terminate_admission(context, "client_disconnected") do
+          :none -> cancel_direct_response(state, pid, context)
+          result -> result
+        end
     end
   end
 
@@ -6526,6 +7053,7 @@ defmodule CodexPoolerWeb.CodexResponsesSocket do
         ref: ref,
         parent: parent,
         session_id: state.codex_session.id,
+        session_owner_lease_token: Map.get(state.codex_session, :owner_lease_token),
         owner_binding: pre_attempt_owner_binding(state),
         owner_pid: Map.get(state, :websocket_owner_pid),
         before_ready:
@@ -6557,7 +7085,7 @@ defmodule CodexPoolerWeb.CodexResponsesSocket do
         if tracked_response_task?(state, pid),
           do:
             Map.update(
-              state,
+              reset_pending_compaction_attempt(state, pid, receipt),
               :direct_cleanup_receipts,
               %{pid => receipt},
               &Map.put(&1, pid, receipt)
@@ -6905,11 +7433,13 @@ defmodule CodexPoolerWeb.CodexResponsesSocket do
     :exit, _reason -> :ok
   end
 
+  defp unsettled_delivery_token(pid, token, registry), do: if(ActivityRegistry.delivery_settling?(pid, name: registry), do: [], else: [token])
+
   defp do_await_response_task_registry_cleanup(owned_tasks, registry, deadline) do
     active =
       Enum.flat_map(owned_tasks, fn pid ->
         case ActivityRegistry.delivery_target(pid, name: registry) do
-          {:ok, token, _ack_pid, _status} -> [token]
+          {:ok, token, _ack_pid, _status} -> unsettled_delivery_token(pid, token, registry)
           :unknown -> []
         end
       end)
@@ -6933,5 +7463,13 @@ defmodule CodexPoolerWeb.CodexResponsesSocket do
     state
     |> Map.get(:upstream_websocket_session)
     |> Websocket.close_websocket_session()
+  end
+
+  defp stop_local_session_lease_heartbeat(state) do
+    monitor = Map.get(state, :session_lease_heartbeat_monitor)
+    heartbeat = Map.get(state, :session_lease_heartbeat)
+
+    if is_reference(monitor), do: Process.demonitor(monitor, [:flush])
+    SessionLeaseHeartbeat.stop(heartbeat)
   end
 end

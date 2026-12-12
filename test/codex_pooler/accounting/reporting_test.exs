@@ -3,7 +3,7 @@ defmodule CodexPooler.Accounting.ReportingTest do
 
   import CodexPooler.PoolerFixtures
 
-  alias CodexPooler.Accounting.{DailyRollup, DailyRollupCoverage, Reporting, Rollups}
+  alias CodexPooler.Accounting.{DailyRollup, DailyRollupCoverage, HourlyModelUsageRollup, Reporting, Rollups}
   alias CodexPooler.Admin.Stats.Aggregates
   alias CodexPooler.Repo
   alias Ecto.Adapters.SQL.Sandbox
@@ -263,6 +263,33 @@ defmodule CodexPooler.Accounting.ReportingTest do
                settled_cost_micros: 900
              }
            ]
+  end
+
+  @tag :pool_five_minutes
+  test "five-minute settlement buckets preserve UTC edges and known usage across pools" do
+    pool = pool_fixture()
+    %{api_key: api_key} = active_api_key_fixture(pool)
+    %{identity: identity, assignment: assignment} = upstream_assignment_fixture(pool)
+    other_pool = pool_fixture()
+    %{api_key: other_key} = active_api_key_fixture(other_pool)
+    %{identity: other_identity, assignment: other_assignment} = upstream_assignment_fixture(other_pool)
+    started_at = ~U[2026-01-10 23:02:30.000000Z]
+    ended_at = ~U[2026-01-11 00:02:30.000000Z]
+
+    for {timestamp, tokens} <- [{DateTime.add(started_at, -1, :microsecond), 1_000}, {started_at, 10}, {~U[2026-01-10 23:04:59.999999Z], 20}, {~U[2026-01-10 23:05:00.000000Z], 30}, {ended_at, 40}, {DateTime.add(ended_at, 1, :microsecond), 2_000}] do
+      insert_settlement!(pool, api_key, assignment, identity, timestamp, %{total_tokens: tokens, input_tokens: tokens, output_tokens: 0, settled_cost_micros: tokens})
+    end
+
+    insert_settlement!(pool, api_key, assignment, identity, ended_at, %{usage_status: "usage_unknown", total_tokens: 9_000, input_tokens: 9_000, settled_cost_micros: 9_000})
+    insert_settlement!(other_pool, other_key, other_assignment, other_identity, ended_at, %{total_tokens: 5_000})
+
+    for zone <- ["UTC", "Asia/Kathmandu"] do
+      Repo.query!("SELECT set_config('TimeZone', $1, true)", [zone])
+      assert Repo.query!("SHOW TimeZone").rows == [[zone]]
+      rows = Reporting.settlement_usage_buckets_for_pool_ids([pool.id], :five_minutes, started_at, ended_at)
+      assert Enum.map(rows, &{&1.bucket, &1.request_count, &1.total_tokens, &1.settled_cost_micros}) == [{~U[2026-01-10 23:00:00.000000Z], 2, 30, 30}, {~U[2026-01-10 23:05:00.000000Z], 1, 30, 30}, {~U[2026-01-11 00:00:00.000000Z], 2, 40, 40}]
+      assert Enum.all?(rows, &(&1.pool_id == pool.id))
+    end
   end
 
   test "settlement usage buckets reject unsupported shapes without querying" do
@@ -570,6 +597,47 @@ defmodule CodexPooler.Accounting.ReportingTest do
     assert row_count == length(result.rows)
   end
 
+  test "hourly model reports preserve the low digits and round a large fractional aggregate" do
+    pool = pool_fixture()
+    bucket = ~U[2026-01-10 15:00:00.000000Z]
+    cost = Decimal.new(1, 12_345_678_901_234_567_890_123_456_789_012_345_678_500_000_001, -9)
+
+    Repo.insert_all(HourlyModelUsageRollup, [
+      %{pool_id: pool.id, model_code: "sample-model", bucket_started_at: bucket, request_count: 2_000_000_000_000_000_000, total_tokens: 2_000_000_000_000_000_000, settled_cost_micros: cost, created_at: bucket, updated_at: bucket}
+    ])
+
+    result = Reporting.model_usage_buckets_for_pool_ids([pool.id], :five_hours, DateTime.add(bucket, -1, :hour), DateTime.add(bucket, 2, :hour))
+    assert [%{settled_cost_micros: micros}] = result.rows
+    assert micros == 12_345_678_901_234_567_890_123_456_789_012_345_679
+    assert Decimal.to_string(Aggregates.micros_to_usd_decimal(micros), :normal) == "12345678901234567890123456789012.345679"
+  end
+
+  @tag :stats_five_minutes
+  test "one-hour model series reads raw five-minute settlements instead of aligned hourly rollups" do
+    pool = pool_fixture()
+    %{api_key: api_key} = active_api_key_fixture(pool)
+    %{identity: identity, assignment: assignment} = upstream_assignment_fixture(pool)
+    model = model_fixture(pool, %{exposed_model_id: "sample-raw-model"})
+    started_at = ~U[2026-01-10 15:00:00.000000Z]
+    ended_at = ~U[2026-01-10 16:00:00.000000Z]
+
+    for {timestamp, tokens} <- [{DateTime.add(started_at, -1, :microsecond), 1_000}, {started_at, 10}, {~U[2026-01-10 15:15:00.000000Z], 20}, {ended_at, 30}, {DateTime.add(ended_at, 1, :microsecond), 2_000}] do
+      insert_model_usage!(pool, api_key, assignment, identity, model, timestamp, total_tokens: tokens, input_tokens: tokens, output_tokens: 0, settled_cost_micros: 0, estimated_cost_micros: tokens)
+    end
+
+    %{num_rows: changed} = Repo.query!("UPDATE hourly_model_usage_rollups SET total_tokens = 99999 WHERE pool_id = $1", [Ecto.UUID.dump!(pool.id)])
+    assert changed > 0
+
+    for zone <- ["UTC", "Asia/Kathmandu"] do
+      Repo.query!("SELECT set_config('TimeZone', $1, true)", [zone])
+      result = Reporting.model_usage_buckets_for_pool_ids([pool.id], :one_hour, started_at, ended_at)
+      assert Enum.map(result.rows, &{&1.bucket, &1.total_tokens, &1.estimated_cost_micros, &1.settled_cost_micros}) == [{started_at, 10, 10, 0}, {~U[2026-01-10 15:15:00.000000Z], 20, 20, 0}, {ended_at, 30, 30, 0}]
+      assert result.source == :raw_settlement_buckets
+      assert result.rollup_source == nil
+      assert result.edge_source == nil
+    end
+  end
+
   test "model usage uses one exact raw interval when no complete bucket and mirrors rollup semantics" do
     pool = pool_fixture(%{slug: "reporting-model-same-bucket"})
     %{api_key: api_key} = active_api_key_fixture(pool)
@@ -616,11 +684,20 @@ defmodule CodexPooler.Accounting.ReportingTest do
         ended_at
       )
 
-    assert result.source == :hourly_model_usage_rollups_with_exact_edges
+    assert result.source == :raw_settlement_buckets
+    assert result.rollup_source == nil
+    assert result.edge_source == nil
 
-    assert [row] = result.rows
-    assert row.bucket == ~U[2026-08-14 10:00:00.000000Z]
-    assert row.model_code == "Unknown model"
+    assert [first, last] = result.rows
+    assert first.bucket == started_at
+    assert last.bucket == ended_at
+    assert first.request_count == 1
+    assert last.request_count == 1
+    assert first.total_tokens == 30
+    assert last.total_tokens == 0
+    fields = ~w(request_count success_count failure_count retry_count input_tokens cached_input_tokens output_tokens reasoning_tokens total_tokens estimated_cost_micros settled_cost_micros)a
+    row = Map.new(fields, fn field -> {field, Enum.sum_by(result.rows, &Map.fetch!(&1, field))} end)
+    assert Enum.all?(result.rows, &(&1.model_code == "Unknown model"))
     assert row.request_count == 2
     assert row.success_count == 0
     assert row.failure_count == 2

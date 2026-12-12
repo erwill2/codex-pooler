@@ -128,11 +128,10 @@ defmodule CodexPooler.Gateway.OpenAICompatibility.ResponsesAgentMessageTest do
       end
     end
 
-    test "strips the reserved executed_tool_calls passthrough key like on every other item" do
+    test "refuses the reserved executed_tool_calls passthrough key like on every other item" do
       item = plaintext() |> Map.put("internal_chat_message_metadata_passthrough", %{"executed_tool_calls" => []})
 
-      assert {:ok, %{payload: %{"input" => [_user, forwarded]}}} = coerce(history(item))
-      assert forwarded == Map.delete(item, "internal_chat_message_metadata_passthrough")
+      assert {:error, %{status: 400, code: "invalid_request", param: "input", message: "executed_tool_calls is reserved"}} = coerce(history(item))
     end
 
     test "still refuses an unknown item type that carries the same content list" do

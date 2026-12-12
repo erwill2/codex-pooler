@@ -18,6 +18,31 @@ defmodule CodexPoolerWeb.Admin.AlertsLiveTest do
   alias CodexPooler.Repo
   setup :register_and_log_in_user
 
+  test "email channel language picker persists the selected language and displays it on the channel row", %{conn: conn} do
+    {:ok, view, _html} = live(put_locale(conn, "zh-CN"), ~p"/admin/alerts?tab=channels")
+    assert has_element?(view, "#alert-channel-locale option[value='en'][selected]")
+    assert has_element?(view, "label", "邮件语言")
+
+    view |> form("#alerts-channel-form", alert_channel: %{channel_type: "email", display_name: "Localized channel", email_to: "localized-alerts@example.com", locale: "zh-CN"}) |> render_submit()
+
+    channel = Repo.get_by!(AlertChannel, display_name: "Localized channel")
+    assert channel.locale == "zh-CN"
+    assert has_element?(view, "#alert-channel-row-#{channel.id}-locale", "邮件语言：简体中文")
+
+    view |> element("#alert-channel-edit-#{channel.id}") |> render_click()
+    assert has_element?(view, "#alert-channel-locale option[value='zh-CN'][selected]")
+  end
+
+  test "webhook channel form hides email language and rejects a submitted language", %{conn: conn} do
+    {:ok, view, _html} = live(conn, ~p"/admin/alerts?tab=channels")
+    view |> form("#alerts-channel-form", alert_channel: %{channel_type: "webhook"}) |> render_change()
+    refute has_element?(view, "#alert-channel-locale")
+
+    render_submit(view, "save_channel", %{"alert_channel" => %{"channel_type" => "webhook", "display_name" => "Rejected localized webhook", "endpoint_url" => "https://alerts.example.com/notify", "locale" => "zh-CN"}})
+
+    refute Repo.get_by(AlertChannel, display_name: "Rejected localized webhook")
+  end
+
   test "renders rule workspace and creates a Pool alert rule", %{conn: conn, scope: scope} do
     {:ok, pool} = Pools.create_pool(scope, %{slug: "alerts-create", name: "Alerts Create"})
 
@@ -53,7 +78,7 @@ defmodule CodexPoolerWeb.Admin.AlertsLiveTest do
         "severity" => "warning",
         "state" => AlertRule.active_state(),
         "cooldown_minutes" => "45",
-        "model" => "gpt-6-sol",
+        "model" => "gpt-6.1-sol",
         "route_class" => "proxy_stream",
         "min_usable_assignments" => "3"
       }
@@ -63,7 +88,7 @@ defmodule CodexPoolerWeb.Admin.AlertsLiveTest do
     assert rule.display_name == "Low assignment coverage"
     assert rule.rule_kind == "pool_low_usable_assignments"
     assert rule.min_usable_assignments == 3
-    assert rule.model == "gpt-6-sol"
+    assert rule.model == "gpt-6.1-sol"
     assert Map.get(rule, :route_class) == "proxy_stream"
 
     assert has_element?(view, "#alert-rule-row-#{rule.id}", "Low assignment coverage")
@@ -243,7 +268,7 @@ defmodule CodexPoolerWeb.Admin.AlertsLiveTest do
         "severity" => "critical",
         "state" => AlertRule.active_state(),
         "cooldown_minutes" => "60",
-        "model" => "gpt-6-sol",
+        "model" => "gpt-6.1-sol",
         "route_class" => "proxy_compact"
       }
     })
@@ -251,7 +276,7 @@ defmodule CodexPoolerWeb.Admin.AlertsLiveTest do
     updated_rule = Repo.get!(AlertRule, rule.id)
     assert updated_rule.display_name == "Updated alert rule"
     assert updated_rule.cooldown_minutes == 60
-    assert updated_rule.model == "gpt-6-sol"
+    assert updated_rule.model == "gpt-6.1-sol"
     assert Map.get(updated_rule, :route_class) == "proxy_compact"
     assert has_element?(view, "#alert-rule-row-#{rule.id}", "Updated alert rule")
     assert has_element?(view, "#alert-rule-row-#{rule.id}-route-class", "proxy_compact")
@@ -281,6 +306,190 @@ defmodule CodexPoolerWeb.Admin.AlertsLiveTest do
     refute has_element?(view, "#alert-rule-disable-#{rule.id}")
   end
 
+  @tag :stale_alert_editor
+  test "saving an open rule editor preserves a row disable and unsaved edits", %{conn: conn, scope: scope} do
+    {:ok, pool} = Pools.create_pool(scope, %{slug: "stale-rule", name: "Stale rule"})
+    rule = alert_rule_fixture(pool, created_by_user_id: scope.user.id, state: AlertRule.active_state())
+    {:ok, view, _html} = live(conn, ~p"/admin/alerts")
+
+    view |> element("#alert-rule-edit-#{rule.id}") |> render_click()
+    view |> form("#alerts-rule-form", alert_rule: %{display_name: "Unsaved rule rename"}) |> render_change()
+    view |> element("#alert-rule-disable-#{rule.id}") |> render_click()
+    disabled = Repo.get!(AlertRule, rule.id)
+    assert disabled.state == AlertRule.disabled_state()
+    assert has_element?(view, "#alert-rule-state option[selected][value='disabled']")
+
+    view |> form("#alerts-rule-form") |> render_submit()
+
+    saved = Repo.get!(AlertRule, rule.id)
+    assert saved.state == AlertRule.disabled_state()
+    assert saved.disabled_at == disabled.disabled_at
+    assert saved.display_name == "Unsaved rule rename"
+    assert has_element?(view, "#alert-rule-row-#{rule.id}-state", "Disabled")
+
+    view |> element("#alert-rule-edit-#{rule.id}") |> render_click()
+    view |> form("#alerts-rule-form", alert_rule: %{state: AlertRule.active_state()}) |> render_submit()
+    enabled = Repo.get!(AlertRule, rule.id)
+    assert enabled.state == AlertRule.active_state()
+    assert is_nil(enabled.disabled_at)
+  end
+
+  @tag :stale_alert_editor
+  test "saving an open channel editor preserves a row disable and unsaved edits", %{conn: conn, scope: scope} do
+    {:ok, channel} = Alerts.create_channel(scope, %{channel_type: "email", display_name: "Stale channel", state: AlertChannel.active_state(), email_to: "alerts@example.com"})
+    {:ok, view, _html} = live(conn, ~p"/admin/alerts?tab=channels")
+
+    view |> element("#alert-channel-edit-#{channel.id}") |> render_click()
+    view |> form("#alerts-channel-form", alert_channel: %{display_name: "Unsaved channel rename"}) |> render_change()
+    view |> element("#alert-channel-disable-#{channel.id}") |> render_click()
+    disabled = Repo.get!(AlertChannel, channel.id)
+    assert disabled.state == AlertChannel.disabled_state()
+    assert has_element?(view, "#alert-channel-state option[selected][value='disabled']")
+
+    view |> form("#alerts-channel-form") |> render_submit()
+
+    saved = Repo.get!(AlertChannel, channel.id)
+    assert saved.state == AlertChannel.disabled_state()
+    assert saved.disabled_at == disabled.disabled_at
+    assert saved.display_name == "Unsaved channel rename"
+    assert has_element?(view, "#alert-channel-row-#{channel.id}-state", "Disabled")
+
+    view |> element("#alert-channel-edit-#{channel.id}") |> render_click()
+    view |> form("#alerts-channel-form", alert_channel: %{state: AlertChannel.active_state()}) |> render_submit()
+    enabled = Repo.get!(AlertChannel, channel.id)
+    assert enabled.state == AlertChannel.active_state()
+    assert is_nil(enabled.disabled_at)
+  end
+
+  @tag :stale_alert_editor_cross_tab
+  test "a stale rule editor cannot overwrite another tab's disable or rename", %{conn: conn, scope: scope} do
+    {:ok, pool} = Pools.create_pool(scope, %{slug: "stale-rule-tabs", name: "Stale rule tabs"})
+    rule = alert_rule_fixture(pool, created_by_user_id: scope.user.id, display_name: "Original rule")
+    {:ok, stale_view, _html} = live(conn, ~p"/admin/alerts")
+    {:ok, current_view, _html} = live(conn, ~p"/admin/alerts")
+    stale_view |> element("#alert-rule-edit-#{rule.id}") |> render_click()
+    current_view |> element("#alert-rule-disable-#{rule.id}") |> render_click()
+    current_view |> element("#alert-rule-edit-#{rule.id}") |> render_click()
+    current_view |> form("#alerts-rule-form", alert_rule: %{display_name: "Current rule name"}) |> render_submit()
+    current = Repo.get!(AlertRule, rule.id)
+
+    stale_view |> form("#alerts-rule-form", alert_rule: %{display_name: "Stale rule name"}) |> render_submit()
+
+    assert Repo.get!(AlertRule, rule.id) == current
+    assert has_element?(stale_view, "#alerts-rule-form-panel", "changed since you opened")
+    assert has_element?(stale_view, "#alert-rule-display-name[value='Stale rule name']")
+    stale_view |> element("#alert-rule-edit-#{rule.id}") |> render_click()
+    assert has_element?(stale_view, "#alert-rule-display-name[value='Current rule name']")
+    assert has_element?(stale_view, "#alert-rule-state option[selected][value='disabled']")
+  end
+
+  @tag :stale_alert_editor_disable
+  test "disabling from a stale rule editor cannot refresh away another tab's revision", %{conn: conn, scope: scope} do
+    {:ok, pool} = Pools.create_pool(scope, %{slug: "stale-rule-disable", name: "Stale rule disable"})
+    rule = alert_rule_fixture(pool, created_by_user_id: scope.user.id, display_name: "Original rule")
+    {:ok, stale_view, _html} = live(conn, ~p"/admin/alerts")
+    {:ok, current_view, _html} = live(conn, ~p"/admin/alerts")
+    stale_view |> element("#alert-rule-edit-#{rule.id}") |> render_click()
+    stale_view |> form("#alerts-rule-form", alert_rule: %{display_name: "Unsaved stale rule edit"}) |> render_change()
+    current_view |> element("#alert-rule-edit-#{rule.id}") |> render_click()
+    current_view |> form("#alerts-rule-form", alert_rule: %{display_name: "Current rule name", cooldown_minutes: "60"}) |> render_submit()
+    current = Repo.get!(AlertRule, rule.id)
+    events = audit_events_for_target(rule.id)
+
+    disable_html = stale_view |> element("#alert-rule-disable-#{rule.id}") |> render_click()
+    stale_view |> form("#alerts-rule-form") |> render_submit()
+
+    assert Repo.get!(AlertRule, rule.id).display_name == "Current rule name"
+    assert Repo.get!(AlertRule, rule.id) == current
+    assert audit_events_for_target(rule.id) == events
+    assert disable_html =~ "Alert rule changed. Reopen it before disabling"
+    assert has_element?(stale_view, "#alert-rule-display-name[value='Unsaved stale rule edit']")
+    assert has_element?(stale_view, "#alerts-rule-form-panel", "changed since you opened")
+
+    stale_view |> element("#alert-rule-edit-#{rule.id}") |> render_click()
+    stale_view |> element("#alert-rule-disable-#{rule.id}") |> render_click()
+    assert Repo.get!(AlertRule, rule.id).state == AlertRule.disabled_state()
+    assert Repo.get!(AlertRule, rule.id).display_name == "Current rule name"
+  end
+
+  @tag :stale_alert_editor_disable
+  test "disabling from a stale channel editor cannot refresh away another tab's revision", %{conn: conn, scope: scope} do
+    {:ok, channel} = Alerts.create_channel(scope, %{channel_type: "email", display_name: "Original channel", state: AlertChannel.active_state(), email_to: "alerts@example.com"})
+    {:ok, stale_view, _html} = live(conn, ~p"/admin/alerts?tab=channels")
+    {:ok, current_view, _html} = live(conn, ~p"/admin/alerts?tab=channels")
+    stale_view |> element("#alert-channel-edit-#{channel.id}") |> render_click()
+    stale_view |> form("#alerts-channel-form", alert_channel: %{display_name: "Unsaved stale channel edit"}) |> render_change()
+    current_view |> element("#alert-channel-edit-#{channel.id}") |> render_click()
+    current_view |> form("#alerts-channel-form", alert_channel: %{display_name: "Current channel name", email_to: "current@example.com"}) |> render_submit()
+    current = Repo.get!(AlertChannel, channel.id)
+    events = audit_events_for_target(channel.id)
+
+    disable_html = stale_view |> element("#alert-channel-disable-#{channel.id}") |> render_click()
+    stale_view |> form("#alerts-channel-form") |> render_submit()
+
+    assert Repo.get!(AlertChannel, channel.id).display_name == "Current channel name"
+    assert Repo.get!(AlertChannel, channel.id) == current
+    assert audit_events_for_target(channel.id) == events
+    assert disable_html =~ "Alert channel changed. Reopen it before disabling"
+    assert has_element?(stale_view, "#alert-channel-display-name[value='Unsaved stale channel edit']")
+    assert has_element?(stale_view, "#alerts-channel-form-panel", "changed since you opened")
+
+    stale_view |> element("#alert-channel-edit-#{channel.id}") |> render_click()
+    stale_view |> element("#alert-channel-disable-#{channel.id}") |> render_click()
+    assert Repo.get!(AlertChannel, channel.id).state == AlertChannel.disabled_state()
+    assert Repo.get!(AlertChannel, channel.id).display_name == "Current channel name"
+  end
+
+  test "disabling another rule preserves the open rule editor", %{conn: conn, scope: scope} do
+    {:ok, pool} = Pools.create_pool(scope, %{slug: "independent-rule-editor", name: "Independent rule editor"})
+    editing = alert_rule_fixture(pool, created_by_user_id: scope.user.id)
+    other = alert_rule_fixture(pool, created_by_user_id: scope.user.id)
+    {:ok, view, _html} = live(conn, ~p"/admin/alerts")
+    view |> element("#alert-rule-edit-#{editing.id}") |> render_click()
+    view |> form("#alerts-rule-form", alert_rule: %{display_name: "Retained rule edit"}) |> render_change()
+    view |> element("#alert-rule-disable-#{other.id}") |> render_click()
+    assert has_element?(view, "#alert-rule-state option[selected][value='active']")
+    view |> form("#alerts-rule-form") |> render_submit()
+    assert Repo.get!(AlertRule, editing.id).display_name == "Retained rule edit"
+    assert Repo.get!(AlertRule, editing.id).state == AlertRule.active_state()
+    assert Repo.get!(AlertRule, other.id).state == AlertRule.disabled_state()
+  end
+
+  test "disabling another channel preserves the open channel editor", %{conn: conn, scope: scope} do
+    editing = alert_channel_fixture(created_by_user_id: scope.user.id)
+    other = alert_channel_fixture(created_by_user_id: scope.user.id)
+    {:ok, view, _html} = live(conn, ~p"/admin/alerts?tab=channels")
+    view |> element("#alert-channel-edit-#{editing.id}") |> render_click()
+    view |> form("#alerts-channel-form", alert_channel: %{display_name: "Retained channel edit"}) |> render_change()
+    view |> element("#alert-channel-disable-#{other.id}") |> render_click()
+    assert has_element?(view, "#alert-channel-state option[selected][value='active']")
+    view |> form("#alerts-channel-form") |> render_submit()
+    assert Repo.get!(AlertChannel, editing.id).display_name == "Retained channel edit"
+    assert Repo.get!(AlertChannel, editing.id).state == AlertChannel.active_state()
+    assert Repo.get!(AlertChannel, other.id).state == AlertChannel.disabled_state()
+  end
+
+  @tag :stale_alert_editor_cross_tab
+  test "a stale channel editor cannot overwrite another tab's disable or rename", %{conn: conn, scope: scope} do
+    {:ok, channel} = Alerts.create_channel(scope, %{channel_type: "email", display_name: "Original channel", state: AlertChannel.active_state(), email_to: "alerts@example.com"})
+    {:ok, stale_view, _html} = live(conn, ~p"/admin/alerts?tab=channels")
+    {:ok, current_view, _html} = live(conn, ~p"/admin/alerts?tab=channels")
+    stale_view |> element("#alert-channel-edit-#{channel.id}") |> render_click()
+    current_view |> element("#alert-channel-disable-#{channel.id}") |> render_click()
+    current_view |> element("#alert-channel-edit-#{channel.id}") |> render_click()
+    current_view |> form("#alerts-channel-form", alert_channel: %{display_name: "Current channel name"}) |> render_submit()
+    current = Repo.get!(AlertChannel, channel.id)
+
+    stale_view |> form("#alerts-channel-form", alert_channel: %{display_name: "Stale channel name"}) |> render_submit()
+
+    assert Repo.get!(AlertChannel, channel.id) == current
+    assert has_element?(stale_view, "#alerts-channel-form-panel", "changed since you opened")
+    assert has_element?(stale_view, "#alert-channel-display-name[value='Stale channel name']")
+    stale_view |> element("#alert-channel-edit-#{channel.id}") |> render_click()
+    assert has_element?(stale_view, "#alert-channel-display-name[value='Current channel name']")
+    assert has_element?(stale_view, "#alert-channel-state option[selected][value='disabled']")
+  end
+
   test "deletes an alert rule through the confirmation form", %{conn: conn, scope: scope} do
     {:ok, pool} = Pools.create_pool(scope, %{slug: "alerts-delete", name: "Alerts Delete"})
 
@@ -306,6 +515,24 @@ defmodule CodexPoolerWeb.Admin.AlertsLiveTest do
     refute Repo.get(AlertRule, rule.id)
     refute has_element?(view, "#alert-rule-row-#{rule.id}")
     refute has_element?(view, "#alert-rule-delete-dialog")
+  end
+
+  @tag :stale_alert_editor_cross_tab
+  test "a stale rule delete dialog keeps the updated rule and asks for review", %{conn: conn, scope: scope} do
+    {:ok, pool} = Pools.create_pool(scope, %{slug: "stale-rule-delete", name: "Stale rule delete"})
+    rule = alert_rule_fixture(pool, created_by_user_id: scope.user.id, display_name: "Original rule")
+    {:ok, stale_view, _html} = live(conn, ~p"/admin/alerts")
+    {:ok, current_view, _html} = live(conn, ~p"/admin/alerts")
+
+    stale_view |> element("#alert-rule-delete-#{rule.id}") |> render_click()
+    current_view |> element("#alert-rule-edit-#{rule.id}") |> render_click()
+    current_view |> form("#alerts-rule-form", alert_rule: %{display_name: "Current rule"}) |> render_submit()
+
+    stale_view |> element("#alert-rule-delete-form") |> render_submit(%{"alert_rule_delete" => %{"id" => rule.id}})
+
+    assert Repo.get!(AlertRule, rule.id).display_name == "Current rule"
+    assert has_element?(stale_view, "#alert-rule-row-#{rule.id}", "Current rule")
+    assert has_element?(stale_view, "#flash-error", "changed before it could be deleted")
   end
 
   test "assigned admin cannot create a rule for a hidden Pool and hidden Pool data is not rendered",
@@ -543,6 +770,23 @@ defmodule CodexPoolerWeb.Admin.AlertsLiveTest do
     refute has_element?(view, "#alert-channel-delete-dialog")
   end
 
+  @tag :stale_alert_editor_cross_tab
+  test "a stale channel delete dialog keeps the updated channel and asks for review", %{conn: conn, scope: scope} do
+    {:ok, channel} = Alerts.create_channel(scope, %{channel_type: "email", display_name: "Original channel", state: AlertChannel.active_state(), email_to: "alerts@example.com"})
+    {:ok, stale_view, _html} = live(conn, ~p"/admin/alerts?tab=channels")
+    {:ok, current_view, _html} = live(conn, ~p"/admin/alerts?tab=channels")
+
+    stale_view |> element("#alert-channel-delete-#{channel.id}") |> render_click()
+    current_view |> element("#alert-channel-edit-#{channel.id}") |> render_click()
+    current_view |> form("#alerts-channel-form", alert_channel: %{display_name: "Current channel"}) |> render_submit()
+
+    stale_view |> element("#alert-channel-delete-form") |> render_submit(%{"alert_channel_delete" => %{"id" => channel.id}})
+
+    assert Repo.get!(AlertChannel, channel.id).display_name == "Current channel"
+    assert has_element?(stale_view, "#alert-channel-row-#{channel.id}", "Current channel")
+    assert has_element?(stale_view, "#flash-error", "changed before it could be deleted")
+  end
+
   test "incidents workspace renders filtered owner incident metadata without raw evidence", %{
     conn: conn,
     scope: scope
@@ -638,7 +882,7 @@ defmodule CodexPoolerWeb.Admin.AlertsLiveTest do
            )
 
     assert has_element?(view, "#alert-incident-#{incident.id}")
-    assert has_element?(view, "#alert-incident-card-#{incident.id}")
+    refute has_element?(view, "#alert-incident-card-#{incident.id}")
 
     assert has_element?(
              view,
@@ -709,8 +953,6 @@ defmodule CodexPoolerWeb.Admin.AlertsLiveTest do
 
     assert has_element?(view, "#alert-incident-acknowledge-#{incident.id}", "Acknowledge")
     assert has_element?(view, "#alert-incident-resolve-#{incident.id}", "Resolve")
-    assert has_element?(view, "#alert-incident-card-acknowledge-#{incident.id}", "Acknowledge")
-    assert has_element?(view, "#alert-incident-card-resolve-#{incident.id}", "Resolve")
     refute html =~ raw_dedupe_key
     refute html =~ raw_prompt
 
@@ -723,7 +965,6 @@ defmodule CodexPoolerWeb.Admin.AlertsLiveTest do
     assert acknowledged.acknowledged_at
     assert has_element?(view, "#alert-incident-row-#{incident.id}-state", "Acknowledged")
     refute has_element?(view, "#alert-incident-acknowledge-#{incident.id}")
-    refute has_element?(view, "#alert-incident-card-acknowledge-#{incident.id}")
     assert has_element?(view, "#alert-incident-resolve-#{incident.id}", "Resolve")
 
     assert audit_event("alert_incident.acknowledge", incident.id).actor_user_id == scope.user.id
@@ -743,14 +984,7 @@ defmodule CodexPoolerWeb.Admin.AlertsLiveTest do
              "No pending actions"
            )
 
-    assert has_element?(
-             view,
-             "#alert-incident-card-#{incident.id}-actions-resolved",
-             "No pending actions"
-           )
-
     refute has_element?(view, "#alert-incident-resolve-#{incident.id}")
-    refute has_element?(view, "#alert-incident-card-resolve-#{incident.id}")
 
     resolve_audit = audit_event("alert_incident.resolve", incident.id)
     assert resolve_audit.actor_user_id == scope.user.id
@@ -762,7 +996,7 @@ defmodule CodexPoolerWeb.Admin.AlertsLiveTest do
     refute audit_payload =~ raw_prompt
   end
 
-  test "incident delivery attempts render safe details on desktop and mobile surfaces", %{
+  test "incident delivery attempts render safe details on one ledger table", %{
     conn: conn,
     scope: scope
   } do
@@ -870,7 +1104,7 @@ defmodule CodexPoolerWeb.Admin.AlertsLiveTest do
              "latest failed"
            )
 
-    for prefix <- ["alert-incident-row", "alert-incident-card"] do
+    for prefix <- ["alert-incident-row"] do
       assert has_element?(
                view,
                "##{prefix}-#{incident.id}-delivery-attempt-#{failed_attempt.id}",

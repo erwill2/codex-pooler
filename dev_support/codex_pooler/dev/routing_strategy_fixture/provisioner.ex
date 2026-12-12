@@ -17,8 +17,8 @@ defmodule CodexPooler.Dev.RoutingStrategyFixture.Provisioner do
   # more assignments: truncation is the only situation where the strategies
   # differ in the selected assignment rather than only in the ordered tail.
   @bridge_ring_size 3
-  @exposed_model_id "gpt-5.5-routing"
-  @upstream_model_id "provider-gpt-5.5-routing"
+  @exposed_model_id "gpt-6.2-sol-routing"
+  @upstream_model_id "provider-gpt-6.2-sol-routing"
 
   # Differentiation keys. The quota ladder ascends with the assignment index
   # while the success ladder ages with it, so `quota_first` ranks 1..N and
@@ -132,13 +132,6 @@ defmodule CodexPooler.Dev.RoutingStrategyFixture.Provisioner do
       |> RoutingSettings.changeset(%{
         routing_strategy: routing_strategy,
         bridge_ring_size: @bridge_ring_size,
-        # Stickiness and locality are deliberate: sticky HTTP sessions would
-        # reorder every plan before the strategy could be observed, and the
-        # prompt-cache toggle has to stay on so the lane can prove the inert
-        # case as well as the differentiated one.
-        sticky_websocket_sessions: true,
-        sticky_http_sessions: false,
-        prompt_cache_affinity_enabled: true,
         v1_compatibility_enabled: true,
         allow_image_generation: true,
         metadata: settings.metadata || %{},

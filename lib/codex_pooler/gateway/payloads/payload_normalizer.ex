@@ -4,6 +4,7 @@ defmodule CodexPooler.Gateway.Payloads.PayloadNormalizer do
   alias CodexPooler.Access.APIKeys.ReasoningEffortPolicy.Decision
   alias CodexPooler.Catalog.Model
   alias CodexPooler.Gateway.OpenAICompatibility.Error
+  alias CodexPooler.Gateway.OperationalSettings
   alias CodexPooler.Gateway.Payloads.CompactionTrigger
   alias CodexPooler.Gateway.Payloads.ContinuityPayload
   alias CodexPooler.Gateway.Payloads.DebugPayloadSummary
@@ -13,6 +14,22 @@ defmodule CodexPooler.Gateway.Payloads.PayloadNormalizer do
   alias CodexPooler.Gateway.Payloads.ToolResultShape
   alias CodexPooler.Gateway.Payloads.ToolSchemaLowering
   alias CodexPooler.Gateway.Routing.ModelMetadata
+
+  defmodule PreparedJSON do
+    @moduledoc false
+    @derive {Inspect, only: []}
+    @enforce_keys [:encoded, :upstream_previous_response_id?, :reasoning_effort_snapshot, :prompt_cache_controls_downgraded, :upstream_input_index_map, :compaction_projection]
+    defstruct @enforce_keys
+
+    @type t :: %__MODULE__{
+            encoded: binary(),
+            upstream_previous_response_id?: boolean(),
+            reasoning_effort_snapshot: map(),
+            prompt_cache_controls_downgraded: boolean(),
+            upstream_input_index_map: RequestOptions.RuntimeContext.upstream_input_index_map(),
+            compaction_projection: CompactionProjectionContext.safe_projection() | nil
+          }
+  end
 
   @backend_turn_state_client_metadata_key "x-codex-turn-state"
   @backend_turn_state_param "client_metadata.x-codex-turn-state"
@@ -24,6 +41,7 @@ defmodule CodexPooler.Gateway.Payloads.PayloadNormalizer do
     "/backend-api/codex/responses/compact"
   ]
   @prompt_cache_breakpoint_types ~w(input_text input_image input_file)
+  @prompt_cache_opaque_schema_keys ~w(output_schema parameters schema)
   @schema_definition_keys ~w(properties $defs definitions)
   @schema_list_keys ~w(anyOf oneOf allOf)
 
@@ -272,7 +290,27 @@ defmodule CodexPooler.Gateway.Payloads.PayloadNormalizer do
 
   defp named_function_choice?(_choice), do: false
 
-  defp json_payload(payload, model, endpoint, %RequestOptions{} = request_options, opts) do
+  defp json_payload(payload, model, endpoint, request_options, opts) do
+    with {:ok, prepared, debug_input, upstream_payload} <- normalize_json_payload(payload, model, endpoint, request_options, opts) do
+      debug_payload = maybe_record_gateway_debug_payload(endpoint, debug_input, upstream_payload, request_options)
+      {:ok, prepared.encoded, apply_prepared_json_options(prepared, request_options, debug_payload)}
+    end
+  end
+
+  @doc false
+  @spec prepare_json_payload(map(), Model.t(), String.t(), RequestOptions.t(), [prepare_option()]) ::
+          {:ok, PreparedJSON.t()} | {:error, CodexPooler.JSON.encode_error() | Error.reason()}
+  def prepare_json_payload(payload, model, endpoint, %RequestOptions{} = request_options, opts) do
+    with {:ok, prepared, _debug_input, _upstream_payload} <- normalize_json_payload(payload, model, endpoint, request_options, opts) do
+      {:ok, prepared}
+    end
+  end
+
+  # The ordinary path already owns these maps. Only the encoded result and
+  # derived metadata escape into a candidate cache; decoded variants do not.
+  @spec normalize_json_payload(map(), Model.t(), String.t(), RequestOptions.t(), [prepare_option()]) ::
+          {:ok, PreparedJSON.t(), map(), map()} | {:error, CodexPooler.JSON.encode_error() | Error.reason()}
+  defp normalize_json_payload(payload, model, endpoint, request_options, opts) do
     payload =
       payload
       |> Map.new(fn {key, value} -> {to_string(key), value} end)
@@ -312,9 +350,6 @@ defmodule CodexPooler.Gateway.Payloads.PayloadNormalizer do
     upstream_payload =
       finalize_compact_transport_envelope(upstream_payload, endpoint, request_options)
 
-    debug_payload =
-      maybe_record_gateway_debug_payload(endpoint, payload, upstream_payload, request_options)
-
     reasoning_effort_snapshot =
       reasoning_effort_snapshot(
         requested_effort,
@@ -326,7 +361,6 @@ defmodule CodexPooler.Gateway.Payloads.PayloadNormalizer do
     request_options =
       request_options
       |> put_upstream_previous_response_id(upstream_payload)
-      |> put_gateway_debug_payload(debug_payload)
       |> put_reasoning_effort_snapshot(reasoning_effort_snapshot)
       |> RequestOptions.put_runtime_context(
         prompt_cache_controls_downgraded: prompt_cache_controls_downgraded,
@@ -338,7 +372,57 @@ defmodule CodexPooler.Gateway.Payloads.PayloadNormalizer do
       {_compaction_projection, request_options} =
         CompactionProjectionContext.finalize(request_options, upstream_payload)
 
-      {:ok, encoded, request_options}
+      {:ok,
+       %PreparedJSON{
+         encoded: encoded,
+         upstream_previous_response_id?: request_options.continuity.upstream_previous_response_id?,
+         reasoning_effort_snapshot: reasoning_effort_snapshot,
+         prompt_cache_controls_downgraded: prompt_cache_controls_downgraded,
+         upstream_input_index_map: request_options.runtime.upstream_input_index_map,
+         compaction_projection: request_options.payload_context.compaction_projection
+       }, payload, upstream_payload}
+    end
+  end
+
+  @doc false
+  @spec apply_prepared_json(PreparedJSON.t(), map(), Model.t(), String.t(), RequestOptions.t()) :: RequestOptions.t()
+  def apply_prepared_json(%PreparedJSON{} = prepared, payload, model, endpoint, %RequestOptions{} = request_options) do
+    debug_payload =
+      if OperationalSettings.current().gateway_debug? do
+        debug_input =
+          payload
+          |> Map.new(fn {key, value} -> {to_string(key), value} end)
+          |> normalize_reasoning_aliases()
+          |> Map.put("model", upstream_model_id(model, endpoint, request_options))
+          |> apply_enforced_payload_policy(request_options)
+          |> canonicalize_backend_fast_service_tier()
+          |> omit_upstream_auto_default_service_tier()
+          |> normalize_client_reasoning_effort()
+
+        maybe_record_gateway_debug_payload(endpoint, debug_input, CodexPooler.JSON.decode!(prepared.encoded), request_options)
+      end
+
+    apply_prepared_json_options(prepared, request_options, debug_payload)
+  end
+
+  defp apply_prepared_json_options(prepared, request_options, debug_payload) do
+    request_options =
+      request_options
+      |> RequestOptions.put_continuity(upstream_previous_response_id?: prepared.upstream_previous_response_id?)
+      |> put_gateway_debug_payload(debug_payload)
+      |> put_reasoning_effort_snapshot(prepared.reasoning_effort_snapshot)
+      |> RequestOptions.put_runtime_context(
+        prompt_cache_controls_downgraded: prepared.prompt_cache_controls_downgraded,
+        upstream_input_index_map: prepared.upstream_input_index_map
+      )
+
+    if prepared.compaction_projection do
+      RequestOptions.put_payload_context(request_options,
+        compaction_projection_context: nil,
+        compaction_projection: prepared.compaction_projection
+      )
+    else
+      request_options
     end
   end
 
@@ -445,19 +529,36 @@ defmodule CodexPooler.Gateway.Payloads.PayloadNormalizer do
   end
 
   defp remove_supported_prompt_cache_breakpoints(%{} = value) do
-    remove_here? =
-      Map.get(value, "type") in @prompt_cache_breakpoint_types and
-        Map.has_key?(value, "prompt_cache_breakpoint")
-
-    value = if remove_here?, do: Map.delete(value, "prompt_cache_breakpoint"), else: value
+    {value, remove_here?} = remove_own_prompt_cache_breakpoint(value)
+    tool_result? = ToolResultShape.tool_result?(value)
 
     Enum.reduce(value, {%{}, remove_here?}, fn {key, nested}, {result, removed?} ->
-      {nested, nested_removed?} = remove_supported_prompt_cache_breakpoints(nested)
+      {nested, nested_removed?} = remove_nested_prompt_cache_breakpoints(key, nested, tool_result?)
       {Map.put(result, key, nested), removed? or nested_removed?}
     end)
   end
 
   defp remove_supported_prompt_cache_breakpoints(value), do: {value, false}
+
+  defp remove_own_prompt_cache_breakpoint(%{"type" => type, "prompt_cache_breakpoint" => _breakpoint} = value)
+       when type in @prompt_cache_breakpoint_types,
+       do: {Map.delete(value, "prompt_cache_breakpoint"), true}
+
+  defp remove_own_prompt_cache_breakpoint(value), do: {value, false}
+
+  # A tool result is the caller's data and a schema is opaque JSON: only the direct typed content
+  # parts of an output list are protocol content, everything else below them is left as received.
+  defp remove_nested_prompt_cache_breakpoints(key, nested, _tool_result?) when key in @prompt_cache_opaque_schema_keys, do: {nested, false}
+
+  defp remove_nested_prompt_cache_breakpoints("output", parts, true) when is_list(parts) do
+    Enum.map_reduce(parts, false, fn part, removed? ->
+      {part, part_removed?} = if is_map(part), do: remove_own_prompt_cache_breakpoint(part), else: {part, false}
+      {part, removed? or part_removed?}
+    end)
+  end
+
+  defp remove_nested_prompt_cache_breakpoints(key, nested, true) when key in ["output", "result"], do: {nested, false}
+  defp remove_nested_prompt_cache_breakpoints(_key, nested, _tool_result?), do: remove_supported_prompt_cache_breakpoints(nested)
 
   defp transcription_array_fields(
          payload,
@@ -681,6 +782,7 @@ defmodule CodexPooler.Gateway.Payloads.PayloadNormalizer do
       input = if is_list(input), do: input, else: []
 
       payload
+      |> Map.drop(["tools", "instructions"])
       |> Map.put("input", Enum.map(input, &strip_responses_lite_image_details/1))
     else
       payload
@@ -691,9 +793,7 @@ defmodule CodexPooler.Gateway.Payloads.PayloadNormalizer do
          payload,
          %RequestOptions{} = request_options
        ) do
-    if RequestOptions.use_responses_lite?(request_options) and
-         (not compaction_trigger_bridge?(request_options) or
-            request_options.payload_context.compaction_input_mode == :full_history) do
+    if RequestOptions.use_responses_lite?(request_options) do
       {tools_present?, tools, payload} = pop_responses_lite_tools(payload)
       {instructions, payload} = Map.pop(payload, "instructions")
       input = Map.get(payload, "input", [])
@@ -706,12 +806,6 @@ defmodule CodexPooler.Gateway.Payloads.PayloadNormalizer do
     end
   end
 
-  defp compaction_trigger_bridge?(%RequestOptions{
-         payload_context: %{compaction_trigger_bridge?: true}
-       }),
-       do: true
-
-  defp compaction_trigger_bridge?(_request_options), do: false
   # The Lite prefix (tool manifest, then the instructions message) opens the
   # provider-held context. A request anchored on `previous_response_id`
   # continues that context, so the provider already holds the prefix the

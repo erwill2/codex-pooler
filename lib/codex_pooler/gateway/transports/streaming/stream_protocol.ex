@@ -17,6 +17,7 @@ defmodule CodexPooler.Gateway.Transports.Streaming.StreamProtocol do
           required(:event_type) => String.t() | nil,
           required(:data_type) => String.t() | nil,
           optional(:diagnostic_upstream_code) => String.t(),
+          optional(:request_local_terminal?) => true,
           optional(:tool_completion_reason) => :incomplete_tool_item | :invalid_tool_correlation | :tool_tracking_overflow,
           optional(:withheld_body) => String.t()
         }
@@ -32,9 +33,11 @@ defmodule CodexPooler.Gateway.Transports.Streaming.StreamProtocol do
   @type sse_block_state :: SSEParser.block_state()
   @type websocket_frame_headers :: %{optional(String.t()) => String.t()}
 
+  @spec public_openai_responses_stream_state() :: public_openai_responses_stream_state()
   @spec public_openai_responses_stream_state(map()) :: public_openai_responses_stream_state()
-  def public_openai_responses_stream_state(custom_tool_namespaces \\ %{}) do
-    PublicResponses.new_state(custom_tool_namespaces)
+  @spec public_openai_responses_stream_state(map(), PublicResponses.sse_source()) :: public_openai_responses_stream_state()
+  def public_openai_responses_stream_state(tool_namespaces \\ %{}, source \\ :http) do
+    PublicResponses.new_state(tool_namespaces, source)
   end
 
   @spec public_openai_responses_websocket_state() :: public_openai_responses_websocket_state()

@@ -14,7 +14,7 @@ interface Props {
 // The page title names what the product is for search; link previews use the headline.
 const {
   title = "Codex Pooler: self-hosted gateway for your Codex accounts",
-  shareTitle = "Codex Pooler — your Codex accounts, pooled your way",
+  shareTitle = "Codex Pooler — Codex, but pooled your way",
   description = "Self-hosted gateway for OpenAI Codex: Pools for teams and agents, a key with limits for every tool, and your Codex plan in OpenAI API tools.",
 } = Astro.props;
 
@@ -27,7 +27,7 @@ const organization = `${SITE_URL}/#organization`;
 const structuredData = {
   "@context": "https://schema.org",
   "@graph": [
-    { "@type": "Organization", "@id": organization, name: "iCoreTech", url: "https://github.com/icoretech", sameAs: ["https://github.com/icoretech", X_URL] },
+    { "@type": "Organization", "@id": organization, name: "iCoreTech", legalName: "iCoreTech, Inc.", url: "https://icorete.ch/", sameAs: ["https://github.com/icoretech", X_URL] },
     { "@type": "WebSite", "@id": `${SITE_URL}/#website`, url: `${SITE_URL}/`, name: "Codex Pooler", inLanguage: "en", publisher: { "@id": organization } },
     {
       "@type": "SoftwareApplication",
@@ -92,7 +92,6 @@ const structuredData = {
     <meta name="twitter:image:alt" content={ogImageAlt} />
 
     <script is:inline type="application/ld+json" set:html={JSON.stringify(structuredData)} />
-    <script is:inline>document.documentElement.classList.add("js");</script>
     <!-- Same privacy-friendly analytics as the docs. -->
     <script is:inline async src="https://analytics.icorete.ch/js/pa-5Klr1c-TW2X9D5KwXBBis.js"></script>
     <script is:inline>window.plausible=window.plausible||function(){(plausible.q=plausible.q||[]).push(arguments)},plausible.init=plausible.init||function(i){plausible.o=i||{}};plausible.init();</script>

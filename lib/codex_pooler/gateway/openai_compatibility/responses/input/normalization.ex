@@ -9,11 +9,11 @@ defmodule CodexPooler.Gateway.OpenAICompatibility.Responses.Input.Normalization 
   alias CodexPooler.Gateway.Payloads.ToolResultShape
 
   @metadata_passthrough_key "internal_chat_message_metadata_passthrough"
-  @reserved_passthrough_metadata_key "executed_tool_calls"
   @known_input_item_types ~w(
     additional_tools
     agent_message
     web_search_call
+    image_generation_call
     configuration_update
     message
     reasoning
@@ -33,13 +33,10 @@ defmodule CodexPooler.Gateway.OpenAICompatibility.Responses.Input.Normalization 
     shell_call_output
     local_shell_call
     local_shell_call_output
-    web_search_call
-    image_generation_call
     tool_search_call
     tool_search_output
     apply_patch_call
     apply_patch_call_output
-    agent_message
   )
   @replay_status_values ~w(completed incomplete in_progress searching)
 
@@ -202,16 +199,18 @@ defmodule CodexPooler.Gateway.OpenAICompatibility.Responses.Input.Normalization 
   # `<type>_<output_index>` (or `<type>` without an index; see
   # `PublicResponses.fallback_output_item_id/2`). Replayed into a `store:
   # false` turn, the Codex backend rejects that id for a message, a
-  # compaction or a web search call (400 `invalid_value` on `input[i].id`;
-  # a web search call wants an id that begins with `ws`) and accepts the item
-  # without one; provider ids are a short prefix plus an opaque suffix
-  # (`msg_`, `rs_`, `cmp_`, `fc_`, `ws_`) and never the item type itself. The input
+  # compaction, a web search call or an image generation call (400
+  # `invalid_value` on `input[i].id`; a web search call wants an id that
+  # begins with `ws`, an image generation call one that begins with `ig`) and
+  # accepts the item without one; provider ids are a short prefix plus an
+  # opaque suffix (`msg_`, `rs_`, `cmp_`, `fc_`, `ws_`, `ig_`) and never the
+  # item type itself. The input
   # adapter therefore drops exactly the item's own fallback id before
   # normalization, so the upstream receives the item as it produced it
   # (findings#254). A reasoning item keeps its id unless it carries encrypted
   # content, the only form that stays valid without one.
   defp drop_public_fallback_item_id(%{"type" => type, "id" => id} = item)
-       when type in ["message", "compaction", "web_search_call"] and is_binary(id) do
+       when type in ["message", "compaction", "web_search_call", "image_generation_call"] and is_binary(id) do
     if public_fallback_item_id?(type, id), do: Map.delete(item, "id"), else: item
   end
 
@@ -242,9 +241,7 @@ defmodule CodexPooler.Gateway.OpenAICompatibility.Responses.Input.Normalization 
 
   defp normalize_valid_input_items(input) do
     Enum.reduce_while(input, {:ok, []}, fn item, {:ok, acc} ->
-      item = item |> sanitize_reserved_metadata() |> drop_public_fallback_item_id()
-
-      case normalize_input_item(item) do
+      case item |> drop_public_fallback_item_id() |> normalize_input_item() do
         {:ok, items} when is_list(items) -> {:cont, {:ok, Enum.reverse(items) ++ acc}}
         {:ok, item} -> {:cont, {:ok, [item | acc]}}
         {:error, reason} -> {:halt, {:error, reason}}
@@ -255,38 +252,6 @@ defmodule CodexPooler.Gateway.OpenAICompatibility.Responses.Input.Normalization 
       {:error, reason} -> {:error, reason}
     end
   end
-
-  defp sanitize_reserved_metadata(item) when is_map(item) do
-    item
-    |> sanitize_item_passthrough()
-    |> sanitize_nested_tool_calls()
-  end
-
-  defp sanitize_reserved_metadata(item), do: item
-
-  defp sanitize_item_passthrough(%{@metadata_passthrough_key => metadata} = item)
-       when is_map(metadata) do
-    if Map.has_key?(metadata, @reserved_passthrough_metadata_key) do
-      sanitized = Map.delete(metadata, @reserved_passthrough_metadata_key)
-
-      if map_size(sanitized) == 0 do
-        Map.delete(item, @metadata_passthrough_key)
-      else
-        Map.put(item, @metadata_passthrough_key, sanitized)
-      end
-    else
-      item
-    end
-  end
-
-  defp sanitize_item_passthrough(item), do: item
-
-  defp sanitize_nested_tool_calls(%{"tool_calls" => tool_calls} = item)
-       when is_list(tool_calls) do
-    Map.put(item, "tool_calls", Enum.map(tool_calls, &sanitize_reserved_metadata/1))
-  end
-
-  defp sanitize_nested_tool_calls(item), do: item
 
   # The provider validates `detail` on every input image, in a message and in
   # a tool output alike, and refuses a value outside its enum with 400
@@ -410,6 +375,9 @@ defmodule CodexPooler.Gateway.OpenAICompatibility.Responses.Input.Normalization 
   # A replayed hosted web search; `Input.WebSearchCall` owns its exact shape.
   defp normalize_input_item(%{"type" => "web_search_call"} = item), do: {:ok, item}
 
+  # A replayed hosted image generation; `Input.ImageGenerationCall` owns its exact shape.
+  defp normalize_input_item(%{"type" => "image_generation_call"} = item), do: {:ok, item}
+
   # A replayed tool search call or output (findings#313); `Input.ToolSearch` owns their exact shape.
   defp normalize_input_item(%{"type" => type} = item) when type in ["tool_search_call", "tool_search_output"], do: {:ok, item}
 
@@ -418,12 +386,10 @@ defmodule CodexPooler.Gateway.OpenAICompatibility.Responses.Input.Normalization 
 
   defp normalize_input_item(%{"role" => "assistant", "tool_calls" => tool_calls} = item)
        when is_list(tool_calls) do
-    with {:ok, parent_metadata_passthrough} <- optional_metadata_passthrough(item) do
-      normalize_assistant_tool_calls(
-        tool_calls,
-        Map.get(item, "metadata"),
-        parent_metadata_passthrough
-      )
+    with {:ok, parent_metadata_passthrough} <- optional_metadata_passthrough(item),
+         {:ok, tool_calls} <- normalize_assistant_tool_calls(tool_calls, Map.get(item, "metadata"), parent_metadata_passthrough),
+         {:ok, messages} <- normalize_assistant_tool_message(item) do
+      {:ok, messages ++ tool_calls}
     end
   end
 
@@ -483,25 +449,16 @@ defmodule CodexPooler.Gateway.OpenAICompatibility.Responses.Input.Normalization 
   defp normalize_input_item(%{"type" => "shell_call_output"} = item), do: {:ok, item}
   defp normalize_input_item(%{"type" => "local_shell_call"} = item), do: {:ok, item}
   defp normalize_input_item(%{"type" => "local_shell_call_output"} = item), do: {:ok, item}
-  defp normalize_input_item(%{"type" => "web_search_call"} = item), do: {:ok, item}
-  defp normalize_input_item(%{"type" => "image_generation_call"} = item), do: {:ok, item}
-  defp normalize_input_item(%{"type" => "tool_search_call"} = item), do: {:ok, item}
-  defp normalize_input_item(%{"type" => "tool_search_output"} = item), do: {:ok, item}
   defp normalize_input_item(%{"type" => "apply_patch_call"} = item), do: {:ok, item}
   defp normalize_input_item(%{"type" => "apply_patch_call_output"} = item), do: {:ok, item}
-  defp normalize_input_item(%{"type" => "agent_message"} = item), do: {:ok, item}
 
-  defp normalize_input_item(%{"type" => "function_call", "status" => status} = item)
-       when status in @replay_status_values,
+  defp normalize_input_item(%{"type" => type, "status" => "incomplete"} = item)
+       when type in ["function_call", "custom_tool_call"],
        do: {:ok, Map.delete(item, "status")}
 
-  defp normalize_input_item(%{"type" => "function_call"} = item), do: {:ok, item}
-
-  defp normalize_input_item(%{"type" => "custom_tool_call", "status" => status} = item)
-       when status in ["completed", "incomplete", "in_progress"],
-       do: {:ok, Map.delete(item, "status")}
-
-  defp normalize_input_item(%{"type" => "custom_tool_call"} = item), do: {:ok, item}
+  defp normalize_input_item(%{"type" => type} = item)
+       when type in ["function_call", "custom_tool_call"],
+       do: {:ok, item}
 
   defp normalize_input_item(%{"type" => "custom_tool_call_output"} = item), do: {:ok, item}
 
@@ -570,6 +527,17 @@ defmodule CodexPooler.Gateway.OpenAICompatibility.Responses.Input.Normalization 
       {:error, Error.invalid_request("input item shape is not translatable", "input")}
     end
   end
+
+  defp normalize_input_item(_item),
+    do: {:error, Error.invalid_request("input item shape is not translatable", "input")}
+
+  defp normalize_assistant_tool_message(%{"content" => content} = item) when content not in [nil, "", []] do
+    with {:ok, message} <- normalize_input_item(Map.delete(item, "tool_calls")) do
+      {:ok, [message]}
+    end
+  end
+
+  defp normalize_assistant_tool_message(_item), do: {:ok, []}
 
   defp normalize_assistant_tool_calls(tool_calls, parent_metadata, parent_metadata_passthrough) do
     tool_calls
@@ -740,10 +708,8 @@ defmodule CodexPooler.Gateway.OpenAICompatibility.Responses.Input.Normalization 
   defp tool_output(%{"content" => %{"output" => output}}) when is_binary(output),
     do: {:ok, output}
 
-  defp tool_output(%{"content" => _content}),
+  defp tool_output(_item),
     do: {:error, Error.invalid_request("input item shape is not translatable", "input")}
-
-  defp tool_output(_item), do: {:ok, ""}
 
   defp normalize_tool_output_part(part) when is_binary(part) do
     {:ok, %{"type" => "input_text", "text" => part}}

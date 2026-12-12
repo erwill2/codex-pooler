@@ -231,20 +231,26 @@ defmodule CodexPooler.Access.InviteTest do
     assert row.status == "active"
   end
 
-  test "list_invites treats email search wildcards literally" do
+  test "exact recipient filter is normalized and does not match a containing address" do
     pool = pool_fixture()
     scope = fixture_owner_scope()
+    {:ok, %{invite: exact}} = Access.create_invite(scope, pool, %{invited_email: "recipient@example.com", locale: "zh-CN"})
+    {:ok, _other} = Access.create_invite(scope, pool, %{invited_email: "prefix-recipient@example.com", locale: "en"})
 
-    assert {:ok, %{invite: invite}} =
-             Access.create_invite(scope, pool, %{invited_email: "literal_tag@example.com"})
+    assert {:ok, %{items: [row], total: 1}} = Access.list_invites(scope, limit: 1, filters: [pool_id: pool.id, invited_email: " Recipient@Example.COM "])
+    assert row.id == exact.id
+    assert row.locale == "zh-CN"
+  end
 
-    assert {:ok, %{items: [row], total: 1}} =
-             Access.list_invites(scope, filters: [email: "literal_tag"])
+  test "email search matches LIKE metacharacters literally" do
+    pool = pool_fixture()
+    scope = fixture_owner_scope()
+    {:ok, %{invite: underscored}} = Access.create_invite(scope, pool, %{invited_email: "like_literal@example.com"})
+    {:ok, _dashed} = Access.create_invite(scope, pool, %{invited_email: "like-literal@example.com"})
 
-    assert row.id == invite.id
-
-    assert {:ok, %{items: [], total: 0}} =
-             Access.list_invites(scope, filters: [email: "literal%tag"])
+    assert {:ok, %{items: [row], total: 1}} = Access.list_invites(scope, filters: [pool_id: pool.id, email: " Like_Literal "])
+    assert row.id == underscored.id
+    assert {:ok, %{items: [], total: 0}} = Access.list_invites(scope, filters: [pool_id: pool.id, email: "%"])
   end
 
   test "list_invites rejects invalid scope while visible invite listing falls back to an empty page" do

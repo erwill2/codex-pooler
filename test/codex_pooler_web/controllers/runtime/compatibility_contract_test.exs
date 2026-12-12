@@ -27,6 +27,7 @@ defmodule CodexPoolerWeb.Runtime.CompatibilityContractTest do
   alias CodexPooler.Gateway.Websocket, as: GatewayWebsocket
   alias CodexPooler.Gateway.Websocket.Adapter, as: WebsocketAdapter
   alias CodexPooler.Gateway.Websocket.DeliveryReceipt
+  alias CodexPooler.Pools.{Routing, RoutingStrategy}
   alias CodexPooler.Quotas
   alias CodexPooler.Repo
   alias CodexPooler.Upstreams
@@ -1202,12 +1203,15 @@ defmodule CodexPoolerWeb.Runtime.CompatibilityContractTest do
 
       assert feature.contract =~ "accept prompt_cache_options"
       assert feature.contract =~ "account-backed egress omits both explicit controls"
-      assert feature.contract =~ "Pool affinity remains exclusively keyed by prompt_cache_key"
+      assert feature.contract =~ "Pool prompt-cache locality is keyed only by prompt_cache_key under bridge_ring"
 
       assert fixture.upstream_prompt_cache_controls == %{
                request_options_field: "prompt_cache_options",
                content_breakpoint_field: "prompt_cache_breakpoint",
                breakpoint_mode: "explicit",
+               request_ttls: ["30m", "12h"],
+               breakpoint_ttls: ["30m", "12h"],
+               omitted_breakpoint_ttl: "request_default",
                routing_input: false,
                accepted_public_surfaces: ["/v1/responses", "/v1/chat/completions"],
                account_backed_upstream_payload: %{
@@ -1218,6 +1222,31 @@ defmodule CodexPoolerWeb.Runtime.CompatibilityContractTest do
              }
 
       assert fixture.prompt_cache_routing.typed_input == "prompt_cache_key"
+    end
+
+    test "documents automatic profile policy separately from provider caching" do
+      routing = CompatibilityMatrix.fixture!(:responses_chat).prompt_cache_routing
+
+      assert routing.policy == "routing_profile"
+      assert routing.default_profile == Routing.routing_settings_with_defaults(Ecto.UUID.generate()).routing_strategy
+      assert Enum.map(routing.profiles, & &1.id) == RoutingStrategy.ids()
+
+      for profile <- routing.profiles do
+        assert profile.locality_enabled == RoutingStrategy.prompt_cache_locality?(profile.id)
+        assert profile.provider_caching == "available"
+      end
+
+      assert routing.automatic_affinity == ["codex_session", "idempotency_key", "request_identity"]
+      assert routing.locality_key_max_bytes == 256
+      assert routing.provider_session_key_max_bytes == 512
+
+      assert routing.alternative_profile_diagnostic == %{
+               status: "disabled",
+               unhonored_reason: "routing_strategy_policy"
+             }
+
+      refute Map.has_key?(routing, :setting)
+      refute Map.has_key?(routing, :default_enabled)
     end
 
     test "documents OpenAI reasoning context literal support" do
@@ -2166,6 +2195,15 @@ defmodule CodexPoolerWeb.Runtime.CompatibilityContractTest do
                      persistence: "hashed_alias_only"
                    },
                    native_frames: ["response.output_item.done", "response.completed"],
+                   pending_control: %{
+                     event: %{"type" => "codex.compaction.pending"},
+                     interval_ms: 15_000,
+                     applicability: "native_collected_websocket_full_and_lite",
+                     authority: "fresh_live_receive_loop_challenge_through_current_owner",
+                     meaning: "admitted_compaction_awaiting_result",
+                     extends_upstream_deadline: false,
+                     response_output_or_receipt: false
+                   },
                    collected_result: %{
                      source: "collect_delivery_accumulator_not_diagnostic_retention",
                      max_bytes: 8_388_608,
@@ -2617,7 +2655,7 @@ defmodule CodexPoolerWeb.Runtime.CompatibilityContractTest do
                "every frame authored through the shared websocket error envelope classifies its error type from the same enumerated code vocabulary the HTTP relay uses instead of a catch-all default, so owner-lifecycle and overload codes carry error type server_error while a replaced or stale downstream carries invalid_request_error, and a code outside that vocabulary follows its status class alone, carrying rate_limit_error at 429 and server_error at any 5xx whatever the reason declares about its own retryability, defaulting independently to status 500 when its reason has no status and to wire code websocket_request_failed with error type server_error when its reason has no code and message"
 
       assert feature.contract =~
-               "a native backend websocket response.create turn uses the upstream websocket whether its stream flag is true or omitted and never falls back to the HTTP Responses endpoint"
+               "a native backend websocket response.create turn uses the upstream websocket whether its stream flag is true or omitted and never internally replays it on the HTTP Responses endpoint"
 
       assert feature.contract =~
                "an explicit stream false is rejected before admission, accounting, or upstream work with status 400 wire code invalid_request and param stream"

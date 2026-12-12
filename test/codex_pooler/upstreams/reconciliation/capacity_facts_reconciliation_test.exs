@@ -43,6 +43,144 @@ defmodule CodexPooler.Upstreams.Reconciliation.CapacityFactsReconciliationTest d
     end
   end
 
+  test "a pinned credit receipt expires at its provider reset and cannot be replayed as generic window metadata" do
+    now = DateTime.utc_now() |> DateTime.truncate(:second)
+    previous_at = DateTime.add(now, -60)
+    provider_reset = DateTime.add(now, 30)
+    canonical_reset = DateTime.add(provider_reset, 361)
+    payload = put_in(credit_payload(), ["credits", "balance"], 25)
+    previous = put_in(payload, ["rate_limit", "primary_window"], team_window(previous_at, 604_800, {100, canonical_reset}))
+    current = put_in(payload, ["rate_limit", "primary_window"], team_window(now, 604_800, {100, provider_reset}))
+    {fake, identity, assignment} = setup_upstream(routes_for(:wham_usage, previous))
+    assert {:ok, identity} = refresh_at(identity, assignment, previous_at)
+    FakeUpstream.set_mode(fake, {:path_json, routes_for(:wham_usage, current)})
+    assert {:ok, identity} = refresh_at(identity, assignment, now)
+
+    snapshot = Map.fetch!(RoutingQuotaSnapshot.load_by_identity_ids([identity.id], now), identity.id)
+    assert [window] = snapshot.raw_windows
+    assert DateTime.compare(window.reset_at, canonical_reset) == :eq
+    assert [%{reset_at: ^provider_reset} = descriptor] = snapshot.capacity_facts.account_windows
+    assert public_decision(identity, DateTime.add(provider_reset, -1)).capacity_basis == :provider_credits
+
+    facts = snapshot.capacity_facts
+    context = %{model: "gpt-6-luna", serving_mode: :full, transport: :http_sse}
+
+    for changed <- [
+          %{snapshot | as_of: provider_reset},
+          %{snapshot | capacity_facts: %{facts | source_kind: :codex_usage}},
+          %{snapshot | raw_windows: [%{window | reset_at: DateTime.add(canonical_reset, 1)}]},
+          %{snapshot | capacity_facts: %{facts | account_windows: [%{descriptor | reset_at: DateTime.add(provider_reset, -1)}]}},
+          %{snapshot | raw_windows: [%{window | metadata: Map.put(window.metadata, "credential_epoch", facts.credential_epoch + 1)}]}
+        ] do
+      decision = Upstreams.provider_credits_decision(changed, context)
+      refute decision.eligible?
+      assert "provider_credit_window_mismatch" in decision.reason_codes
+    end
+
+    %{identity: other} = active_upstream_assignment_fixture()
+    key = "__pinned_credit_reset_v1"
+    marker = Map.fetch!(window.metadata, key)
+    attrs = Map.from_struct(window)
+
+    for forged_key <- [key, :__pinned_credit_reset_v1] do
+      metadata = %{forged_key => marker, "credential_epoch" => facts.credential_epoch, "usage_receipt_source" => "wham_usage", usage_receipt_source: :wham_usage}
+      assert {:ok, row} = EvidenceStore.record_evidence(other, %{attrs | metadata: metadata}, now, now)
+      stored = Repo.reload!(row)
+      refute Map.has_key?(stored.metadata, key)
+      refute Map.has_key?(stored.metadata, "usage_receipt_source")
+    end
+  end
+
+  test "an identical or older credit poll preserves an established pin, but an equal-clock poll cannot create one" do
+    now = DateTime.utc_now() |> DateTime.truncate(:second)
+    previous_at = DateTime.add(now, -60)
+    canonical_reset = DateTime.add(now, 1_000)
+    provider_reset = DateTime.add(canonical_reset, -6)
+    payload = put_in(credit_payload(), ["credits", "balance"], 25)
+    poll = fn observed, reset -> put_in(payload, ["rate_limit", "primary_window"], team_window(observed, 604_800, {100, reset})) end
+    {fake, identity, assignment} = setup_upstream(routes_for(:wham_usage, poll.(previous_at, canonical_reset)))
+    assert {:ok, identity} = refresh_at(identity, assignment, previous_at)
+
+    for {at, reset} <- [{now, provider_reset}, {now, provider_reset}, {DateTime.add(now, -1), canonical_reset}] do
+      FakeUpstream.set_mode(fake, {:path_json, routes_for(:wham_usage, poll.(at, reset))})
+      assert {:ok, _refreshed} = refresh_at(Repo.reload!(identity), assignment, at)
+      snapshot = Map.fetch!(RoutingQuotaSnapshot.load_by_identity_ids([identity.id], now), identity.id)
+      assert [window] = snapshot.raw_windows
+      assert DateTime.compare(window.observed_at, now) == :eq
+      assert DateTime.compare(window.reset_at, canonical_reset) == :eq
+      assert public_decision(identity, now).capacity_basis == :provider_credits
+    end
+
+    [window] = EvidenceStore.list_evidence(identity)
+    Repo.update!(Ecto.Changeset.change(window, metadata: Map.delete(window.metadata, "__pinned_credit_reset_v1")))
+    FakeUpstream.set_mode(fake, {:path_json, routes_for(:wham_usage, poll.(now, provider_reset))})
+    assert {:ok, _refreshed} = refresh_at(Repo.reload!(identity), assignment, now)
+    assert "provider_credit_window_mismatch" in public_decision(identity, now).reason_codes
+  end
+
+  for balance <- [25, "0.024"] do
+    test "a divergent exhausted reset grants no pin with credit balance #{balance}" do
+      now = DateTime.utc_now() |> DateTime.truncate(:second)
+      previous_at = DateTime.add(now, -60)
+      canonical_reset = DateTime.add(now, 8_000)
+      provider_reset = DateTime.add(canonical_reset, -3_601)
+      payload = put_in(credit_payload(), ["credits", "balance"], unquote(balance))
+      previous = put_in(payload, ["rate_limit", "primary_window"], team_window(previous_at, 604_800, {100, canonical_reset}))
+      candidate = put_in(payload, ["rate_limit", "primary_window"], team_window(now, 604_800, {100, provider_reset}))
+      {fake, identity, assignment} = setup_upstream(routes_for(:wham_usage, previous))
+      assert {:ok, identity} = refresh_at(identity, assignment, previous_at)
+      FakeUpstream.set_mode(fake, {:path_json, routes_for(:wham_usage, candidate)})
+      assert {:ok, identity} = refresh_at(identity, assignment, now)
+
+      snapshot = Map.fetch!(RoutingQuotaSnapshot.load_by_identity_ids([identity.id], now), identity.id)
+      assert [window] = snapshot.raw_windows
+      assert DateTime.compare(window.reset_at, canonical_reset) == :eq
+      assert [%{reset_at: ^provider_reset}] = snapshot.capacity_facts.account_windows
+
+      if unquote(balance == 25) do
+        assert {:ok, %{reset_at: ^provider_reset}} = EvidenceStore.parse_candidate(window.metadata)
+      else
+        assert DateTime.compare(window.observed_at, now) == :eq
+        assert window.credits == 0
+      end
+
+      refute Map.has_key?(window.metadata, "__pinned_credit_reset_v1")
+      assert "provider_credit_window_mismatch" in public_decision(identity, now).reason_codes
+    end
+  end
+
+  @tag credits_multi_path: true
+  @tag credits_negative: true
+  test "a pinned weekly window from one endpoint cannot use another endpoint's credit grant for the same reported reset" do
+    observed_at = DateTime.utc_now() |> DateTime.truncate(:second)
+    previous_at = DateTime.add(observed_at, -60)
+    pinned_reset = DateTime.add(previous_at, 3_600)
+    reported_reset = DateTime.add(pinned_reset, -6)
+    previous = credit_payload() |> put_in(["credits", "balance"], 25) |> put_account_window(604_800, 100, previous_at)
+    {fake, identity, assignment} = setup_upstream(routes_for(:wham_usage, previous))
+    assert {:ok, identity} = refresh_at(identity, assignment, previous_at)
+
+    wham = put_in(previous, ["rate_limit", "primary_window"], team_window(observed_at, 604_800, {100, reported_reset}))
+    codex_countdown = DateTime.diff(reported_reset, observed_at) + 1
+    codex = wham |> Map.delete("spend_control") |> put_in(["rate_limit", "primary_window", "reset_after_seconds"], codex_countdown)
+    [wham_path, codex_path] = @paths
+    FakeUpstream.set_mode(fake, {:path_json, %{codex_path => {200, codex}, "/api/codex/usage" => {404, %{}}, wham_path => {200, wham}}})
+    assignment = Repo.update!(Ecto.Changeset.change(assignment, metadata: Map.put(assignment.metadata, "usage_path", codex_path)))
+
+    assert {:ok, refreshed, result} = PoolReconciliation.refresh_quota_and_probe_from_usage(identity, assignment, observed_at: observed_at)
+    assert [%{credit_permission: :unknown, source_kind: :codex_usage}, %{credit_permission: :available, source_kind: :wham_usage}] = result.capacity_observations
+    assert result.usage_path == codex_path
+    assert [%{credits: 25, reset_at: ^reported_reset, metadata: %{"reset_after_seconds" => ^codex_countdown}}] = result.windows
+    snapshot = Map.fetch!(RoutingQuotaSnapshot.load_by_identity_ids([refreshed.id], observed_at), refreshed.id)
+    assert %{credit_permission: :available, source_kind: :wham_usage, balance: "25", observed_at: ^observed_at, credential_epoch: epoch, account_windows: [%{reset_at: ^reported_reset}]} = snapshot.capacity_facts
+    assert [%{metadata: %{"credential_epoch" => ^epoch}} = weekly] = RoutingQuotaSnapshot.effective_windows(snapshot)
+    assert DateTime.compare(weekly.reset_at, pinned_reset) == :eq
+    assert DateTime.compare(weekly.observed_at, observed_at) == :eq
+    decision = public_decision(refreshed, observed_at)
+    refute decision.eligible?
+    assert "provider_credit_window_mismatch" in decision.reason_codes
+  end
+
   @tag credits_multi_path: true
   @tag credits_negative: true
   test "queried spend and workspace blockers beat coherent credit grants in either response order" do
@@ -64,6 +202,28 @@ defmodule CodexPooler.Upstreams.Reconciliation.CapacityFactsReconciliationTest d
 
   @tag credits_multi_path: true
   @tag credits_negative: true
+  test "a WHAM overage cap survives a credit grant from the fallback path until WHAM clears it" do
+    now = DateTime.utc_now() |> DateTime.add(-3, :second) |> DateTime.truncate(:second)
+    clear = credit_payload() |> put_account_window(604_800, 100, now) |> put_in(["credits", "overage_limit_reached"], false)
+    capped = put_in(clear, ["credits", "overage_limit_reached"], true)
+    {fake, identity, assignment} = setup_upstream(%{hd(@paths) => {200, capped}, List.last(@paths) => {200, clear}})
+
+    assert {:ok, identity} = refresh_at(identity, assignment, now)
+    assert requested_paths(fake) == @paths
+    assert {:ok, %{source_kind: :wham_usage, denial_category: :spend_limit, credit_permission: :unavailable, balance: "0.125"}} = CapacityFactsStore.load(identity.metadata)
+    refute public_decision(identity, now).eligible?
+
+    FakeUpstream.set_mode(fake, {:path_json, routes_for(:codex_usage, clear)})
+    assert {:ok, identity} = refresh_at(identity, assignment, DateTime.add(now, 1))
+    refute public_decision(identity, DateTime.add(now, 1)).eligible?
+
+    FakeUpstream.set_mode(fake, {:path_json, routes_for(:wham_usage, clear)})
+    assert {:ok, identity} = refresh_at(identity, assignment, DateTime.add(now, 2))
+    assert_credit_authority(identity, DateTime.add(now, 2), :wham_usage, [{"secondary", 10_080}])
+  end
+
+  @tag credits_multi_path: true
+  @tag credits_negative: true
   test "split-source credits and spend clearance never assemble authority" do
     credits_only = Map.delete(credit_payload(), "spend_control")
     spend_only = %{"plan_type" => "synthetic", "rate_limit" => %{"allowed" => false, "limit_reached" => true}, "spend_control" => %{"reached" => false}}
@@ -75,21 +235,193 @@ defmodule CodexPooler.Upstreams.Reconciliation.CapacityFactsReconciliationTest d
   end
 
   @tag credits_multi_path: true
-  @tag credits_negative: true
-  test "equal-strength conflicting grants stay unknown independent of selected display payload" do
+  test "positive balance drift preserves a complete credit grant independent of selected display payload" do
     first = credit_payload()
     second = put_in(first, ["credits", "balance"], "0.25")
 
     for payloads <- [[first, second], [second, first]] do
       {fake, identity, assignment} = setup_upstream(Map.new(Enum.zip(@paths, Enum.map(payloads, &{200, &1}))))
-      assert {:ok, result} = UsageProbe.fetch_from_identity(identity, assignment, DateTime.utc_now(), [])
+      {{:ok, result}, log} = with_info_log(fn -> UsageProbe.fetch_from_identity(identity, assignment, DateTime.utc_now(), []) end)
+      refute log =~ "quota capacity authority unavailable"
+      refute log =~ identity.id
+      refute log =~ "0.125"
+      refute log =~ "0.25"
       assert result.usage_path == hd(@paths)
-      assert result.capacity_facts.credit_permission == :unknown
+      assert result.capacity_facts.credit_permission == :available
+      assert result.capacity_facts == hd(result.capacity_observations)
       assert Enum.map(result.capacity_observations, & &1.balance) == Enum.map(payloads, &(get_in(&1, ["credits", "balance"]) |> Decimal.new() |> Decimal.normalize() |> Decimal.to_string(:normal)))
       assert requested_paths(fake) == @paths
       assert {:ok, identity} = PoolReconciliation.refresh_quota_from_usage(Repo.reload!(identity), assignment)
       assert {:ok, facts} = CapacityFactsStore.load(identity.metadata)
+      assert facts.credit_permission == :available
+      assert facts.included_permission == :exhausted
+      decision = public_decision(identity, DateTime.utc_now())
+      assert decision.eligible?
+      assert decision.capacity_basis == :provider_credits
+      assert decision.reason_codes == []
+    end
+  end
+
+  for reverse <- [false, true] do
+    @tag credits_negative: true
+    test "an observed finite zero vetoes a stronger positive credit grant, reverse=#{reverse}" do
+      positive = credit_payload()
+      zero = Map.put(positive, "credits", %{"balance" => "0", "has_credits" => false, "unlimited" => false})
+      payloads = if unquote(reverse), do: [zero, positive], else: [positive, zero]
+      {fake, identity, assignment} = setup_upstream(Map.new(Enum.zip(@paths, Enum.map(payloads, &{200, &1}))))
+      {{:ok, result}, log} = with_info_log(fn -> UsageProbe.fetch_from_identity(identity, assignment, DateTime.utc_now(), []) end)
+      assert result.capacity_facts.credit_permission == :unknown
+      assert log =~ "reason_code=conflicting_usage_receipts"
+      assert log =~ "differing_fields=credit_permission,balance,has_credits"
+      assert {:ok, refreshed} = PoolReconciliation.refresh_quota_from_usage(identity, assignment)
+      assert {:ok, facts} = CapacityFactsStore.load(refreshed.metadata)
       assert facts.credit_permission == :unknown
+      refute public_decision(refreshed, DateTime.utc_now()).eligible?
+      assert requested_paths(fake) == @paths ++ @paths
+    end
+  end
+
+  test "positive balance drift preserves included authority without merging receipts" do
+    first = included_payload()
+    second = put_in(first, ["credits", "balance"], "0.25")
+    {_fake, identity, assignment} = setup_upstream(Map.new(Enum.zip(@paths, [{200, first}, {200, second}])))
+    assert {:ok, refreshed} = PoolReconciliation.refresh_quota_from_usage(identity, assignment)
+    assert {:ok, facts} = CapacityFactsStore.load(refreshed.metadata)
+    assert facts.included_permission == :available
+    assert facts.credit_permission == :available
+    assert facts.balance == "0.125"
+  end
+
+  for difference <- [:included_permission, :unlimited, :windows] do
+    @tag credits_negative: true
+    test "positive balance drift cannot hide a #{difference} disagreement" do
+      now = DateTime.utc_now() |> DateTime.truncate(:second)
+      first = credit_payload() |> put_account_window(604_800, 100, now)
+      second = put_in(first, ["credits", "balance"], "0.25")
+
+      second =
+        case unquote(difference) do
+          :included_permission -> put_in(second, ["rate_limit", "allowed"], true) |> put_in(["rate_limit", "limit_reached"], false)
+          :unlimited -> put_in(second, ["credits", "unlimited"], true)
+          :windows -> put_in(second, ["rate_limit", "primary_window", "used_percent"], 99)
+        end
+
+      for payloads <- [[first, second], [second, first]] do
+        {_fake, identity, assignment} = setup_upstream(Map.new(Enum.zip(@paths, Enum.map(payloads, &{200, &1}))))
+        assert {:ok, refreshed} = PoolReconciliation.refresh_quota_from_usage(identity, assignment)
+        assert {:ok, facts} = CapacityFactsStore.load(refreshed.metadata)
+        assert facts.credit_permission == :unknown
+        refute public_decision(refreshed, DateTime.utc_now()).eligible?
+      end
+    end
+  end
+
+  test "unlimited zero balance remains valid when both complete receipts agree" do
+    payload = Map.put(credit_payload(), "credits", %{"balance" => "0", "has_credits" => false, "unlimited" => true})
+    {_fake, identity, assignment} = setup_upstream(Map.new(@paths, &{&1, {200, payload}}))
+    assert {:ok, refreshed} = PoolReconciliation.refresh_quota_from_usage(identity, assignment)
+    assert {:ok, facts} = CapacityFactsStore.load(refreshed.metadata)
+    assert facts.credit_permission == :available
+    assert facts.unlimited
+    assert public_decision(refreshed, DateTime.utc_now()).eligible?
+  end
+
+  for balance <- [nil, "0"] do
+    test "unlimited #{inspect(balance)} versus positive balance remains a conflict" do
+      first = Map.put(credit_payload(), "credits", %{"balance" => unquote(balance), "has_credits" => true, "unlimited" => true})
+      second = put_in(first, ["credits", "balance"], "0.25")
+      {_fake, identity, assignment} = setup_upstream(Map.new(Enum.zip(@paths, [{200, first}, {200, second}])))
+      assert {:ok, result} = UsageProbe.fetch_from_identity(identity, assignment, DateTime.utc_now(), [])
+      assert Enum.all?(result.capacity_observations, &(&1.credit_permission == :available))
+      assert result.capacity_facts.credit_permission == :unknown
+    end
+  end
+
+  test "a third finite-zero receipt vetoes positive balance drift in every endpoint order" do
+    positive = credit_payload()
+    other = put_in(positive, ["credits", "balance"], "0.25")
+    zero = Map.put(positive, "credits", %{"balance" => "0", "has_credits" => false, "unlimited" => false})
+    paths = ["/api/codex/usage" | @paths]
+
+    for payloads <- [[positive, other, zero], [positive, zero, other], [other, positive, zero], [other, zero, positive], [zero, positive, other], [zero, other, positive]] do
+      {fake, identity, assignment} = setup_upstream(Map.new(Enum.zip(paths, Enum.map(payloads, &{200, &1}))))
+      identity = Repo.update!(Ecto.Changeset.change(identity, metadata: Map.put(identity.metadata, "usage_path", hd(paths))))
+      assert {:ok, refreshed} = PoolReconciliation.refresh_quota_from_usage(identity, assignment)
+      assert {:ok, facts} = CapacityFactsStore.load(refreshed.metadata)
+      assert facts.credit_permission == :unknown
+      assert facts.included_permission == :unknown
+      refute public_decision(refreshed, DateTime.utc_now()).eligible?
+      assert requested_paths(fake) == ["/api/codex/usage", "/backend-api/codex/usage", "/backend-api/wham/usage"]
+    end
+  end
+
+  for balance <- ["0", nil, "not-a-number"] do
+    @tag credits_negative: true
+    test "a #{inspect(balance)} balance never uses the positive drift exception" do
+      positive = credit_payload()
+      second = put_in(positive, ["credits", "balance"], unquote(balance))
+      # has_credits=true with zero is malformed; missing finite balance and
+      # no included attestation is wholly unknown and must also fail closed.
+      second = if is_nil(unquote(balance)), do: Map.delete(second, "rate_limit"), else: second
+      {_fake, identity, assignment} = setup_upstream(Map.new(Enum.zip(@paths, [{200, positive}, {200, second}])))
+      assert {:ok, refreshed} = PoolReconciliation.refresh_quota_from_usage(identity, assignment)
+      assert {:ok, facts} = CapacityFactsStore.load(refreshed.metadata)
+      refute facts.credit_permission == :available
+      refute public_decision(refreshed, DateTime.utc_now()).eligible?
+    end
+  end
+
+  for reverse <- [false, true] do
+    test "unknown queried receipt revokes a grant with the exact source logged, reverse=#{reverse}" do
+      assert_unknown_receipt_diagnostic(unquote(reverse))
+    end
+  end
+
+  for single <- [false, true] do
+    test "unusable unknown receipts emit one diagnostic and revoke persisted credits, single=#{single}" do
+      assert_unusable_unknown_diagnostic(unquote(single))
+    end
+  end
+
+  test "unknown receipt revokes otherwise coherent positive grants in a three-source fetch" do
+    paths = ["/api/codex/usage" | @paths]
+    payloads = [credit_payload(), put_in(credit_payload(), ["credits", "balance"], "0.25"), %{}]
+    {fake, identity, assignment} = setup_upstream(Map.new(Enum.zip(paths, Enum.map(payloads, &{200, &1}))))
+    identity = Repo.update!(Ecto.Changeset.change(identity, metadata: Map.put(identity.metadata, "usage_path", hd(paths))))
+    observed_at = DateTime.utc_now()
+    {{:ok, result}, log} = with_info_log(fn -> UsageProbe.fetch_from_identity(identity, assignment, observed_at, []) end)
+    assert result.capacity_facts.credit_permission == :unknown
+    assert length(result.capacity_observations) == 3
+    assert_unknown_log(log, identity, observed_at, "codex_usage")
+    assert requested_paths(fake) == ["/api/codex/usage", "/backend-api/codex/usage", "/backend-api/wham/usage"]
+  end
+
+  for blocker <- [:malformed, :spend, :workspace], reverse <- [false, true] do
+    test "#{blocker} denial wins over unknown receipts without a false diagnostic, reverse=#{reverse}" do
+      assert_denial_diagnostic_precedence(unquote(blocker), unquote(reverse))
+    end
+  end
+
+  test "equal-strength malformed receipts with different balances do not log a conflict" do
+    first = blocking_payload(credit_payload(), :malformed)
+    second = put_in(first, ["credits", "balance"], "0.25")
+    {_fake, identity, assignment} = setup_upstream(Map.new(Enum.zip(@paths, [{200, first}, {200, second}])))
+    {{:ok, result}, log} = with_info_log(fn -> UsageProbe.fetch_from_identity(identity, assignment, DateTime.utc_now(), []) end)
+    assert result.capacity_facts.denial_category == :malformed
+    assert result.capacity_facts.credit_permission == :unknown
+    refute log =~ "quota capacity authority unavailable"
+  end
+
+  for grants_present <- [false, true] do
+    test "unknown credit permission with included-limit denial is not an unknown receipt, grants_present=#{grants_present}" do
+      incomplete = Map.delete(credit_payload(), "spend_control")
+      second = if unquote(grants_present), do: credit_payload(), else: incomplete
+      {fake, identity, assignment} = setup_upstream(Map.new(Enum.zip(@paths, [{200, incomplete}, {200, second}])))
+      {{:ok, result}, log} = with_info_log(fn -> UsageProbe.fetch_from_identity(identity, assignment, DateTime.utc_now(), []) end)
+      assert [%{credit_permission: :unknown, denial_category: :included_limit} | _] = result.capacity_observations
+      assert result.capacity_facts.credit_permission == if(unquote(grants_present), do: :available, else: :unknown)
+      refute log =~ "quota capacity authority unavailable"
+      assert requested_paths(fake) == @paths
     end
   end
 
@@ -413,7 +745,7 @@ defmodule CodexPooler.Upstreams.Reconciliation.CapacityFactsReconciliationTest d
     {fake, identity, assignment} = setup_upstream(routes_for(:wham_usage, team_allowed(now)))
     identity = recorded_reading!(identity, team_denial(denied_at), denied_at)
     assert {:ok, %{observations: [%{denial_category: :workspace_limit}]}} = CapacityFactsStore.load_blockers(identity.metadata)
-    assert public_decision(identity, denied_at).reason_codes == ["provider_denied", "provider_credit_capacity_unverified"]
+    assert public_decision(identity, denied_at).reason_codes == ["provider_denied", "provider_credit_capacity_unverified", "provider_credit_permission_unavailable"]
 
     assert {:ok, identity} = refresh_at(identity, assignment, now)
     assert {:ok, facts} = CapacityFactsStore.load(identity.metadata)
@@ -574,6 +906,75 @@ defmodule CodexPooler.Upstreams.Reconciliation.CapacityFactsReconciliationTest d
       )
 
     {fake, identity, assignment}
+  end
+
+  defp assert_unknown_receipt_diagnostic(reverse) do
+    unknown = %{"diagnostic_canary" => "private-provider-value"}
+    payloads = if reverse, do: [unknown, credit_payload()], else: [credit_payload(), unknown]
+    {fake, identity, assignment} = setup_upstream(Map.new(Enum.zip(@paths, Enum.map(payloads, &{200, &1}))))
+    observed_at = DateTime.utc_now()
+    {{:ok, result}, log} = with_info_log(fn -> UsageProbe.fetch_from_identity(identity, assignment, observed_at, []) end)
+    assert result.capacity_facts.credit_permission == :unknown
+    assert length(result.capacity_observations) == 2
+    assert_unknown_log(log, identity, observed_at, if(reverse, do: "wham_usage", else: "codex_usage"))
+    refute log =~ "private-provider-value"
+    assert requested_paths(fake) == @paths
+  end
+
+  defp assert_unusable_unknown_diagnostic(single) do
+    {fake, identity, assignment} = setup_upstream(Map.new(@paths, &{&1, {200, credit_payload()}}))
+    assert {:ok, identity} = PoolReconciliation.refresh_quota_from_usage(identity, assignment)
+    routes = if single, do: routes_for(:wham_usage, %{}), else: Map.new(@paths, &{&1, {200, %{}}})
+    FakeUpstream.set_mode(fake, {:path_json, routes})
+    observed_at = DateTime.utc_now()
+    {outcome, log} = with_info_log(fn -> refresh_at(identity, assignment, observed_at) end)
+    assert {:error, %{code: :upstream_quota_unusable}} = outcome
+    assert {:ok, facts} = CapacityFactsStore.load(Repo.reload!(identity).metadata)
+    assert facts.credit_permission == :unknown
+    assert facts.included_permission == :unknown
+    assert_unknown_log(log, identity, observed_at, if(single, do: "wham_usage", else: "codex_usage,wham_usage"))
+  end
+
+  defp assert_denial_diagnostic_precedence(blocker, reverse) do
+    denied = blocking_payload(credit_payload(), blocker)
+    payloads = if reverse, do: [%{}, denied], else: [denied, %{}]
+    {fake, identity, assignment} = setup_upstream(Map.new(Enum.zip(@paths, Enum.map(payloads, &{200, &1}))))
+    {{:ok, result}, log} = with_info_log(fn -> UsageProbe.fetch_from_identity(identity, assignment, DateTime.utc_now(), []) end)
+    assert result.capacity_facts.denial_category == %{malformed: :malformed, spend: :spend_limit, workspace: :workspace_limit}[blocker]
+    refute result.capacity_facts.credit_permission == :available
+    refute log =~ "quota capacity authority unavailable"
+    assert requested_paths(fake) == @paths
+  end
+
+  defp assert_unknown_log(log, identity, observed_at, sources) do
+    assert [[diagnostic]] = Regex.scan(~r/quota capacity authority unavailable ([^\n]+)/, log, capture: :all_but_first)
+
+    fields =
+      Map.new(String.split(diagnostic), fn field ->
+        [key, value] = String.split(field, "=", parts: 2)
+        {key, value}
+      end)
+
+    identity_hash = :crypto.hash(:sha256, identity.id) |> Base.encode16(case: :lower) |> binary_part(0, 12)
+
+    assert fields == %{
+             "reason_code" => "unknown_usage_receipt",
+             "identity_hash" => identity_hash,
+             "observed_at" => DateTime.to_iso8601(observed_at),
+             "sources" => sources
+           }
+  end
+
+  defp with_info_log(fun) do
+    previous_level = Logger.level()
+    on_exit(fn -> Logger.configure(level: previous_level) end)
+    Logger.configure(level: :info)
+
+    try do
+      ExUnit.CaptureLog.with_log([level: :info, format: "$message\n"], fun)
+    after
+      Logger.configure(level: previous_level)
+    end
   end
 
   defp refresh_at(identity, assignment, observed_at), do: PoolReconciliation.refresh_quota_from_usage(identity, assignment, observed_at: observed_at)

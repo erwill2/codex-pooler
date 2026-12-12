@@ -1,7 +1,10 @@
 defmodule CodexPooler.Alerts.Delivery.EmailDelivery do
   @moduledoc false
 
+  use Gettext, backend: CodexPoolerWeb.Gettext
+
   alias CodexPooler.Accounting
+  alias CodexPooler.Alerts
 
   alias CodexPooler.Alerts.Schemas.{
     AlertChannel,
@@ -9,14 +12,15 @@ defmodule CodexPooler.Alerts.Delivery.EmailDelivery do
     AlertIncident
   }
 
-  alias CodexPooler.Alerts.Delivery.AttemptLifecycle
+  alias CodexPooler.Alerts.Delivery.{AttemptLifecycle, Execution}
   alias CodexPooler.Alerts.StatusVocabulary.AssignmentState
   alias CodexPooler.Mailer
   alias CodexPooler.Mailer.Config, as: MailerConfig
   alias CodexPooler.Repo
   alias CodexPooler.RouteClass
+  alias CodexPooler.SupportedLocales
+  alias CodexPoolerWeb.UpstreamRelinkLink
 
-  @subject_prefix "Codex Pooler alert"
   @delivery_adapter "email"
   @retry_delays_seconds %{1 => 60, 2 => 300, 3 => 900, 4 => 1800}
   @retryable_failure_codes ~w(
@@ -104,69 +108,67 @@ defmodule CodexPooler.Alerts.Delivery.EmailDelivery do
 
   def deliver_incident_to_channel(incident_id, channel_id, attempt_number, opts)
       when is_binary(incident_id) and is_binary(channel_id) and is_integer(attempt_number) do
-    timestamp = timestamp(opts)
+    execution = Keyword.get_lazy(opts, :delivery_execution, &Execution.new/0)
 
-    with {:ok, incident} <- fetch_incident(incident_id),
-         {:ok, channel} <- fetch_channel(channel_id),
-         :ok <- validate_email_channel(channel),
-         :ok <-
-           AttemptLifecycle.ensure_not_suppressed(incident, channel, timestamp, @delivery_adapter),
-         :ok <- ensure_mailer_configured() do
-      incident
-      |> alert_email(channel)
-      |> Mailer.deliver()
-      |> record_delivery_result(
-        incident,
-        channel,
-        attempt_number,
-        {timestamp, Keyword.get(opts, :retry_attempt, attempt_number)}
-      )
-    else
-      {:discard, code, message} ->
-        AttemptLifecycle.record_discarded_attempt(
-          incident_id,
-          channel_id,
-          attempt_number,
-          timestamp,
-          @delivery_adapter,
-          code,
-          message
-        )
+    case Execution.storage(execution, fn -> prepare_delivery(incident_id, channel_id, attempt_number, opts, execution) end) do
+      {:ok, attempt, incident, channel} ->
+        result = Execution.run(execution, fn -> deliver_email(incident, channel, execution) end)
 
-      {:failure, code, message} ->
-        AttemptLifecycle.record_failed_attempt(
-          incident_id,
-          channel_id,
-          attempt_number,
-          timestamp,
-          @delivery_adapter,
-          code,
-          message
-        )
+        Execution.storage(execution, fn ->
+          record_delivery_result(result, attempt, incident, channel, {timestamp(opts), Keyword.get(opts, :retry_attempt, attempt_number)})
+        end)
+
+      result ->
+        result
     end
-  rescue
-    error ->
-      AttemptLifecycle.record_failed_attempt(
-        incident_id,
-        channel_id,
-        attempt_number,
-        timestamp(opts),
-        @delivery_adapter,
-        "alert_email_delivery_exception",
-        exception_message(error)
-      )
   end
 
   def deliver_incident_to_channel(_incident_id, _channel_id, _attempt_number, _opts),
     do: {:error, :invalid_alert_delivery_args}
 
+  defp prepare_delivery(incident_id, channel_id, attempt_number, opts, execution) do
+    timestamp = timestamp(opts)
+
+    with {:ok, incident} <- fetch_incident(incident_id),
+         {:ok, channel} <- fetch_channel(channel_id),
+         :ok <- validate_email_channel(channel),
+         :ok <- AttemptLifecycle.ensure_not_suppressed(incident, channel, timestamp, @delivery_adapter),
+         :ok <- ensure_mailer_configured(),
+         {:ok, attempt} <- AttemptLifecycle.insert_pending_attempt(incident, channel, attempt_number, timestamp, base_metadata(incident, channel), execution) do
+      {:ok, attempt, incident, channel}
+    else
+      {:discard, code, message} ->
+        AttemptLifecycle.record_discarded_attempt(incident_id, channel_id, attempt_number, timestamp, @delivery_adapter, code, message)
+
+      {:failure, code, message} ->
+        AttemptLifecycle.record_failed_attempt(incident_id, channel_id, attempt_number, timestamp, @delivery_adapter, code, message)
+
+      {:error, _} = error ->
+        error
+    end
+  rescue
+    error ->
+      AttemptLifecycle.record_failed_attempt(incident_id, channel_id, attempt_number, timestamp(opts), @delivery_adapter, "alert_email_delivery_exception", exception_message(error))
+  end
+
+  defp deliver_email(incident, channel, execution) do
+    # gen_smtp's timeout bounds connect only; Execution owns the whole SMTP exchange.
+    incident
+    |> alert_email(channel)
+    |> Mailer.deliver(timeout: max(Execution.remaining(execution), 1))
+  rescue
+    error -> {:delivery_exception, exception_message(error)}
+  end
+
   @spec alert_email(AlertIncident.t(), AlertChannel.t()) :: Swoosh.Email.t()
   def alert_email(%AlertIncident{} = incident, %AlertChannel{channel_type: "email"} = channel) do
-    Swoosh.Email.new()
-    |> Swoosh.Email.from(Mailer.default_sender())
-    |> Swoosh.Email.to(channel.email_to)
-    |> Swoosh.Email.subject(alert_subject(incident))
-    |> Swoosh.Email.text_body(text_body(incident, channel))
+    Gettext.with_locale(SupportedLocales.gettext_locale(channel.locale), fn ->
+      Swoosh.Email.new()
+      |> Swoosh.Email.from(Mailer.default_sender())
+      |> Swoosh.Email.to(channel.email_to)
+      |> Swoosh.Email.subject(alert_subject(incident))
+      |> Swoosh.Email.text_body(text_body(incident, channel))
+    end)
   end
 
   @spec retry_delay_seconds(pos_integer()) :: non_neg_integer()
@@ -182,7 +184,7 @@ defmodule CodexPooler.Alerts.Delivery.EmailDelivery do
   defp fetch_channel(channel_id) do
     case Repo.get(AlertChannel, channel_id) do
       %AlertChannel{} = channel -> {:ok, channel}
-      nil -> {:failure, "alert_channel_not_found", "alert channel was not found"}
+      nil -> {:error, AttemptLifecycle.channel_deleted_error()}
     end
   end
 
@@ -209,43 +211,30 @@ defmodule CodexPooler.Alerts.Delivery.EmailDelivery do
       else: {:failure, "alert_email_mailer_unconfigured", "email delivery is not configured"}
   end
 
-  defp record_delivery_result(
-         {:ok, _receipt},
-         incident,
-         channel,
-         attempt_number,
-         {timestamp, _retry_attempt}
-       ) do
-    AttemptLifecycle.insert_sent_attempt(
-      incident,
-      channel,
-      attempt_number,
-      timestamp,
-      success_metadata(incident, channel)
+  defp record_delivery_result({:ok, _receipt}, attempt, incident, channel, {timestamp, _retry_attempt}) do
+    AttemptLifecycle.mark_sent_attempt(attempt, timestamp, success_metadata(incident, channel))
+  end
+
+  defp record_delivery_result({:error, :delivery_timeout}, attempt, incident, channel, {timestamp, retry_attempt}) do
+    retryable = retry_attempt < AlertDeliveryAttempt.fixed_max_attempts()
+
+    AttemptLifecycle.finalize_failed_attempt(attempt, timestamp, @delivery_adapter, "alert_email_delivery_timeout", "email delivery deadline exceeded; delivery outcome unknown",
+      retryable: retryable,
+      next_retry_at: next_retry_at(timestamp, retry_attempt, retryable),
+      response_metadata: Map.put(base_metadata(incident, channel), "delivery_outcome", "unknown")
     )
   end
 
-  defp record_delivery_result(
-         {:error, reason},
-         incident,
-         channel,
-         attempt_number,
-         {timestamp, retry_attempt}
-       ) do
+  defp record_delivery_result({:delivery_exception, message}, attempt, _incident, _channel, {timestamp, _retry_attempt}) do
+    AttemptLifecycle.finalize_failed_attempt(attempt, timestamp, @delivery_adapter, "alert_email_delivery_exception", message)
+  end
+
+  defp record_delivery_result({:error, reason}, attempt, incident, channel, {timestamp, retry_attempt}) do
     sanitized = MailerConfig.sanitize_delivery_error(reason)
     code = sanitized.code |> Atom.to_string()
+    retryable = retryable_failure_code?(code) and retry_attempt < AlertDeliveryAttempt.fixed_max_attempts()
 
-    retryable =
-      retryable_failure_code?(code) and retry_attempt < AlertDeliveryAttempt.fixed_max_attempts()
-
-    AttemptLifecycle.record_failed_attempt(
-      incident.id,
-      channel.id,
-      attempt_number,
-      timestamp,
-      @delivery_adapter,
-      code,
-      sanitized.message,
+    AttemptLifecycle.finalize_failed_attempt(attempt, timestamp, @delivery_adapter, code, sanitized.message,
       next_retry_at: next_retry_at(timestamp, retry_attempt, retryable),
       retryable: retryable,
       response_metadata: base_metadata(incident, channel)
@@ -286,7 +275,7 @@ defmodule CodexPooler.Alerts.Delivery.EmailDelivery do
   end
 
   defp alert_subject(%AlertIncident{} = incident) do
-    [@subject_prefix, incident.severity, incident.rule_kind]
+    [dgettext("emails", "Codex Pooler alert"), incident.severity, incident.rule_kind]
     |> Enum.reject(&blank?/1)
     |> Enum.join(": ")
   end
@@ -296,32 +285,40 @@ defmodule CodexPooler.Alerts.Delivery.EmailDelivery do
     summary = Map.get(metadata, "safe_evidence_summary", %{})
 
     [
-      "Codex Pooler alert notification",
+      dgettext("emails", "Codex Pooler alert notification"),
       "",
-      "Incident id: #{incident.id}",
-      "Channel id: #{channel.id}",
-      "Scope type: #{incident.scope_type}",
-      "Rule kind: #{incident.rule_kind}",
-      "Severity: #{incident.severity}",
-      "Incident state: #{incident.state}",
-      optional_line("Pool id", incident.pool_id),
-      optional_line("Upstream identity id", incident.upstream_identity_id),
-      optional_line("Reason code", Map.get(metadata, "reason_code")),
-      "Occurrence count: #{incident.occurrence_count}",
-      "First seen at: #{DateTime.to_iso8601(incident.first_seen_at)}",
-      "Last seen at: #{DateTime.to_iso8601(incident.last_seen_at)}",
+      dgettext("emails", "Incident id: %{id}", id: incident.id),
+      dgettext("emails", "Channel id: %{id}", id: channel.id),
+      dgettext("emails", "Scope type: %{scope}", scope: incident.scope_type),
+      dgettext("emails", "Rule kind: %{kind}", kind: incident.rule_kind),
+      dgettext("emails", "Severity: %{severity}", severity: incident.severity),
+      dgettext("emails", "Incident state: %{state}", state: incident.state),
+      optional_line(:pool_id, incident.pool_id),
+      optional_line(:upstream_identity_id, incident.upstream_identity_id),
+      optional_line(:reason_code, Map.get(metadata, "reason_code")),
+      dngettext("emails", "Occurrence count: %{count}", "Occurrence count: %{count}", incident.occurrence_count, count: incident.occurrence_count),
+      dgettext("emails", "First seen at: %{time}", time: DateTime.to_iso8601(incident.first_seen_at)),
+      dgettext("emails", "Last seen at: %{time}", time: DateTime.to_iso8601(incident.last_seen_at)),
+      relink_line(incident),
       "",
-      "Safe evidence summary:",
+      dgettext("emails", "Safe evidence summary:"),
       summary_lines(summary),
       "",
-      "This alert contains metadata only. Runtime content and credentials are never included."
+      dgettext("emails", "This alert contains metadata only. Runtime content and credentials are never included.")
     ]
     |> List.flatten()
     |> Enum.reject(&is_nil/1)
     |> Enum.join("\n")
   end
 
-  defp summary_lines(summary) when map_size(summary) == 0, do: ["- none"]
+  defp relink_line(incident) do
+    with identity_id when is_binary(identity_id) <- Alerts.reauth_identity_id(incident),
+         url when is_binary(url) <- UpstreamRelinkLink.url(identity_id) do
+      dgettext("emails", "Relink upstream account: %{url}", url: url)
+    end
+  end
+
+  defp summary_lines(summary) when map_size(summary) == 0, do: [dgettext("emails", "- none")]
 
   defp summary_lines(summary) do
     summary
@@ -418,7 +415,9 @@ defmodule CodexPooler.Alerts.Delivery.EmailDelivery do
   end
 
   defp optional_line(_label, nil), do: nil
-  defp optional_line(label, value), do: "#{label}: #{value}"
+  defp optional_line(:pool_id, value), do: dgettext("emails", "Pool id: %{id}", id: value)
+  defp optional_line(:upstream_identity_id, value), do: dgettext("emails", "Upstream identity id: %{id}", id: value)
+  defp optional_line(:reason_code, value), do: dgettext("emails", "Reason code: %{code}", code: value)
 
   defp recipient_domain(email_to) when is_binary(email_to) do
     case String.split(email_to, "@", parts: 2) do

@@ -3,20 +3,27 @@ defmodule CodexPoolerWeb.Observatory.Presentation do
   Builds the bounded, holder-facing render model for the API Key Observatory.
   """
 
+  use Gettext, backend: CodexPoolerWeb.Gettext
+  alias CodexPooler.Accounting.ClientIdentity
+  alias CodexPooler.Accounting.Reporting.Amount
   alias CodexPoolerWeb.Admin.RequestLogsDisplay
   alias CodexPoolerWeb.Observatory.Presentation.Safety
 
-  @endpoint_classes ["responses", "chat_completions", "completions", "embeddings"]
+  @endpoint_classes ["responses", "chat_completions", "completions", "embeddings", "compaction", "models", "usage", "files", "audio"]
   @windows [{"1h", "1h"}, {"5h", "5h"}, {"24h", "24h"}, {"7d", "7d"}]
+  @spec window_options() :: [{String.t(), String.t()}]
   def window_options, do: @windows
+  @spec valid_window?(term()) :: boolean()
   def valid_window?(key), do: Enum.any?(@windows, fn {window, _} -> window == key end)
 
+  @spec build(term()) :: map()
   def build(value) do
     p = map(value)
     totals = map(get(p, :totals))
     requests = map(get(totals, :requests))
     tokens = map(get(totals, :tokens))
     total = non_negative(get(requests, :total))
+    model_colors = model_colors(get(p, :models))
 
     %{
       window: window(get(p, :window)),
@@ -29,7 +36,8 @@ defmodule CodexPoolerWeb.Observatory.Presentation do
           map(get(p, :trends))
         ),
       models: models(get(p, :models), non_negative(get(tokens, :total))),
-      outcomes: outcomes(get(p, :outcomes)),
+      outcomes: build_outcomes(get(p, :outcomes), model_colors),
+      model_colors: model_colors,
       traffic: traffic(get(p, :buckets), get(p, :model_buckets), get(p, :models), tokens)
     }
   end
@@ -63,7 +71,7 @@ defmodule CodexPoolerWeb.Observatory.Presentation do
           max(total - cancelled, 0),
           success_detail,
           Safety.trend(get(trends, :success_rate), :percentage_points),
-          if(cancelled > 0, do: success_detail, else: "not available")
+          if(cancelled > 0, do: success_detail, else: gettext("not available"))
         )
         |> with_grade(:success),
       cache_rate:
@@ -90,14 +98,14 @@ defmodule CodexPoolerWeb.Observatory.Presentation do
   # Qualitative tiers for the two rate cards. The cut-offs are generic reading
   # aids, not service levels: a request log that fails one in ten is poor for
   # anyone, while a low cache rate only says the prompts share little prefix.
-  @success_tiers [{99.0, "Excellent", :success}, {95.0, "Good", :info}, {90.0, "Fair", :warning}]
-  @cache_tiers [{80.0, "Excellent", :success}, {50.0, "Good", :info}, {25.0, "Fair", :warning}]
+  defp success_tiers, do: [{99.0, gettext("Excellent"), :success}, {95.0, gettext("Good"), :info}, {90.0, gettext("Fair"), :warning}]
+  defp cache_tiers, do: [{80.0, gettext("Excellent"), :success}, {50.0, gettext("Good"), :info}, {25.0, gettext("Fair"), :warning}]
 
   defp with_grade(%{percent: percent} = rate, kind), do: Map.put(rate, :grade, grade(kind, percent))
 
   defp grade(_kind, nil), do: nil
-  defp grade(:success, percent), do: tier(percent, @success_tiers, {"Poor", :error})
-  defp grade(:cache, percent), do: tier(percent, @cache_tiers, {"Low", :neutral})
+  defp grade(:success, percent), do: tier(percent, success_tiers(), {gettext("Poor"), :error})
+  defp grade(:cache, percent), do: tier(percent, cache_tiers(), {gettext("Low"), :neutral})
 
   defp tier(percent, tiers, {label, tone}) do
     case Enum.find(tiers, fn {floor, _label, _tone} -> percent >= floor end) do
@@ -106,44 +114,36 @@ defmodule CodexPoolerWeb.Observatory.Presentation do
     end
   end
 
-  defp request_detail(1), do: "1 request"
-  defp request_detail(count), do: "#{grouped_integer(count)} requests"
+  defp request_detail(count), do: ngettext("%{requests} request", "%{requests} requests", count, requests: grouped_integer(count))
 
   defp cache_detail(cached, input),
-    do: "#{token_label(cached)} of #{token_label(input)} input tokens served from cache"
+    do: gettext("%{cached} of %{input} input tokens served from cache", cached: token_label(cached), input: token_label(input))
 
-  defp rate(part, total, detail, trend, unavailable_detail \\ "not available") do
+  defp rate(part, total, detail, trend, unavailable_detail \\ nil) do
     percent = percentage(part, total)
 
     %{
       percent: percent,
       measure: percent_measure(percent),
-      detail: if(percent, do: detail, else: unavailable_detail),
+      detail: if(percent, do: detail, else: unavailable_detail || gettext("not available")),
       minibar: percent || 0.0,
       trend: trend
     }
   end
 
   defp success_detail(succeeded, failed, cancelled) do
-    "#{grouped_integer(succeeded)} succeeded · #{grouped_integer(failed)} failed" <> cancelled_detail(cancelled)
+    if cancelled > 0 do
+      gettext("%{succeeded} succeeded · %{failed} failed · %{cancelled} client cancelled", succeeded: grouped_integer(succeeded), failed: grouped_integer(failed), cancelled: grouped_integer(cancelled))
+    else
+      gettext("%{succeeded} succeeded · %{failed} failed", succeeded: grouped_integer(succeeded), failed: grouped_integer(failed))
+    end
   end
 
-  defp cancelled_detail(count) when count > 0, do: " · #{grouped_integer(count)} client cancelled"
-  defp cancelled_detail(_count), do: ""
-
-  defp percent_measure(nil), do: %{value: "not available", unit: nil}
+  defp percent_measure(nil), do: %{value: gettext("not available"), unit: nil}
   defp percent_measure(percent), do: %{value: "#{percent}", unit: "%"}
 
-  # Cost is the green line; keep green out of the model columns so the two
-  # never collide (mirrors the admin tokens-vs-cost chart palette).
-  @chart_model_colors [
-    "var(--color-primary)",
-    "var(--color-info)",
-    "var(--color-warning)",
-    "var(--color-accent)",
-    "var(--color-secondary)"
-  ]
-  @chart_other_color "color-mix(in oklab, var(--color-base-content) 40%, transparent)"
+  @chart_model_colors ["var(--color-primary)", "var(--color-info)", "var(--color-warning)", "var(--color-reset-bank)", "var(--admin-chart-requests)"]
+  @chart_other_color "var(--admin-chart-other-models)"
   @chart_cost_color "var(--color-success)"
   @max_chart_models 5
 
@@ -177,13 +177,14 @@ defmodule CodexPoolerWeb.Observatory.Presentation do
 
     Map.new(
       categories: CodexPooler.JSON.encode!(Enum.map(rows, & &1.label)),
-      series: CodexPooler.JSON.encode!(column_series ++ [%{"name" => "Cost", "type" => "line", "data" => cost_values}]),
+      series: CodexPooler.JSON.encode!(column_series ++ [%{"name" => gettext("Cost"), "type" => "line", "data" => cost_values}]),
       units: CodexPooler.JSON.encode!(token_kinds ++ ["USD"]),
       value_kinds: CodexPooler.JSON.encode!(token_kinds ++ ["usd"]),
+      unit_labels: CodexPooler.JSON.encode!(List.duplicate(gettext("tokens"), length(column_series)) ++ ["USD"]),
       yaxis:
         CodexPooler.JSON.encode!([
-          %{seriesName: series_names, title: "tokens", valueKind: "tokens"},
-          %{seriesName: "Cost", title: "cost", opposite: true, valueKind: "usd"}
+          %{seriesName: series_names, title: gettext("tokens"), valueKind: "tokens"},
+          %{seriesName: gettext("Cost"), title: gettext("cost"), opposite: true, valueKind: "usd"}
         ]),
       colors: CodexPooler.JSON.encode!(chart_colors(model_series) ++ [@chart_cost_color])
     )
@@ -195,13 +196,14 @@ defmodule CodexPoolerWeb.Observatory.Presentation do
     base =
       models_value
       |> chart_models()
-      |> Enum.map(fn %{raw: raw, name: name} ->
-        %{name: name, data: Enum.map(0..(bucket_count - 1)//1, &Map.get(index, {&1, raw}, 0))}
+      |> Enum.with_index()
+      |> Enum.map(fn {%{raw: raw, name: name}, index_position} ->
+        %{name: name, color: Enum.at(@chart_model_colors, index_position, @chart_other_color), data: Enum.map(0..(bucket_count - 1)//1, &Map.get(index, {&1, raw}, 0))}
       end)
       |> Enum.reject(fn %{data: data} -> Enum.sum(data) == 0 end)
 
     case base do
-      [] -> [%{name: "Tokens", data: totals}]
+      [] -> [%{name: gettext("Tokens"), color: @chart_other_color, data: totals}]
       series -> append_other(series, totals)
     end
   end
@@ -217,7 +219,7 @@ defmodule CodexPoolerWeb.Observatory.Presentation do
         max(total - covered, 0)
       end)
 
-    if Enum.sum(other) > 0, do: series ++ [%{name: "Other", data: other}], else: series
+    if Enum.sum(other) > 0, do: series ++ [%{name: gettext("Other"), color: @chart_other_color, data: other}], else: series
   end
 
   defp chart_models(models) when is_list(models) do
@@ -225,7 +227,7 @@ defmodule CodexPoolerWeb.Observatory.Presentation do
     |> Enum.take(@max_chart_models)
     |> Enum.map(fn model ->
       raw = get(map(model), :label)
-      %{raw: raw, name: Safety.sanitize_text(raw, "Unknown model")}
+      %{raw: raw, name: display_model_name(get(map(model), :display_name), raw)}
     end)
   end
 
@@ -246,13 +248,7 @@ defmodule CodexPoolerWeb.Observatory.Presentation do
   defp model_bucket_index(_rows), do: %{}
 
   defp chart_colors(model_series) do
-    model_series
-    |> Enum.with_index()
-    |> Enum.map(fn {%{name: name}, position} ->
-      if name == "Other",
-        do: @chart_other_color,
-        else: Enum.at(@chart_model_colors, position, @chart_other_color)
-    end)
+    Enum.map(model_series, & &1.color)
   end
 
   defp series(name, data), do: %{"name" => name, "type" => "column", "data" => data}
@@ -291,15 +287,12 @@ defmodule CodexPoolerWeb.Observatory.Presentation do
       share = get(row, :share_percent)
 
       %{
-        label: Safety.sanitize_text(get(row, :label), "Unknown model"),
+        label: display_model_name(get(row, :display_name), get(row, :label)),
         requests_label: request_short(non_negative(get(row, :request_count))),
         share_label: model_share_label(share),
         token_label: token_label(non_negative(get(row, :total_tokens))),
         cost_label: money_amount(non_negative(get(row, :cost_micros))),
         bar_percent: model_bar_percent(share),
-        # Same palette + rank order as the traffic chart columns, so a model's
-        # card tint matches its bar/line in the chart (top-5 colored, rest folded
-        # into the muted "Other" color).
         color: Enum.at(@chart_model_colors, index, @chart_other_color),
         shine_delay: shine_delay(index)
       }
@@ -308,8 +301,7 @@ defmodule CodexPoolerWeb.Observatory.Presentation do
 
   defp models(_value, _total_tokens), do: []
 
-  defp request_short(1), do: "1 req"
-  defp request_short(count), do: "#{grouped_integer(count)} reqs"
+  defp request_short(count), do: ngettext("%{requests} req", "%{requests} reqs", count, requests: grouped_integer(count))
 
   defp model_share_label(value) when is_number(value), do: "#{value}%"
   defp model_share_label(_value), do: "—"
@@ -321,22 +313,39 @@ defmodule CodexPoolerWeb.Observatory.Presentation do
   # banked-reset life bars in the upstream cockpit.
   defp shine_delay(index), do: Float.round(rem(index, 6) * 0.4, 2)
 
-  defp outcomes(value) when is_list(value), do: Enum.take(value, 40) |> Enum.map(&outcome/1)
-  defp outcomes(_value), do: []
+  @doc "Builds one bounded page of safe holder-facing outcomes."
+  @spec build_outcomes(term(), map()) :: [map()]
+  def build_outcomes(value, colors \\ %{})
+  def build_outcomes(value, colors) when is_list(value), do: Enum.take(value, 200) |> Enum.map(&outcome(&1, colors))
+  def build_outcomes(_value, _colors), do: []
 
-  defp outcome(value) do
+  defp model_colors(models) when is_list(models) do
+    models
+    |> Enum.reject(&(non_negative(get(map(&1), :total_tokens)) == 0))
+    |> Enum.take(12)
+    |> Enum.with_index()
+    |> Map.new(fn {model, index} -> {get(map(model), :label), Enum.at(@chart_model_colors, index, @chart_other_color)} end)
+  end
+
+  defp model_colors(_models), do: %{}
+
+  defp outcome(value, colors) do
     row = map(value)
     tokens = non_negative(get(row, :total_tokens))
     code = Safety.sanitize_code(get(row, :code))
     cost = cost(get(row, :cost), ["settled", "estimated"])
+    endpoint = endpoint(get(row, :endpoint_class))
+    model_applicable? = endpoint not in ["models", "usage", "files"]
 
     %{
+      client: outcome_client(get(row, :client)),
       code: code,
       cost: cost,
-      effort: Safety.sanitize_text(get(row, :reasoning_effort), nil),
-      endpoint: endpoint(get(row, :endpoint_class)),
-      model: Safety.sanitize_text(get(row, :model), "Unknown model"),
-      speed_level: speed_level(row, cost),
+      effort: if(model_applicable?, do: Safety.sanitize_text(get(row, :reasoning_effort), nil)),
+      endpoint: endpoint,
+      model: if(model_applicable?, do: display_model_name(get(row, :model_display_name), get(row, :model)), else: gettext("Not applicable")),
+      model_color: if(model_applicable?, do: outcome_model_color(get(row, :model), colors)),
+      speed_level: if(model_applicable?, do: speed_level(row, cost)),
       status: status(get(row, :status), code),
       timestamp: outcome_timestamp(get(row, :timestamp)),
       tokens: tokens(row, tokens)
@@ -356,35 +365,49 @@ defmodule CodexPoolerWeb.Observatory.Presentation do
     })
   end
 
-  defp tokens(row, total) do
-    input = non_negative(get(row, :input_tokens))
-    cached = non_negative(get(row, :cached_input_tokens))
-    output = non_negative(get(row, :output_tokens))
-    base = %{total: total, label: token_label(total), composition: nil, cached_label: nil}
+  defp display_model_name(name, code), do: Safety.sanitize_text(name, Safety.sanitize_text(code, gettext("Unknown model")))
 
-    if total > 0 and input + output == total and cached <= input do
-      %{
-        base
-        | composition: [
-            %{key: :cached_input, label: "Cached input", count: cached},
-            %{key: :uncached_input, label: "Uncached input", count: input - cached},
-            %{key: :output, label: "Output", count: output}
-          ],
-          cached_label: cached_label(cached, input)
-      }
+  defp outcome_client(value) do
+    identity = ClientIdentity.from_kind(get(value, :kind))
+
+    if identity.kind == "unknown" do
+      %{identity | label: ClientIdentity.compact_user_agent(get(value, :label)) || gettext("Unknown client")}
+    else
+      identity
+    end
+  end
+
+  defp outcome_model_color(code, colors) do
+    case Safety.sanitize_text(code, nil) do
+      nil -> nil
+      "Unknown model" -> nil
+      model -> Map.get(colors, model, @chart_other_color)
+    end
+  end
+
+  defp tokens(row, total) do
+    input = get(row, :input_tokens)
+    cached = get(row, :cached_input_tokens)
+    output = get(row, :output_tokens)
+    base = %{total: total, label: outcome_token_label(total), cache_percentage_label: nil}
+
+    if valid_token_counts?([get(row, :total_tokens), input, cached, output]) and total > 0 and input + output == total and cached <= input do
+      %{base | cache_percentage_label: cache_percentage_label(cached, input)}
     else
       base
     end
   end
 
-  defp cached_label(0, _input), do: "0 cached"
+  defp valid_token_counts?(counts), do: Enum.all?(counts, &(is_integer(&1) and &1 >= 0))
 
-  defp cached_label(cached, input) when input > 0 do
+  defp cache_percentage_label(0, input) when input > 0, do: "0%"
+
+  defp cache_percentage_label(cached, input) when input > 0 do
     rate = Float.round(cached / input * 100, 1)
-    "#{token_label(cached)} cached · #{rate}% of input"
+    "#{rate}%"
   end
 
-  defp cached_label(_cached, _input), do: nil
+  defp cache_percentage_label(_cached, _input), do: nil
 
   # A client cancellation (`RequestOutcome`) is not a failure: it names no reason.
   defp status("client_cancelled", _code), do: status("client_cancelled")
@@ -394,16 +417,16 @@ defmodule CodexPoolerWeb.Observatory.Presentation do
     %{status | label: status_label(status.label, code)}
   end
 
-  defp status("succeeded"), do: %{data_status: "ok", tone: :success, label: "Succeeded"}
-  defp status("failed"), do: %{data_status: "err", tone: :error, label: "Failed"}
-  defp status("rejected"), do: %{data_status: "err", tone: :error, label: "Rejected"}
+  defp status("succeeded"), do: %{data_status: "ok", tone: :success, label: gettext("Succeeded")}
+  defp status("failed"), do: %{data_status: "err", tone: :error, label: gettext("Failed")}
+  defp status("rejected"), do: %{data_status: "err", tone: :error, label: gettext("Rejected")}
 
-  defp status("accepted"), do: %{data_status: "warn", tone: :warning, label: "Accepted"}
-  defp status("in_progress"), do: %{data_status: "warn", tone: :warning, label: "In progress"}
+  defp status("accepted"), do: %{data_status: "warn", tone: :warning, label: gettext("Accepted")}
+  defp status("in_progress"), do: %{data_status: "warn", tone: :warning, label: gettext("In progress")}
 
-  defp status("client_cancelled"), do: %{data_status: "warn", tone: :warning, label: "Client cancelled"}
+  defp status("client_cancelled"), do: %{data_status: "warn", tone: :warning, label: gettext("Client cancelled")}
 
-  defp status(_value), do: %{data_status: "neutral", tone: :neutral, label: "Unknown"}
+  defp status(_value), do: %{data_status: "neutral", tone: :neutral, label: gettext("Unknown")}
 
   defp endpoint(value), do: if(value in @endpoint_classes, do: value, else: "other")
 
@@ -418,12 +441,12 @@ defmodule CodexPoolerWeb.Observatory.Presentation do
   end
 
   defp cost_detail(%{status: "estimated", label: label}),
-    do: "+ #{label} estimated, awaiting settlement"
+    do: gettext("+ %{label} estimated, awaiting settlement", label: label)
 
-  defp cost_detail(_estimated), do: "not available"
+  defp cost_detail(_estimated), do: gettext("not available")
 
   defp status_label(label, nil), do: label
-  defp status_label(label, code), do: "#{label} · #{Safety.failure_label(code)}"
+  defp status_label(label, code), do: gettext("%{status} · %{reason}", status: label, reason: Safety.failure_label(code))
 
   defp confidence(value, _total) when value in ["settled", "estimated", "partial", "unavailable"],
     do: value
@@ -434,7 +457,7 @@ defmodule CodexPoolerWeb.Observatory.Presentation do
   defp percentage(part, total), do: Float.round(non_negative(part) * 100 / total, 1)
 
   defp traffic_label(tokens, cost_micros),
-    do: "#{token_label(tokens)} tokens · #{money_label(cost_micros)}"
+    do: ngettext("%{tokens} token · %{cost}", "%{tokens} tokens · %{cost}", tokens, tokens: token_label(tokens), cost: money_label(cost_micros))
 
   defp grouped_integer(value),
     do: Regex.replace(~r/\d(?=(\d{3})+$)/, Integer.to_string(value), &(&1 <> ","))
@@ -444,18 +467,24 @@ defmodule CodexPoolerWeb.Observatory.Presentation do
   defp token_label(value) when value < 999_950_000, do: "#{Float.round(value / 1_000_000, 1)}M"
   defp token_label(value), do: "#{Float.round(value / 1_000_000_000, 1)}B"
 
-  defp money_label(micros),
-    do: :io_lib.format("$~.2f", [micros / 1_000_000]) |> IO.iodata_to_binary()
+  defp outcome_token_label(value), do: value |> token_label() |> String.replace("K", "k")
 
-  # Money without the currency glyph, so the model card can tint the amount but
-  # leave the "$" a neutral color to keep it legible.
+  defp money_label(micros),
+    do: "$" <> money_amount(micros)
+
+  # Money without the currency glyph, so the model row can mute the unit.
   defp money_amount(micros),
-    do: :io_lib.format("~.2f", [micros / 1_000_000]) |> IO.iodata_to_binary()
+    do: micros |> Amount.usd_from_micros() |> Amount.round(2) |> Decimal.to_string(:normal)
 
   defp category(%DateTime{} = value), do: Calendar.strftime(value, "%m-%d %H:%M")
   defp category(_value), do: ""
-  defp outcome_timestamp(%DateTime{} = value), do: Calendar.strftime(value, "%b %d, %H:%M:%S")
-  defp outcome_timestamp(_value), do: "not recorded"
+
+  defp outcome_timestamp(%DateTime{} = value) do
+    pattern = if Gettext.get_locale() == "zh_CN", do: "%m月%d日 %H:%M:%S", else: "%b %d, %H:%M:%S"
+    Calendar.strftime(value, pattern)
+  end
+
+  defp outcome_timestamp(_value), do: gettext("not recorded")
 
   defp non_negative(value), do: max(integer(value), 0)
   defp integer(value) when is_integer(value), do: value

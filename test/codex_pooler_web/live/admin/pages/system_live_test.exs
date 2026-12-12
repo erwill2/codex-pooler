@@ -42,6 +42,27 @@ defmodule CodexPoolerWeb.Admin.SystemLiveTest do
     :ok
   end
 
+  test "Chinese system settings translate SMTP labels and validation feedback", %{conn: conn} do
+    {:ok, view, _html} = live(put_locale(conn, "zh-CN"), ~p"/admin/system")
+
+    assert page_title(view) == "系统 - Codex Pooler"
+    assert has_element?(view, "#system-page-header", "系统")
+    assert has_element?(view, "#instance-settings-smtp", "SMTP 投递")
+    assert has_element?(view, "label[for='instance-settings-smtp-username']", "SMTP 用户名")
+    assert has_element?(view, "#instance-settings-smtp-submit", "保存 SMTP 投递设置")
+
+    view |> element("#instance-settings-smtp-test") |> render_click()
+    assert has_element?(view, "#instance-settings-smtp-test-status", "SMTP 已禁用")
+
+    view
+    |> element("#instance-settings-smtp-form")
+    |> render_submit(%{"instance_settings" => %{"smtp" => %{"enabled" => "true", "host" => ""}}})
+
+    assert has_element?(view, "#instance-settings-smtp-errors", "保存前请检查此卡片。")
+    assert has_element?(view, "#instance-settings-smtp-errors", "SMTP 主机")
+    refute InstanceSettings.get!().smtp.enabled
+  end
+
   test "denies instance admins before loading global settings or MCP counts", %{scope: scope} do
     assert {:ok, _settings} =
              InstanceSettings.update_system_settings(InstanceSettings.ensure_singleton!(), %{
@@ -1254,7 +1275,7 @@ defmodule CodexPoolerWeb.Admin.SystemLiveTest do
              from snapshot in PricingSnapshot,
                where:
                  snapshot.model_identifier == "gpt-system-live-pricing" and
-                   snapshot.price_version == "2026-05-23T12:00:00Z:importer-format-2" and
+                   snapshot.price_version == "2026-05-23T12:00:00Z:importer-format-5" and
                    snapshot.source_url == ^source_url
            )
 
@@ -1570,7 +1591,7 @@ defmodule CodexPoolerWeb.Admin.SystemLiveTest do
     refute firewall_html =~ "198.51.100.10/32\\n203.0.113.0/24"
     refute gateway_html =~ "Operator login URL"
     assert gateway_html =~ "Public operator app URL"
-    assert gateway_html =~ "Operator emails append /login to this value."
+    assert gateway_html =~ "Used for sign-in and account recovery links in emails."
     assert has_element?(firewall_view, "#instance-settings-forwarded-client-ip-source")
     assert has_element?(firewall_view, "#instance-settings-forwarded-proxy-depth")
 
@@ -1595,6 +1616,38 @@ defmodule CodexPoolerWeb.Admin.SystemLiveTest do
         ] do
       assert gateway_html =~ hint
     end
+  end
+
+  test "firewall saves independent body-read and decompression timeout controls", %{conn: conn} do
+    {:ok, view, _html} = live(conn, ~p"/admin/system?#{%{"tab" => "firewall"}}")
+
+    assert has_element?(view, "label[for='instance-settings-body-read-timeout-ms']", "Body read timeout (ms)")
+    assert has_element?(view, "label[for='instance-settings-decompression-timeout-ms']", "Decompression timeout (ms)")
+    assert has_element?(view, "#instance-settings-body-read-timeout-ms[value='15000']")
+
+    view
+    |> element("#instance-settings-ingress-form")
+    |> render_submit(%{"instance_settings" => %{"ingress" => %{"body_read_timeout_ms" => "42000", "decompression_timeout_ms" => "3000"}}})
+
+    assert InstanceSettings.get!().ingress.body_read_timeout_ms == 42_000
+    assert InstanceSettings.get!().ingress.decompression_timeout_ms == 3_000
+    {:ok, reloaded, _html} = live(conn, ~p"/admin/system?#{%{"tab" => "firewall"}}")
+    assert has_element?(reloaded, "#instance-settings-body-read-timeout-ms[value='42000']")
+    assert has_element?(reloaded, "#instance-settings-decompression-timeout-ms[value='3000']")
+  end
+
+  test "Chinese firewall translates body-read timeout and its validation", %{conn: conn} do
+    {:ok, view, _html} = live(put_locale(conn, "zh-CN"), ~p"/admin/system?#{%{"tab" => "firewall"}}")
+
+    assert has_element?(view, "label[for='instance-settings-body-read-timeout-ms']", "请求体读取超时（ms）")
+    assert has_element?(view, "label[for='instance-settings-decompression-timeout-ms']", "解压超时（ms）")
+
+    view
+    |> element("#instance-settings-ingress-form")
+    |> render_submit(%{"instance_settings" => %{"ingress" => %{"body_read_timeout_ms" => "0"}}})
+
+    assert has_element?(view, "#instance-settings-ingress-errors", "请求体读取超时（ms）")
+    assert InstanceSettings.get!().ingress.body_read_timeout_ms == 15_000
   end
 
   test "saves and reloads every valid forwarded client policy", %{conn: conn} do
@@ -2150,6 +2203,29 @@ defmodule CodexPoolerWeb.Admin.SystemLiveTest do
     refute has_element?(view, "#instance-settings-openai-status-polling-enabled[checked]")
   end
 
+  test "file controls omit the retired cleanup interval and persist active limits", %{conn: conn} do
+    InstanceSettings.ensure_singleton!()
+    Repo.query!("UPDATE instance_settings SET files = jsonb_set(files, '{abandoned_upload_cleanup_interval_seconds}', '60'::jsonb)")
+
+    {:ok, view, _html} = live(conn, ~p"/admin/system?#{%{"tab" => "gateway"}}")
+    refute has_element?(view, "#instance-settings-abandoned-upload-cleanup-interval-seconds")
+
+    view
+    |> form("#instance-settings-gateway-form", %{
+      "instance_settings" => %{"files" => %{"max_size_bytes" => "123456", "upload_ttl_seconds" => "456"}}
+    })
+    |> render_submit()
+
+    assert has_element?(view, "#instance-settings-gateway-status", "Saved")
+    assert InstanceSettings.get!().files.max_size_bytes == 123_456
+    assert InstanceSettings.get!().files.upload_ttl_seconds == 456
+
+    {:ok, reloaded, _html} = live(conn, ~p"/admin/system?#{%{"tab" => "gateway"}}")
+    assert has_element?(reloaded, "#instance-settings-file-max-size-bytes[value='123456']")
+    assert has_element?(reloaded, "#instance-settings-upload-ttl-seconds[value='456']")
+    refute has_element?(reloaded, "#instance-settings-abandoned-upload-cleanup-interval-seconds")
+  end
+
   test "saves gateway, file, and transcription limits as one card", %{conn: conn, user: user} do
     {:ok, view, _html} = live(conn, ~p"/admin/system?#{%{"tab" => "gateway"}}")
 
@@ -2554,6 +2630,33 @@ defmodule CodexPoolerWeb.Admin.SystemLiveTest do
 
     refute_received {^telemetry_ref, _metadata}
 
+    {:ok, chinese_view, _html} = live(put_locale(conn, "zh-CN"), ~p"/admin/system?#{%{"tab" => "smtp"}}")
+
+    chinese_view
+    |> element("#instance-settings-smtp-form")
+    |> render_change(%{
+      "instance_settings" => %{
+        "smtp" => %{
+          "enabled" => "true",
+          "host" => "localhost",
+          "port" => Integer.to_string(port),
+          "username" => "username",
+          "from" => "candidate@example.com",
+          "ssl" => "false",
+          "tls" => "never",
+          "retries" => "2",
+          "password" => ""
+        }
+      }
+    })
+
+    chinese_html = chinese_view |> element("#instance-settings-smtp-test") |> render_click()
+    assert chinese_html =~ "测试邮件已发送至 #{user.email}"
+    assert_received {^telemetry_ref, chinese_metadata}
+    assert chinese_metadata.email.subject == "Codex Pooler SMTP 测试邮件"
+    assert chinese_metadata.email.text_body == "这封测试邮件确认 Codex Pooler 可以使用当前 SMTP 设置发送邮件。"
+    refute chinese_html =~ stored_password
+
     current = InstanceSettings.get!()
     assert current.smtp.enabled == before.smtp.enabled
     assert current.smtp.host == before.smtp.host
@@ -2743,4 +2846,37 @@ defmodule CodexPoolerWeb.Admin.SystemLiveTest do
   end
 
   defp remote_ip(conn, ip), do: %{conn | remote_ip: ip}
+  @tag :sensitive
+  test "the SMTP form stores a password with outer spaces exactly, keeps it on a blank field, and accepts zero retries", %{conn: conn} do
+    password = " smtp form secret #{System.unique_integer([:positive])} "
+    {:ok, view, _html} = live(conn, ~p"/admin/system?#{%{"tab" => "smtp"}}")
+
+    view
+    |> form("#instance-settings-smtp-form", instance_settings: %{smtp: %{enabled: "true", host: "smtp.example.com", username: "mailer", from: "no-reply@example.com", retries: "0", password: password}})
+    |> render_submit()
+
+    stored = InstanceSettings.get!()
+    assert stored.smtp.enabled
+    assert stored.smtp.retries == 0
+    assert {:ok, ^password} = InstanceSettings.decrypt_smtp_password(stored)
+    assert has_element?(view, "#instance-settings-smtp-retries[value='0']")
+    refute render(view) =~ String.trim(password)
+
+    view
+    |> form("#instance-settings-smtp-form", instance_settings: %{smtp: %{password: "   ", retries: "2"}})
+    |> render_submit()
+
+    kept = InstanceSettings.get!()
+    assert kept.smtp.retries == 2
+    assert {:ok, ^password} = InstanceSettings.decrypt_smtp_password(kept)
+
+    html =
+      view
+      |> form("#instance-settings-smtp-form", instance_settings: %{smtp: %{retries: "-1"}})
+      |> render_submit()
+
+    assert html =~ "Retries"
+    assert has_element?(view, "#instance-settings-smtp-errors")
+    assert InstanceSettings.get!().smtp.retries == 2
+  end
 end

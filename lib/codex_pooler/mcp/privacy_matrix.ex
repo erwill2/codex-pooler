@@ -7,6 +7,8 @@ defmodule CodexPooler.MCP.PrivacyMatrix do
   than the browser admin UI for PII-heavy fields.
   """
 
+  alias CodexPooler.Quotas.DiagnosticReasonCodes
+
   @type entity_family ::
           :operators
           | :invites
@@ -219,6 +221,7 @@ defmodule CodexPooler.MCP.PrivacyMatrix do
         :onboarding_method,
         :status,
         :allow_provider_credits,
+        :usage_cap_percent,
         :plan_family,
         :plan_label,
         :auth_fresh_at,
@@ -262,6 +265,7 @@ defmodule CodexPooler.MCP.PrivacyMatrix do
         :workspace_label,
         :status,
         :allow_provider_credits,
+        :usage_cap_percent,
         :plan_family,
         :assignment_summary,
         :quota_summary,
@@ -503,6 +507,8 @@ defmodule CodexPooler.MCP.PrivacyMatrix do
 
   defp transform(:allowed, :allow_provider_credits, value) when is_boolean(value), do: value
   defp transform(:allowed, :allow_provider_credits, _value), do: nil
+  defp transform(:allowed, :usage_cap_percent, value) when is_integer(value) and value >= 1 and value <= 99, do: value
+  defp transform(:allowed, :usage_cap_percent, _value), do: nil
   defp transform(:allowed, _field, value), do: value
   defp transform(:masked, field, value), do: mask(field, value)
   defp transform(:summarized, field, value), do: summarize(field, value)
@@ -542,11 +548,12 @@ defmodule CodexPooler.MCP.PrivacyMatrix do
       qualification: bounded_enum(value, :qualification, ~w(established provider_attested supported unverified legacy_attested not_applicable), "unverified"),
       scope: "account",
       routing_usable: fetch_summary(value, :routing_usable) == true,
-      reason_codes: bounded_capacity_reasons(fetch_summary(value, :reason_codes))
+      reason_codes: DiagnosticReasonCodes.sanitize(fetch_summary(value, :reason_codes))
     }
   end
 
   defp summarize(:capacity_decision, _value), do: %{}
+  defp summarize(:last_login_at, %DateTime{} = value), do: DateTime.to_iso8601(value)
   defp summarize(_field, value) when is_map(value), do: Map.take(value, safe_summary_keys(value))
   defp summarize(_field, value), do: value
 
@@ -557,13 +564,6 @@ defmodule CodexPooler.MCP.PrivacyMatrix do
   end
 
   defp fetch_summary(value, key), do: Map.get(value, key, Map.get(value, Atom.to_string(key)))
-
-  defp bounded_capacity_reasons(reasons) when is_list(reasons) do
-    allowed = ~w(exhausted not_fresh expired reset_missing unknown_unusable provider_denied provider_credits_disabled provider_credit_capacity_unverified capacity_basis_unknown non_credit_capacity_unverified saved_reset_probe_pending saved_reset_recovery_unavailable)
-    reasons |> Enum.filter(&(&1 in allowed)) |> Enum.uniq() |> Enum.take(12)
-  end
-
-  defp bounded_capacity_reasons(_reasons), do: []
 
   defp fetch_field(attrs, field) do
     cond do

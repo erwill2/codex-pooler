@@ -102,7 +102,7 @@ defmodule CodexPooler.Gateway.Routing.CandidateEligibility do
   end
 
   @compact_support_key "supports_compact_responses"
-  @routable_model_statuses ~w(active stale)
+  @active_model_status "active"
   @health_excluded [
     AssignmentStatus.cooldown_health_status(),
     AssignmentStatus.disabled_health_status(),
@@ -112,7 +112,7 @@ defmodule CodexPooler.Gateway.Routing.CandidateEligibility do
 
   @type candidate :: {PoolUpstreamAssignment.t(), UpstreamIdentity.t()}
   @type gateway_error :: Contracts.gateway_error()
-  @type quota_decision :: %{optional(String.t()) => term()}
+  @type quota_decision :: %{optional(String.t()) => term(), optional(:route_filter_exclusions) => %{optional(Ecto.UUID.t()) => CodexPooler.Gateway.Runtime.Dispatch.RouteState.filter_exclusion()}}
   @type payload :: map()
   @type pool_ref :: Pool.t() | Model.t() | Ecto.UUID.t()
   @type model_visibility_hydration :: %{
@@ -158,10 +158,7 @@ defmodule CodexPooler.Gateway.Routing.CandidateEligibility do
 
     %{}
     |> Map.put(:visible_candidates_by_model_id, candidates_by_model_id(models, candidates))
-    |> Map.put(
-      :candidates_by_model_id,
-      routable_candidates_by_model_id(models, candidates, timestamp)
-    )
+    |> Map.put(:candidates_by_model_id, routable_candidates_by_model_id(models, candidates))
     |> Map.put(:hydrated_at, timestamp)
     |> then(fn hydration ->
       Map.put(hydration, :visible_models, visible_models(models, hydration))
@@ -508,12 +505,12 @@ defmodule CodexPooler.Gateway.Routing.CandidateEligibility do
   defp list_active_models(pool_id) do
     Repo.all(
       from model in Model,
-        where: model.pool_id == ^pool_id and model.status in ^@routable_model_statuses,
+        where: model.pool_id == ^pool_id and model.status == ^@active_model_status,
         order_by: [asc: model.exposed_model_id]
     )
   end
 
-  defp list_visible_candidate_rows(models, _timestamp) when is_list(models) do
+  defp list_visible_candidate_rows(models, timestamp) when is_list(models) do
     assignment_ids = models |> Enum.flat_map(&source_assignment_ids/1) |> Enum.uniq()
 
     if assignment_ids == [] do
@@ -530,7 +527,8 @@ defmodule CodexPooler.Gateway.Routing.CandidateEligibility do
             assignment.id in ^assignment_ids and assignment.status == ^assignment_active_status and
               assignment.eligibility_status == ^assignment_eligible_status and
               assignment.health_status not in ^@health_excluded and
-              identity.status in ^@visible_identity_statuses,
+              identity.status in ^@visible_identity_statuses and
+              (is_nil(assignment.cooldown_until) or assignment.cooldown_until <= ^timestamp),
           order_by: [asc: assignment.created_at, asc: assignment.id],
           select: {assignment, identity}
       )
@@ -550,15 +548,14 @@ defmodule CodexPooler.Gateway.Routing.CandidateEligibility do
     end)
   end
 
-  defp routable_candidates_by_model_id(models, candidates, timestamp) do
+  defp routable_candidates_by_model_id(models, candidates) do
     active_health_status = PoolUpstreamAssignment.active_health_status()
 
     candidates_by_model_id(models, candidates)
     |> Map.new(fn {model_id, model_candidates} ->
       {model_id,
        Enum.filter(model_candidates, fn {assignment, _identity} ->
-         assignment.health_status == active_health_status and
-           cooldown_expired?(assignment.cooldown_until, timestamp)
+         assignment.health_status == active_health_status
        end)}
     end)
   end
@@ -574,7 +571,6 @@ defmodule CodexPooler.Gateway.Routing.CandidateEligibility do
 
   defp routable_candidates_by_source_ids(%{} = hydration, %Model{} = model) do
     active_health_status = PoolUpstreamAssignment.active_health_status()
-    timestamp = Map.get(hydration, :hydrated_at, DateTime.utc_now())
     source_ids = MapSet.new(source_assignment_ids(model))
 
     hydration
@@ -584,20 +580,13 @@ defmodule CodexPooler.Gateway.Routing.CandidateEligibility do
     |> Enum.uniq_by(fn {assignment, _identity} -> assignment.id end)
     |> Enum.filter(fn {assignment, _identity} ->
       assignment.health_status == active_health_status and
-        cooldown_expired?(assignment.cooldown_until, timestamp) and
         MapSet.member?(source_ids, assignment.id)
     end)
   end
 
-  defp cooldown_expired?(nil, _timestamp), do: true
-
-  defp cooldown_expired?(%DateTime{} = cooldown_until, %DateTime{} = timestamp) do
-    DateTime.compare(cooldown_until, timestamp) != :gt
-  end
-
   defp visible_models(models, %{visible_candidates_by_model_id: visible_candidates}) do
     Enum.filter(models, fn %Model{} = model ->
-      source_assignment_ids(model) != [] or Map.get(visible_candidates, model.id, []) != []
+      Map.get(visible_candidates, model.id, []) != []
     end)
   end
 
@@ -622,13 +611,18 @@ defmodule CodexPooler.Gateway.Routing.CandidateEligibility do
   end
 
   defp model_source_plan_rank(%UpstreamIdentity{} = identity) do
-    plan = identity.plan_family || identity.plan_label || ""
+    case identity.plan_family || identity.plan_label do
+      nil -> 0
+      plan -> plan |> String.downcase() |> plan_family_rank()
+    end
+  end
 
+  defp plan_family_rank(plan) do
     cond do
-      plan =~ ~r/enterprise|team/i -> 4
-      plan =~ ~r/pro/i -> 3
-      plan =~ ~r/plus/i -> 2
-      plan =~ ~r/free/i -> 1
+      String.contains?(plan, ["enterprise", "team"]) -> 4
+      String.contains?(plan, "pro") -> 3
+      String.contains?(plan, "plus") -> 2
+      String.contains?(plan, "free") -> 1
       true -> 0
     end
   end

@@ -18,7 +18,9 @@
   <a href="#cline-setup" title="Cline"><img src=".github/assets/cline-favicon.png" alt="Cline" width="24" height="24"></a>
   <a href="#goose-setup" title="Goose"><img src=".github/assets/goose-favicon.png" alt="Goose" width="24" height="24"></a>
   <a href="#deepseek-harness-setup" title="DeepSeek Harness"><img src=".github/assets/deepseek-harness-favicon.png" alt="DeepSeek Harness" width="24" height="24"></a>
+  <a href="#freehand-setup" title="Freehand"><img src=".github/assets/freehand-favicon.png" alt="Freehand" width="24" height="24"></a>
   <a href="#windmill-setup" title="Windmill AI"><img src=".github/assets/windmill-favicon.png" alt="Windmill AI" width="24" height="24"></a>
+  <a href="#home-assistant-setup" title="Home Assistant"><img src=".github/assets/home-assistant-favicon.png" alt="Home Assistant" width="24" height="24"></a>
   <a href="#openhands-setup" title="OpenHands"><img src=".github/assets/openhands-favicon.png" alt="OpenHands" width="24" height="24"></a>
   <a href="#openai-python-sdk-setup" title="OpenAI-compatible SDKs"><img src=".github/assets/python-favicon.png" alt="OpenAI-compatible SDKs" width="24" height="24"></a>
   <a href="#openai-node-sdk-setup" title="OpenAI-compatible SDKs"><img src=".github/assets/nodejs-favicon.png" alt="OpenAI-compatible SDKs" width="24" height="24"></a>
@@ -26,13 +28,13 @@
 </p>
 
 <p align="center">
-  <strong>English</strong>
+  <strong>🇺🇸 English</strong>
   ·
-  <a href="README.zh-CN.md">简体中文</a>
+  <a href="README.zh-CN.md">🇨🇳 简体中文</a>
   ·
-  <a href="README.es.md">Español</a>
+  <a href="README.es.md">🇪🇸 Español</a>
   ·
-  <a href="README.ja.md">日本語</a>
+  <a href="README.ja.md">🇯🇵 日本語</a>
 </p>
 
 <p align="center">
@@ -51,6 +53,11 @@
   <a href="https://x.com/icoretech_inc">X</a>
   ·
   <a href="https://reddit.com/r/CodexPooler">Reddit</a>
+</p>
+
+<p align="center">
+  <a href="https://trendshift.io/repositories/53664?utm_source=trendshift-badge&amp;utm_medium=badge&amp;utm_campaign=badge-trendshift-53664" target="_blank" rel="noopener noreferrer"><img src="https://trendshift.io/api/badge/trendshift/repositories/53664/daily?language=Elixir" alt="icoretech%2Fcodex-pooler | Trendshift" width="250" height="55"/></a>
+  <a href="https://www.producthunt.com/products/codex-pooler?embed=true&amp;utm_source=badge-featured&amp;utm_medium=badge&amp;utm_campaign=badge-codex-pooler" target="_blank" rel="noopener noreferrer"><picture><source media="(prefers-color-scheme: dark)" srcset="https://api.producthunt.com/widgets/embed-image/v1/featured.svg?post_id=1161452&amp;theme=dark"><img src="https://api.producthunt.com/widgets/embed-image/v1/featured.svg?post_id=1161452&amp;theme=light" alt="Codex Pooler on Product Hunt" width="250" height="54"></picture></a>
 </p>
 
 <p align="center">
@@ -142,7 +149,7 @@ assigned Pools.
 ## Harness Configuration
 
 Start with a running Codex Pooler instance, a Pool API key, and an installed
-client. The examples include `gpt-6-luna`, `gpt-6.1-sol` and `gpt-6-astra`, with
+client. The examples include `gpt-6-luna`, `gpt-6.2-sol` and `gpt-6.3-astra`, with
 Sol selected by default. Keep the models available to your Pool.
 Replace `<pool-api-key>` with your key and run the command for your terminal
 before starting the client.
@@ -197,11 +204,12 @@ and uses a separate token; see [Operator MCP Service](#operator-mcp-service).
 | Windows | `%USERPROFILE%\.codex\config.toml` |
 
 Open `config.toml` at the path for your system and add the following. If you
-set `CODEX_HOME`, use the file in that folder instead. If the file already has
-a `[features]` section, add the setting to that section.
+set `CODEX_HOME`, use the file in that folder instead. Keep `name = "OpenAI"`
+to preserve Codex's native features. Catalog discovery is enabled by default;
+`model_catalog_url` points it at your Pool.
 
 ```toml
-model = "gpt-6.1-sol"
+model = "gpt-6.2-sol"
 model_provider = "codex-pooler-ws"
 
 [model_providers.codex-pooler-ws]
@@ -212,16 +220,13 @@ env_key = "CODEX_POOLER_API_KEY"
 wire_api = "responses"
 supports_websockets = true
 requires_openai_auth = true
-
-[features]
-api_key_model_discovery = true
 ```
 
 Restart Codex and choose a model available to your Pool.
 If you use Codex Desktop,
 follow the full guide to make your API key available to the app.
 
-**[Full setup & extras](https://www.codex-pooler.com/docs/clients/codex-cli-desktop/)** — desktop setup, account settings and existing conversations.
+**[Full setup & extras](https://www.codex-pooler.com/docs/clients/codex-cli-desktop/)** — desktop setup, account settings, existing conversations and the optional custom provider name with its limitations.
 
 </details>
 
@@ -245,7 +250,7 @@ for your OpenCode version below.
 ```jsonc
 {
   "$schema": "https://opencode.ai/config.json",
-  "model": "codex-pooler/gpt-6.1-sol",
+  "model": "codex-pooler/gpt-6.2-sol",
   "agents": {
     "title": {
       "model": "codex-pooler/gpt-6-luna"
@@ -276,8 +281,8 @@ for your OpenCode version below.
             "reasoningSummary": "auto"
           }
         },
-        "gpt-6.1-sol": {
-          "modelID": "gpt-6.1-sol",
+        "gpt-6.2-sol": {
+          "modelID": "gpt-6.2-sol",
           "capabilities": {
             "tools": true,
             "input": ["text", "image"],
@@ -289,8 +294,8 @@ for your OpenCode version below.
             "reasoningSummary": "auto"
           }
         },
-        "gpt-6-astra": {
-          "modelID": "gpt-6-astra",
+        "gpt-6.3-astra": {
+          "modelID": "gpt-6.3-astra",
           "capabilities": {
             "tools": true,
             "input": ["text", "image"],
@@ -315,7 +320,7 @@ for your OpenCode version below.
 ```jsonc
 {
   "$schema": "https://opencode.ai/config.json",
-  "model": "openai/gpt-6.1-sol",
+  "model": "openai/gpt-6.2-sol",
   "small_model": "openai/gpt-6-luna",
   "provider": {
     "openai": {
@@ -345,9 +350,9 @@ for your OpenCode version below.
           },
           "limit": { "context": 828400, "input": 828400, "output": 64000 }
         },
-        "gpt-6.1-sol": {
-          "id": "gpt-6.1-sol",
-          "name": "GPT-6.1 Sol",
+        "gpt-6.2-sol": {
+          "id": "gpt-6.2-sol",
+          "name": "GPT-6.2 Sol",
           "family": "gpt",
           "attachment": true,
           "reasoning": true,
@@ -364,9 +369,9 @@ for your OpenCode version below.
           },
           "limit": { "context": 828400, "input": 828400, "output": 64000 }
         },
-        "gpt-6-astra": {
-          "id": "gpt-6-astra",
-          "name": "GPT-6 Astra",
+        "gpt-6.3-astra": {
+          "id": "gpt-6.3-astra",
+          "name": "GPT-6.3 Astra",
           "family": "gpt",
           "attachment": true,
           "reasoning": true,
@@ -412,7 +417,7 @@ Open `openclaw.json` at the path for your system and add this configuration:
   agents: {
     defaults: {
       model: {
-        primary: "openai/gpt-6.1-sol",
+        primary: "openai/gpt-6.2-sol",
         list: [{ id: "background", model: "openai/gpt-6-luna" }],
       },
       compaction: { reserveTokens: 128000 },
@@ -438,8 +443,8 @@ Open `openclaw.json` at the path for your system and add this configuration:
             maxTokens: 128000,
           },
           {
-            id: "gpt-6.1-sol",
-            name: "GPT-6.1 Sol via Codex Pooler",
+            id: "gpt-6.2-sol",
+            name: "GPT-6.2 Sol via Codex Pooler",
             reasoning: true,
             input: ["text", "image"],
             contextWindow: 828400,
@@ -447,8 +452,8 @@ Open `openclaw.json` at the path for your system and add this configuration:
             maxTokens: 128000,
           },
           {
-            id: "gpt-6-astra",
-            name: "GPT-6 Astra via Codex Pooler",
+            id: "gpt-6.3-astra",
+            name: "GPT-6.3 Astra via Codex Pooler",
             reasoning: true,
             input: ["text", "image"],
             contextWindow: 828400,
@@ -493,7 +498,7 @@ Add this to `config.yaml` in the same folder, then restart Hermes:
 
 ```yaml
 model:
-  default: gpt-6.1-sol
+  default: gpt-6.2-sol
   provider: openai-api
   base_url: http://localhost:4000/v1
   api_mode: codex_responses
@@ -507,7 +512,8 @@ agent:
 
 image_gen:
   provider: openai
-  model: gpt-image-2.5-flare-medium
+  openai:
+    model: gpt-image-2.6-flare
 
 stt:
   enabled: true
@@ -566,8 +572,8 @@ Open `models.json` at the path for your system and add this configuration:
           "thinkingLevelMap": { "xhigh": "xhigh" }
         },
         {
-          "id": "gpt-6.1-sol",
-          "name": "GPT-6.1 Sol via Codex Pooler",
+          "id": "gpt-6.2-sol",
+          "name": "GPT-6.2 Sol via Codex Pooler",
           "reasoning": true,
           "input": ["text", "image"],
           "contextWindow": 828400,
@@ -575,8 +581,8 @@ Open `models.json` at the path for your system and add this configuration:
           "thinkingLevelMap": { "xhigh": "xhigh" }
         },
         {
-          "id": "gpt-6-astra",
-          "name": "GPT-6 Astra via Codex Pooler",
+          "id": "gpt-6.3-astra",
+          "name": "GPT-6.3 Astra via Codex Pooler",
           "reasoning": true,
           "input": ["text", "image"],
           "contextWindow": 828400,
@@ -594,11 +600,11 @@ Add these defaults to `settings.json` in the same folder:
 ```json
 {
   "defaultProvider": "codex-pooler",
-  "defaultModel": "gpt-6.1-sol",
+  "defaultModel": "gpt-6.2-sol",
   "enabledModels": [
     "codex-pooler/gpt-6-luna",
-    "codex-pooler/gpt-6.1-sol",
-    "codex-pooler/gpt-6-astra"
+    "codex-pooler/gpt-6.2-sol",
+    "codex-pooler/gpt-6.3-astra"
   ],
   "compaction": { "reserveTokens": 128000 }
 }
@@ -650,16 +656,16 @@ providers:
           streamIdleTimeoutMs: 300000
         contextWindow: 828400
         maxTokens: 128000
-      - id: gpt-6.1-sol
-        name: GPT-6.1 Sol via Codex Pooler
+      - id: gpt-6.2-sol
+        name: GPT-6.2 Sol via Codex Pooler
         reasoning: true
         input: [text, image]
         compat:
           streamIdleTimeoutMs: 300000
         contextWindow: 828400
         maxTokens: 128000
-      - id: gpt-6-astra
-        name: GPT-6 Astra via Codex Pooler
+      - id: gpt-6.3-astra
+        name: GPT-6.3 Astra via Codex Pooler
         reasoning: true
         input: [text, image]
         compat:
@@ -675,21 +681,21 @@ startup:
   setupWizard: false
 enabledModels:
   - codex-pooler/gpt-6-luna
-  - codex-pooler/gpt-6.1-sol
-  - codex-pooler/gpt-6-astra
+  - codex-pooler/gpt-6.2-sol
+  - codex-pooler/gpt-6.3-astra
 modelProviderOrder:
   - codex-pooler
 modelRoles:
-  default: codex-pooler/gpt-6.1-sol:high
+  default: codex-pooler/gpt-6.2-sol:high
   smol: codex-pooler/gpt-6-luna:low
   tiny: codex-pooler/gpt-6-luna:minimal
-  slow: codex-pooler/gpt-6-astra:xhigh
-  plan: codex-pooler/gpt-6-astra:xhigh
-  task: codex-pooler/gpt-6.1-sol:high
-  vision: codex-pooler/gpt-6.1-sol:high
-  advisor: codex-pooler/gpt-6.1-sol:medium
+  slow: codex-pooler/gpt-6.3-astra:xhigh
+  plan: codex-pooler/gpt-6.3-astra:xhigh
+  task: codex-pooler/gpt-6.2-sol:high
+  vision: codex-pooler/gpt-6.2-sol:high
+  advisor: codex-pooler/gpt-6.2-sol:medium
   commit: codex-pooler/gpt-6-luna:minimal
-  designer: codex-pooler/gpt-6-astra:high
+  designer: codex-pooler/gpt-6.3-astra:high
 compaction:
   enabled: true
   thresholdPercent: 80
@@ -736,9 +742,9 @@ Merge this provider into `models.json`, keeping any existing providers:
       "apiKey": "$CODEX_POOLER_API_KEY",
       "authHeader": true,
       "models": [
-        { "id": "gpt-6.1-sol", "reasoning": true, "defaultThinkingLevel": "medium", "input": ["text"] },
+        { "id": "gpt-6.2-sol", "reasoning": true, "defaultThinkingLevel": "medium", "input": ["text"] },
         { "id": "gpt-6-luna", "reasoning": true, "defaultThinkingLevel": "low", "input": ["text"] },
-        { "id": "gpt-6-astra", "reasoning": true, "defaultThinkingLevel": "high", "input": ["text"] }
+        { "id": "gpt-6.3-astra", "reasoning": true, "defaultThinkingLevel": "high", "input": ["text"] }
       ]
     }
   }
@@ -749,7 +755,7 @@ Keep the `$` in the API-key reference and replace the example URL with your
 Pooler's `/v1` URL. Keep only models available to your Pool. Start with Sol:
 
 ```bash
-omo --provider codex-pooler --model gpt-6.1-sol --thinking medium
+omo --provider codex-pooler --model gpt-6.2-sol --thinking medium
 ```
 
 This setup covers text requests. The guide includes saved defaults and a
@@ -796,7 +802,7 @@ Open `kilo.jsonc` at the path for your system and add this configuration:
 ```jsonc
 {
   "$schema": "https://app.kilo.ai/config.json",
-  "model": "codex-pooler/gpt-6.1-sol",
+  "model": "codex-pooler/gpt-6.2-sol",
   "enabled_providers": ["codex-pooler"],
   "provider": {
     "codex-pooler": {
@@ -817,8 +823,8 @@ Open `kilo.jsonc` at the path for your system and add this configuration:
           },
           "limit": { "context": 828400, "input": 828400, "output": 64000 }
         },
-        "gpt-6.1-sol": {
-          "name": "GPT-6.1 Sol via Codex Pooler",
+        "gpt-6.2-sol": {
+          "name": "GPT-6.2 Sol via Codex Pooler",
           "tool_call": true,
           "reasoning": true,
           "temperature": false,
@@ -829,8 +835,8 @@ Open `kilo.jsonc` at the path for your system and add this configuration:
           },
           "limit": { "context": 828400, "input": 828400, "output": 64000 }
         },
-        "gpt-6-astra": {
-          "name": "GPT-6 Astra via Codex Pooler",
+        "gpt-6.3-astra": {
+          "name": "GPT-6.3 Astra via Codex Pooler",
           "tool_call": true,
           "reasoning": true,
           "temperature": false,
@@ -865,7 +871,7 @@ Sign in to Trae, open **Settings → Models**, and add a custom model:
 | API format | OpenAI Chat Completions |
 | Custom Request URL | `http://localhost:4000/v1` |
 | Full URL | Off |
-| Model ID | `gpt-6.1-sol` |
+| Model ID | `gpt-6.2-sol` |
 | API key | Your Pool API key |
 | Model Series | Default |
 
@@ -893,7 +899,7 @@ off in the agent model picker, and select it under **Custom Models**.
 Open `.aider.conf.yml` at the path for your system and add these settings:
 
 ```yaml
-model: openai/gpt-6.1-sol
+model: openai/gpt-6.2-sol
 openai-api-base: http://localhost:4000/v1
 ```
 
@@ -955,9 +961,9 @@ models:
       maxTokens: 128000
     roles: [chat, edit, apply, summarize]
     capabilities: [tool_use, image_input]
-  - name: GPT-6.1 Sol via Codex Pooler
+  - name: GPT-6.2 Sol via Codex Pooler
     provider: openai
-    model: gpt-6.1-sol
+    model: gpt-6.2-sol
     apiBase: http://localhost:4000/v1
     apiKey: "${{ secrets.CODEX_POOLER_API_KEY }}"
     contextLength: 828400
@@ -965,9 +971,9 @@ models:
       maxTokens: 128000
     roles: [chat, edit, apply, summarize]
     capabilities: [tool_use, image_input]
-  - name: GPT-6 Astra via Codex Pooler
+  - name: GPT-6.3 Astra via Codex Pooler
     provider: openai
-    model: gpt-6-astra
+    model: gpt-6.3-astra
     apiBase: http://localhost:4000/v1
     apiKey: "${{ secrets.CODEX_POOLER_API_KEY }}"
     contextLength: 828400
@@ -999,13 +1005,13 @@ cline auth \
   --provider openai \
   --apikey "$CODEX_POOLER_API_KEY" \
   --baseurl http://localhost:4000/v1 \
-  --modelid gpt-6.1-sol
+  --modelid gpt-6.2-sol
 ```
 
 **Windows PowerShell**
 
 ```powershell
-cline auth --provider openai --apikey "$env:CODEX_POOLER_API_KEY" --baseurl http://localhost:4000/v1 --modelid gpt-6.1-sol
+cline auth --provider openai --apikey "$env:CODEX_POOLER_API_KEY" --baseurl http://localhost:4000/v1 --modelid gpt-6.2-sol
 ```
 
 Start Cline and use the saved model. In the IDE extension, choose
@@ -1033,7 +1039,7 @@ Open `config.yaml` at the path for your system and add this configuration:
 
 ```yaml
 GOOSE_PROVIDER: openai
-GOOSE_MODEL: gpt-6.1-sol
+GOOSE_MODEL: gpt-6.2-sol
 OPENAI_HOST: http://localhost:4000
 OPENAI_BASE_PATH: v1/chat/completions
 GOOSE_CONTEXT_LIMIT: 828400
@@ -1089,20 +1095,42 @@ add the following. If you set `DSH_HOME`, use its `profiles/headless` folder:
         models:
           - id: gpt-6-luna
             contextWindow: 828400
-          - id: gpt-6.1-sol
+          - id: gpt-6.2-sol
             contextWindow: 828400
-          - id: gpt-6-astra
+          - id: gpt-6.3-astra
             contextWindow: 828400
 - id: agent-default-model
   config:
     provider: codex-pooler
-    model: gpt-6.1-sol
+    model: gpt-6.2-sol
 ```
 
 Keep any existing settings in these entries when adding the configuration.
 Start DeepSeek Harness with `dsh --profile headless`.
 
 **[Full setup & extras](https://www.codex-pooler.com/docs/clients/deepseek-harness/)** — installation, tools and extra settings.
+
+</details>
+
+<a id="freehand-setup"></a>
+
+<details>
+<summary><img src=".github/assets/freehand-favicon.png" alt="" width="16" height="16"> Freehand Desktop / CLI</summary>
+
+In Freehand Desktop, add a **Custom compatible service** in **Settings → Models**. Set its protocol to **OpenAI Responses** in **Advanced settings**. For the CLI, export your Pool API key as `CODEX_POOLER_API_KEY` and add these fields to `~/.freehand/config.json`.
+
+```json
+{
+  "provider": "openai-responses",
+  "api_base": "https://codex-pooler.example.com/v1",
+  "api_key_env": "CODEX_POOLER_API_KEY",
+  "auth": "api_key",
+  "model": "gpt-6.3-astra",
+  "reasoning_effort": "low"
+}
+```
+
+Run `freehand` in your project. Use `freehand -c` to continue the last session in that directory. [Freehand setup guide](https://www.codex-pooler.com/docs/clients/freehand/)
 
 </details>
 
@@ -1134,11 +1162,11 @@ providers:
     resource_path: u/<owner>/codex_pooler
     models:
       - gpt-6-luna
-      - gpt-6.1-sol
-      - gpt-6-astra
+      - gpt-6.2-sol
+      - gpt-6.3-astra
 default_model:
   provider: customai
-  model: gpt-6.1-sol
+  model: gpt-6.2-sol
 metadata_model:
   provider: customai
   model: gpt-6-luna
@@ -1148,6 +1176,35 @@ Use a URL reachable from the Windmill server; private addresses require
 `ALLOW_PRIVATE_AI_BASE_URLS=true` on that server.
 
 **[Full setup & extras](https://www.codex-pooler.com/docs/clients/windmill/)** — resource creation, workspace configuration and supported features.
+
+</details>
+
+<a id="home-assistant-setup"></a>
+
+<details>
+<summary><img src=".github/assets/home-assistant-favicon.png" alt="Home Assistant logo" width="16" height="16"> Home Assistant Container <code>OPENAI_BASE_URL</code></summary>
+
+Home Assistant's OpenAI Conversation integration can use Codex Pooler's narrow
+OpenAI-compatible `/v1` surface from a Home Assistant Container process. Set the
+endpoint in the container environment, then add the integration in Home
+Assistant and enter a Pool API key:
+
+```yaml
+services:
+  homeassistant:
+    environment:
+      OPENAI_BASE_URL: https://codex-pooler.example.com/v1
+```
+
+Restart Home Assistant before adding the integration. Choose a model returned by
+`GET /v1/models`; use Full serving mode when Assist needs tools. The integration
+form has no custom endpoint field, and Home Assistant's official docs do not
+endorse third-party endpoints. This is the tested Container setup for Codex
+Pooler.
+
+To configure reasoning, open **OpenAI → Conversation subentry → Reconfigure conversation agent** and disable **Recommended model settings**. Enter the exact model ID returned by `GET /v1/models` (for example, `gpt-6-luna` if listed), then choose a **Reasoning effort** supported by that model. **Reasoning summary: Off** only hides the summary; **Reasoning effort: None** disables reasoning where the model supports it.
+
+**[Full setup & extras](https://www.codex-pooler.com/docs/clients/home-assistant/)** — container environment, model selection, request verification and compatibility limits.
 
 </details>
 
@@ -1189,7 +1246,7 @@ client = OpenAI(
 )
 
 response = client.responses.create(
-    model="gpt-6.1-sol",
+    model="gpt-6.2-sol",
     input="Write a one-sentence status update.",
 )
 
@@ -1219,7 +1276,7 @@ const client = new OpenAI({
 });
 
 const response = await client.responses.create({
-  model: "gpt-6.1-sol",
+  model: "gpt-6.2-sol",
   input: "Write a one-sentence status update.",
 });
 
@@ -1250,7 +1307,7 @@ const pooler = createOpenAI({
 });
 
 const { text } = await generateText({
-  model: pooler.responses("gpt-6.1-sol"),
+  model: pooler.responses("gpt-6.2-sol"),
   prompt: "Write a one-sentence status update.",
 });
 

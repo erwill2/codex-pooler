@@ -323,7 +323,7 @@ defmodule CodexPooler.Accounting.Rollups do
   @hourly_model_usage_rebuild_sql """
   WITH source AS MATERIALIZED (
     SELECT
-      date_trunc('hour', entry.occurred_at) AS bucket_started_at,
+      date_trunc('hour', entry.occurred_at AT TIME ZONE 'UTC') AS bucket_started_at,
       entry.id AS ledger_entry_id,
       entry.occurred_at,
       entry.created_at,
@@ -403,8 +403,8 @@ defmodule CodexPooler.Accounting.Rollups do
   ),
   deleted AS (
     DELETE FROM public.hourly_model_usage_rollups AS rollup
-    WHERE rollup.bucket_started_at >= $1
-      AND rollup.bucket_started_at < $2
+    WHERE rollup.bucket_started_at >= ($1::timestamptz AT TIME ZONE 'UTC')
+      AND rollup.bucket_started_at < ($2::timestamptz AT TIME ZONE 'UTC')
       AND rollup.updated_at <= $3
       AND NOT EXISTS (
         SELECT 1
@@ -507,6 +507,32 @@ defmodule CodexPooler.Accounting.Rollups do
       ) do
     subtract!(previous_request, previous_settlement)
     accumulate!(request, settlement)
+  end
+
+  @doc false
+  @spec reconcile_outcome!(Request.t(), Request.t(), LedgerEntry.t()) :: :ok
+  def reconcile_outcome!(%Request{} = previous_request, %Request{} = request, %LedgerEntry{} = settlement) do
+    delta = [success_count: success_count(request) - success_count(previous_request), failure_count: failure_count(request) - failure_count(previous_request)]
+    timestamp = settlement.occurred_at || now()
+    date = DateTime.to_date(timestamp)
+
+    request
+    |> daily_rollup_identities(settlement)
+    |> Enum.each(fn identity -> update_outcome!(DailyRollup, rollup_lookup(identity, date), delta) end)
+
+    case hourly_model_identity(request) do
+      nil -> :ok
+      identity -> update_outcome!(HourlyModelUsageRollup, %{bucket_started_at: hour_bucket(timestamp), pool_id: request.pool_id, model_code: identity.model_code}, delta)
+    end
+  end
+
+  defp update_outcome!(schema, lookup, delta) do
+    query = from row in schema, where: ^Enum.to_list(lookup)
+
+    case Repo.update_all(query, inc: delta, set: [updated_at: now()]) do
+      {1, _rows} -> :ok
+      {0, _rows} -> raise Ecto.NoResultsError, queryable: schema
+    end
   end
 
   defp subtract!(%Request{} = request, %LedgerEntry{} = settlement) do

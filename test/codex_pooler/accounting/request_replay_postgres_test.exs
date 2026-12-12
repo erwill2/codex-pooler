@@ -6,6 +6,7 @@ defmodule CodexPooler.Accounting.RequestReplayPostgresTest do
   import CodexPooler.RequestReplayFixtures
   import CodexPooler.UnboxedFixture, only: [register_unboxed_cleanup!: 1]
   alias CodexPooler.Access.APIKey
+  alias CodexPooler.Accounting
   alias CodexPooler.Accounting.{Attempt, LedgerEntry, Request}
   alias CodexPooler.Accounting.RequestReplay
   alias CodexPooler.Accounting.RequestReplayEntitlement
@@ -15,6 +16,111 @@ defmodule CodexPooler.Accounting.RequestReplayPostgresTest do
   alias CodexPooler.Pools.Pool
   alias CodexPooler.Repo
   alias Ecto.Adapters.SQL.Sandbox
+
+  test "replay consume permits a reservation holding the policy binding to insert its Pool reference" do
+    fixture = committed_replay_fixture!()
+    observer = start_observer!()
+    supervisor = start_supervised!(Task.Supervisor)
+    parent = self()
+    {:ok, armed} = Sandbox.unboxed_run(Repo, fn -> RequestReplay.arm(arm_input(fixture)) end)
+    input = consume_input(fixture, armed, :crypto.strong_rand_bytes(32))
+    allow_committed_owner(fixture)
+
+    reservation =
+      Task.Supervisor.async_nolink(supervisor, fn ->
+        Sandbox.unboxed_run(Repo, fn ->
+          Repo.transaction(fn ->
+            # This is the same binding that reserve locks before inserting the request.
+            assert [_ | _] = Repo.all(from binding in CodexPooler.Access.APIKeyPolicyBinding, where: binding.api_key_id == ^fixture.api_key.id, lock: "FOR UPDATE")
+            [[backend]] = Repo.query!("SELECT pg_backend_pid()").rows
+            send(parent, {:policy_locked, self(), backend})
+
+            receive do
+              :reserve -> :ok
+            after
+              15_000 -> flunk("reservation barrier expired")
+            end
+
+            Accounting.reserve(fixture.auth, fixture.model, %{"model" => fixture.model.exposed_model_id, "max_output_tokens" => 1}, %{endpoint: "/backend-api/codex/responses", transport: "http_sse", correlation_id: Ecto.UUID.generate()})
+          end)
+        end)
+      end)
+
+    assert_receive {:policy_locked, reservation_pid, reservation_backend}, 15_000
+
+    consumer =
+      Task.Supervisor.async_nolink(supervisor, fn ->
+        Sandbox.unboxed_run(Repo, fn ->
+          [[backend]] = Repo.query!("SELECT pg_backend_pid()").rows
+          send(parent, {:consume_backend, backend})
+          RequestReplay.consume(input)
+        end)
+      end)
+
+    assert_receive {:consume_backend, consumer_backend}, 15_000
+    refute consumer_backend == reservation_backend
+    await_backend_blocked!(observer, consumer_backend, reservation_backend)
+    send(reservation_pid, :reserve)
+
+    assert {:ok, {:ok, _reservation}} = await_lock_task!(reservation)
+    assert {:ok, consumed} = await_lock_task!(consumer)
+    assert consumed.attempt.replay_generation == 1
+
+    Sandbox.unboxed_run(Repo, fn ->
+      assert request_attempt_count(fixture.request.id) == 2
+      assert terminal_ledger_count(fixture.request.id, "settlement") == 0
+      assert terminal_ledger_count(fixture.request.id, "release") == 0
+    end)
+
+    cleanup_fixture(fixture)
+  end
+
+  test "replay consume holds the Pool status fence until its transaction commits" do
+    fixture = committed_replay_fixture!()
+    observer = start_observer!()
+    supervisor = start_supervised!(Task.Supervisor)
+    parent = self()
+    {:ok, armed} = Sandbox.unboxed_run(Repo, fn -> RequestReplay.arm(arm_input(fixture)) end)
+    input = consume_input(fixture, armed, :crypto.strong_rand_bytes(32))
+    allow_committed_owner(fixture)
+
+    consumer =
+      Task.Supervisor.async_nolink(supervisor, fn ->
+        Sandbox.unboxed_run(Repo, fn ->
+          Repo.transaction(fn ->
+            assert {:ok, consumed} = RequestReplay.consume(input)
+            [[backend]] = Repo.query!("SELECT pg_backend_pid()").rows
+            send(parent, {:consume_locked, self(), backend})
+
+            receive do
+              :commit_consume -> consumed
+            after
+              15_000 -> flunk("consume barrier expired")
+            end
+          end)
+        end)
+      end)
+
+    assert_receive {:consume_locked, consumer_pid, consumer_backend}, 15_000
+
+    updater =
+      Task.Supervisor.async_nolink(supervisor, fn ->
+        Sandbox.unboxed_run(Repo, fn ->
+          [[backend]] = Repo.query!("SELECT pg_backend_pid()").rows
+          send(parent, {:update_backend, backend})
+          Repo.update_all(from(pool in Pool, where: pool.id == ^fixture.pool.id), set: [status: "disabled"])
+        end)
+      end)
+
+    assert_receive {:update_backend, updater_backend}, 15_000
+    refute updater_backend == consumer_backend
+    await_backend_blocked!(observer, updater_backend, consumer_backend)
+    send(consumer_pid, :commit_consume)
+    assert {:ok, %{attempt: %{replay_generation: 1}}} = await_lock_task!(consumer)
+    assert {1, nil} = await_lock_task!(updater)
+    assert Sandbox.unboxed_run(Repo, fn -> Repo.get!(Pool, fixture.pool.id).status end) == "disabled"
+    cleanup_fixture(fixture)
+  end
 
   # Each mutation and ordering is its own committed fixture and race, so each is
   # its own test rather than six passes accumulated in one.
@@ -179,6 +285,120 @@ defmodule CodexPooler.Accounting.RequestReplayPostgresTest do
 
       cleanup_fixture(fixture)
     end
+  end
+
+  @tag slow: "proves both lifecycle/replay lock orders with committed barriers"
+  test "lifecycle authorization wins before replay arm and blocks it until commit" do
+    fixture = committed_replay_fixture!()
+    parent = self()
+    observer = start_observer!()
+
+    lifecycle =
+      Task.async(fn ->
+        Sandbox.unboxed_run(Repo, fn ->
+          [[backend]] = Repo.query!("SELECT pg_backend_pid()", []).rows
+
+          result =
+            Accounting.with_current_lifecycle_generation(fixture.request, fixture.attempt, fn ->
+              send(parent, {:lifecycle_authorized, self(), backend})
+
+              receive do
+                :release_lifecycle -> :ok
+              end
+            end)
+
+          send(parent, {:lifecycle_result, result})
+          result
+        end)
+      end)
+
+    assert_receive {:lifecycle_authorized, lifecycle_pid, lifecycle_backend}, 15_000
+
+    arm =
+      Task.async(fn ->
+        Sandbox.unboxed_run(Repo, fn ->
+          [[backend]] = Repo.query!("SELECT pg_backend_pid()", []).rows
+          send(parent, {:arm_backend, self(), backend})
+
+          receive do
+            :run_arm -> RequestReplay.arm(arm_input(fixture))
+          end
+        end)
+      end)
+
+    assert_receive {:arm_backend, _arm_pid, arm_backend}, 15_000
+    send(arm.pid, :run_arm)
+    await_backend_blocked!(observer, arm_backend, lifecycle_backend)
+    send(lifecycle_pid, :release_lifecycle)
+
+    assert {:ok, :ok} = Task.await(lifecycle, 15_000)
+    assert {:ok, _armed} = Task.await(arm, 15_000)
+
+    Sandbox.unboxed_run(Repo, fn ->
+      assert Repo.aggregate(from(e in RequestReplayEntitlement, where: e.request_id == ^fixture.request.id), :count) == 1
+      assert request_attempt_count(fixture.request.id) == 1
+      assert terminal_ledger_count(fixture.request.id, "settlement") == 0
+      assert terminal_ledger_count(fixture.request.id, "release") == 0
+    end)
+
+    cleanup_fixture(fixture)
+  end
+
+  @tag slow: "proves replay arm suppresses an older lifecycle generation after commit"
+  test "replay arm wins and stale lifecycle callback is suppressed" do
+    fixture = committed_replay_fixture!()
+    parent = self()
+    observer = start_observer!()
+
+    arm_holder =
+      Task.async(fn ->
+        Sandbox.unboxed_run(Repo, fn ->
+          Repo.transaction(fn ->
+            Repo.one!(from(session in CodexSession, where: session.id == ^fixture.session.id, lock: "FOR UPDATE"))
+            [[backend]] = Repo.query!("SELECT pg_backend_pid()", []).rows
+            send(parent, {:replay_arm_locked, self(), backend})
+            assert {:ok, _armed} = RequestReplay.arm(arm_input(fixture))
+            send(parent, :replay_arm_ready)
+
+            receive do
+              :release_replay_arm -> :ok
+            end
+          end)
+        end)
+      end)
+
+    assert_receive {:replay_arm_locked, arm_pid, arm_backend}, 15_000
+    assert_receive :replay_arm_ready, 15_000
+
+    lifecycle =
+      Task.async(fn ->
+        Sandbox.unboxed_run(Repo, fn ->
+          [[backend]] = Repo.query!("SELECT pg_backend_pid()", []).rows
+          send(parent, {:stale_lifecycle_backend, self(), backend})
+
+          Accounting.with_current_lifecycle_generation(fixture.request, fixture.attempt, fn ->
+            send(parent, :unexpected_stale_lifecycle_callback)
+            :should_not_run
+          end)
+        end)
+      end)
+
+    assert_receive {:stale_lifecycle_backend, _lifecycle_pid, lifecycle_backend}, 15_000
+    await_backend_blocked!(observer, lifecycle_backend, arm_backend)
+    send(arm_pid, :release_replay_arm)
+
+    assert {:error, :stale_generation} = Task.await(lifecycle, 15_000)
+    refute_received :unexpected_stale_lifecycle_callback
+    assert {:ok, :ok} = Task.await(arm_holder, 15_000)
+
+    Sandbox.unboxed_run(Repo, fn ->
+      assert Repo.aggregate(from(e in RequestReplayEntitlement, where: e.request_id == ^fixture.request.id), :count) == 1
+      assert request_attempt_count(fixture.request.id) == 1
+      assert terminal_ledger_count(fixture.request.id, "settlement") == 0
+      assert terminal_ledger_count(fixture.request.id, "release") == 0
+    end)
+
+    cleanup_fixture(fixture)
   end
 
   test "PostgreSQL replay states preserve one request and one reservation through N2" do
@@ -687,6 +907,47 @@ defmodule CodexPooler.Accounting.RequestReplayPostgresTest do
 
       true ->
         flunk("consume did not wait on the session lock across expiry")
+    end
+  end
+
+  defp await_lock_task!(task) do
+    monitor = Process.monitor(task.pid)
+    result = Task.await(task, 15_000)
+    assert_receive {:DOWN, ^monitor, :process, _, reason}, 15_000
+    assert reason in [:normal, :noproc]
+    result
+  end
+
+  defp start_observer! do
+    start_supervised!(
+      {Postgrex,
+       Repo.config()
+       |> Keyword.take([:hostname, :port, :database, :username, :password])}
+    )
+  end
+
+  defp await_backend_blocked!(observer, waiter, holder, timeout \\ 15_000) do
+    deadline = System.monotonic_time(:millisecond) + timeout
+
+    %{rows: [[state, wait_event_type, blockers]]} =
+      Postgrex.query!(
+        observer,
+        """
+        SELECT activity.state, activity.wait_event_type, pg_blocking_pids($1)
+        FROM pg_stat_activity AS activity
+        WHERE activity.pid = $1
+        """,
+        [waiter]
+      )
+
+    if state == "active" and wait_event_type == "Lock" and holder in blockers do
+      :ok
+    else
+      if System.monotonic_time(:millisecond) < deadline do
+        await_backend_blocked!(observer, waiter, holder, max(deadline - System.monotonic_time(:millisecond), 1))
+      else
+        flunk("backend #{waiter} did not block on #{holder}")
+      end
     end
   end
 

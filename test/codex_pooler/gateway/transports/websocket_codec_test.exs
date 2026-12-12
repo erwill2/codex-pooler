@@ -1419,7 +1419,7 @@ defmodule CodexPooler.Gateway.Transports.Streaming.WebsocketCodecTest do
       assert coerced.payload["input"] == payload["input"]
     end
 
-    test "allows public previous-response anchors without tool output" do
+    test "does not widen public admission for anchors without tool output" do
       payload = %{
         "type" => "response.create",
         "model" => "gpt-fixture",
@@ -1430,60 +1430,16 @@ defmodule CodexPooler.Gateway.Transports.Streaming.WebsocketCodecTest do
         ]
       }
 
-      assert {:ok, coerced} =
+      assert {:error, error} =
                WebsocketCodec.coerce_request(
                  payload,
                  public_responses_options(payload),
                  fn _frame -> :ok end
                )
 
-      assert coerced.endpoint == "/backend-api/codex/responses/compact"
-      assert coerced.payload["previous_response_id"] == payload["previous_response_id"]
-      assert List.last(coerced.payload["input"]) == %{"type" => "compaction_trigger"}
-
-      assert get_in(coerced.payload, ["input", Access.at(0), "content"]) == [
-               %{"type" => "input_text", "text" => "visible public input"}
-             ]
-    end
-
-    test "selects public compaction result transport from streaming or the Codex v2 marker" do
-      for {previous_response_id, marker?} <- [
-            {"resp_fixture_public_v2", true},
-            {nil, true},
-            {"resp_fixture_public_legacy", false},
-            {nil, false}
-          ] do
-        payload = %{
-          "type" => "response.create",
-          "model" => "gpt-fixture",
-          "input" => [
-            %{
-              "type" => "function_call_output",
-              "call_id" => "call_fixture_public_compaction",
-              "output" => "fixture output"
-            },
-            %{"type" => "compaction_trigger"}
-          ],
-          "client_metadata" => if(marker?, do: v2_client_metadata(), else: %{})
-        }
-
-        payload =
-          if previous_response_id,
-            do: Map.put(payload, "previous_response_id", previous_response_id),
-            else: payload
-
-        assert {:ok, coerced} =
-                 WebsocketCodec.coerce_request(
-                   payload,
-                   public_responses_options(payload),
-                   fn _frame -> :ok end
-                 )
-
-        assert coerced.request_options.payload_context.compaction_result_transport == :sse
-        assert coerced.request_options.transport.transport ==
-                 if(previous_response_id, do: "websocket", else: "http_compact_json")
-        assert coerced.payload["stream"] == true
-      end
+      assert error.status == 400
+      assert error.code == "invalid_request"
+      assert error.param == "previous_response_id"
     end
 
     test "retains an anchor with an unknown future output suffix" do

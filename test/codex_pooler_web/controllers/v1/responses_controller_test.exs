@@ -68,6 +68,131 @@ defmodule CodexPoolerWeb.V1.ResponsesControllerTest do
   alias CodexPooler.Pools.ModelServingOverride
   alias CodexPooler.Repo
 
+  for mode <- ~w(full lite) do
+    @tag :input_entry_shape
+    test "real HTTP Responses refuses non-object input entries before effects in #{mode}" do
+      upstream = start_upstream(issue_241_completed_response("input_entry_shape"))
+      setup = gateway_setup(upstream)
+      put_public_model_serving_mode!(setup, unquote(mode))
+      port = start_public_endpoint!()
+
+      for item <- ["synthetic", nil, 1, [], true], stream <- [false, true] do
+        {headers, body} = curl_json_request!(port, setup.authorization, %{"model" => setup.model.exposed_model_id, "input" => [item], "stream" => stream}, "/v1/responses")
+        assert String.starts_with?(headers, "HTTP/1.1 400")
+        assert %{"error" => %{"type" => "invalid_request_error", "code" => "invalid_request", "param" => "input", "message" => "input item shape is not translatable"}} = CodexPooler.JSON.decode!(body)
+        assert FakeUpstream.count(upstream) == 0
+        assert Repo.aggregate(Request, :count) == 0
+        assert Repo.aggregate(Attempt, :count) == 0
+        assert Repo.aggregate(LedgerEntry, :count) == 0
+      end
+    end
+
+    @tag :input_entry_shape
+    @tag :v1_websocket
+    test "public Responses websocket refuses non-object input entries before effects in #{mode}" do
+      upstream = start_upstream(issue_241_completed_response("input_entry_shape"))
+      setup = gateway_setup(upstream)
+      put_public_model_serving_mode!(setup, unquote(mode))
+      port = start_public_endpoint!()
+
+      for item <- ["synthetic", nil, 1, [], true] do
+        {conn, websocket, ref, _headers} = public_v1_websocket_connect!(port, setup, "input-entry-#{System.unique_integer([:positive])}", [{"openai-beta", "responses_websockets=2026-02-06"}])
+
+        try do
+          payload = CodexPooler.JSON.encode!(%{"type" => "response.create", "model" => setup.model.exposed_model_id, "input" => [item], "stream" => true})
+          {conn, websocket} = public_websocket_send_text!(conn, websocket, ref, payload)
+          {_conn, _websocket, frame} = public_websocket_receive_text!(conn, websocket, ref)
+          assert %{"type" => "error", "status" => 400, "error" => %{"type" => "invalid_request_error", "code" => "invalid_request", "param" => "input", "message" => "input item shape is not translatable"}} = CodexPooler.JSON.decode!(frame)
+          assert FakeUpstream.count(upstream) == 0
+          assert Repo.aggregate(Request, :count) == 0
+          assert Repo.aggregate(Attempt, :count) == 0
+          assert Repo.aggregate(LedgerEntry, :count) == 0
+        after
+          Mint.HTTP.close(conn)
+        end
+      end
+    end
+  end
+
+  for mode <- ~w(full lite), transport <- [:http, :websocket], call_count <- [0, 2] do
+    @tag :assistant_tool_text
+    test "#{transport} Responses preserves assistant text before #{call_count} calls in #{mode}" do
+      terminal = %{"type" => "response.completed", "response" => %{"id" => "resp_assistant_text", "object" => "response", "status" => "completed", "output" => [], "usage" => %{"input_tokens" => 2, "output_tokens" => 1, "total_tokens" => 3}}}
+      upstream_mode = if unquote(transport) == :http, do: FakeUpstream.sse_stream([terminal]), else: FakeUpstream.websocket_text_frames([CodexPooler.JSON.encode!(terminal)])
+      upstream = start_upstream(upstream_mode)
+      setup = gateway_setup(upstream)
+      put_public_model_serving_mode!(setup, unquote(mode))
+      port = start_public_endpoint!()
+      calls = for index <- Enum.take(1..2, unquote(call_count)), do: %{"id" => "call_#{index}", "type" => "function", "function" => %{"name" => "lookup", "arguments" => "{}"}}
+      outputs = Enum.map(calls, &%{"type" => "function_call_output", "call_id" => &1["id"], "output" => "synthetic result"})
+      input = [%{"role" => "user", "content" => "synthetic question"}, %{"role" => "assistant", "content" => "synthetic assistant text", "tool_calls" => calls}] ++ outputs ++ [%{"role" => "user", "content" => "synthetic followup"}]
+      payload = %{"model" => setup.model.exposed_model_id, "input" => input, "tools" => [%{"type" => "function", "name" => "lookup", "parameters" => %{"type" => "object", "properties" => %{}}}]}
+
+      if unquote(transport) == :http do
+        {headers, body} = curl_json_request!(port, setup.authorization, payload, "/v1/responses")
+        assert String.starts_with?(headers, "HTTP/1.1 200")
+        assert CodexPooler.JSON.decode!(body)["status"] == "completed"
+      else
+        {conn, websocket, ref, _headers} = public_v1_websocket_connect!(port, setup, "assistant-text-#{System.unique_integer([:positive])}", [{"openai-beta", "responses_websockets=2026-02-06"}])
+
+        try do
+          {conn, websocket} = public_websocket_send_text!(conn, websocket, ref, CodexPooler.JSON.encode!(Map.merge(payload, %{"type" => "response.create", "stream" => true})))
+          {_conn, _websocket, frame} = receive_public_websocket_until_completed!(conn, websocket, ref)
+          assert CodexPooler.JSON.decode!(frame)["type"] == "response.completed"
+        after
+          Mint.HTTP.close(conn)
+        end
+      end
+
+      assert [captured] = FakeUpstream.requests(upstream)
+      forwarded = Enum.reject(captured.json["input"], &(&1["type"] == "additional_tools"))
+      assert Enum.map(forwarded, & &1["type"]) == ["message", "message"] ++ List.duplicate("function_call", unquote(call_count)) ++ List.duplicate("function_call_output", unquote(call_count)) ++ ["message"]
+      assert Enum.at(forwarded, 1)["content"] == [%{"type" => "output_text", "text" => "synthetic assistant text"}]
+      assert Enum.at(forwarded, 1)["role"] == "assistant"
+      assert Map.has_key?(captured.json, "tools") == (unquote(mode) == "full")
+    end
+  end
+
+  for mode <- ~w(full lite), transport <- [:http, :websocket] do
+    @tag :tool_content_presence
+    test "#{transport} Responses refuses missing tool content before effects in #{mode}" do
+      upstream = start_upstream(issue_241_completed_response("tool_content_presence"))
+      setup = gateway_setup(upstream)
+      put_public_model_serving_mode!(setup, unquote(mode))
+      port = start_public_endpoint!()
+
+      for id_field <- ["tool_call_id", "call_id"], output_present? <- [false, true] do
+        item = %{"role" => "tool", id_field => "call_content_presence"}
+        item = if output_present?, do: Map.put(item, "output", "synthetic output"), else: item
+        payload = %{"model" => setup.model.exposed_model_id, "input" => [item]}
+
+        error =
+          if unquote(transport) == :http do
+            {headers, body} = curl_json_request!(port, setup.authorization, payload, "/v1/responses")
+            assert String.starts_with?(headers, "HTTP/1.1 400")
+            CodexPooler.JSON.decode!(body)["error"]
+          else
+            {conn, websocket, ref, _headers} = public_v1_websocket_connect!(port, setup, "tool-content-#{System.unique_integer([:positive])}", [{"openai-beta", "responses_websockets=2026-02-06"}])
+
+            try do
+              {conn, websocket} = public_websocket_send_text!(conn, websocket, ref, CodexPooler.JSON.encode!(Map.merge(payload, %{"type" => "response.create", "stream" => true})))
+              {_conn, _websocket, frame} = public_websocket_receive_text!(conn, websocket, ref)
+              assert %{"type" => "error", "status" => 400, "error" => error} = CodexPooler.JSON.decode!(frame)
+              error
+            after
+              Mint.HTTP.close(conn)
+            end
+          end
+
+        assert %{"type" => "invalid_request_error", "code" => "invalid_request", "param" => "input"} = error
+        assert FakeUpstream.count(upstream) == 0
+        assert Repo.aggregate(Request, :count) == 0
+        assert Repo.aggregate(Attempt, :count) == 0
+        assert Repo.aggregate(LedgerEntry, :count) == 0
+      end
+    end
+  end
+
   for mode <- ~w(full lite), stream <- [false, true] do
     @tag :access_programs
     test "POST /v1/responses rejects malformed access programs before effects in #{mode} with stream=#{stream}", %{conn: conn} do
@@ -513,6 +638,55 @@ defmodule CodexPoolerWeb.V1.ResponsesControllerTest do
     refute Map.has_key?(captured_headers, "session-id")
     refute Map.has_key?(captured_headers, "x-session-id")
     refute Map.has_key?(captured_headers, "x-session-affinity")
+  end
+
+  defp assert_pinned_reauth_recovery_body!(conn) do
+    assert get_resp_header(conn, "x-codex-recovery-kind") == ["restart_with_full_context"]
+
+    assert %{
+             "error" => %{
+               "code" => "pinned_continuation_reauth_required",
+               "retryable" => false,
+               "requires_new_upstream_session" => true,
+               "recovery_kind" => "restart_with_full_context",
+               "recovery" => recovery
+             }
+           } = json_response(conn, 503)
+
+    assert_pinned_reauth_recovery_contract!(recovery)
+  end
+
+  defp assert_pinned_reauth_recovery_frame!(frame) do
+    assert %{
+             "type" => "error",
+             "status" => 503,
+             "error" => %{
+               "code" => "pinned_continuation_reauth_required",
+               "retryable" => false,
+               "requires_new_upstream_session" => true,
+               "recovery_kind" => "restart_with_full_context",
+               "recovery" => recovery
+             }
+           } = CodexPooler.JSON.decode!(frame)
+
+    assert_pinned_reauth_recovery_contract!(recovery)
+  end
+
+  defp assert_pinned_reauth_recovery_contract!(recovery) do
+    assert recovery["kind"] == "restart_with_full_context"
+    assert recovery["anchor_removal"]["body"] == ["previous_response_id"]
+
+    assert recovery["anchor_removal"]["headers"] == [
+             "x-codex-previous-response-id",
+             "x-codex-turn-state",
+             "x-codex-window-id",
+             "x-codex-session-id",
+             "session-id",
+             "x-session-id",
+             "x-session-affinity",
+             "session_id",
+             "x-codex-conversation-id"
+           ]
   end
 
   defp pinned_reauth_gateway_setup(pinned_upstream, fallback_upstream) do
@@ -1179,7 +1353,7 @@ defmodule CodexPoolerWeb.V1.ResponsesControllerTest do
       assert custom_call["namespace"] == "browser.search"
       assert custom_call["name"] == "lookup"
       assert custom_call["input"] == "{}"
-      refute Map.has_key?(custom_call, "status")
+      assert custom_call["status"] == "completed"
 
       assert custom_output["type"] == "custom_tool_call_output"
       assert custom_output["call_id"] == "call_v1_custom_namespaced"
@@ -2250,7 +2424,7 @@ defmodule CodexPoolerWeb.V1.ResponsesControllerTest do
     assert %{
              "error" => %{
                "code" => "quota_exhausted",
-               "message" => "all upstream accounts in pool are quota exhausted (0 of 2 accounts available until reset)",
+               "message" => "upstream quota is exhausted until its reset time",
                "type" => "usage_limit_reached"
              }
            } = json_response(response, 429)
@@ -2667,7 +2841,7 @@ defmodule CodexPoolerWeb.V1.ResponsesControllerTest do
     assert File.exists?(fixture.temp_dir)
     refute File.exists?(fixture.marker_path)
     assert {:ok, %{mode: mode}} = File.stat(fixture.temp_dir)
-    if match?({:unix, _}, :os.type()), do: assert(Bitwise.band(mode, 0o777) == 0o700)
+    assert Bitwise.band(mode, 0o777) == 0o700
 
     upstream =
       start_upstream(
@@ -3416,7 +3590,7 @@ defmodule CodexPoolerWeb.V1.ResponsesControllerTest do
 
       assert [request] = Repo.all(from(r in Request, where: r.pool_id == ^setup.pool.id))
       assert request.endpoint == "/backend-api/codex/responses/compact"
-      assert request.transport == "http_sse"
+      assert request.transport == "http_compact_json"
       assert request.status == "succeeded"
 
       assert get_in(request.request_metadata, ["reservation_snapshot_inputs", "route_class"]) ==
@@ -3429,7 +3603,7 @@ defmodule CodexPoolerWeb.V1.ResponsesControllerTest do
                "/backend-api/codex/responses"
 
       assert [attempt] = Repo.all(from(a in Attempt, where: a.request_id == ^request.id))
-      assert attempt.transport == "http_sse"
+      assert attempt.transport == "http_compact_json"
       assert attempt.status == "succeeded"
 
       assert Repo.aggregate(
@@ -3445,72 +3619,6 @@ defmodule CodexPoolerWeb.V1.ResponsesControllerTest do
       refute persisted =~ "plaintext-public-summary-must-drop"
       refute persisted =~ "returned metadata must not select request transport"
     end
-  end
-
-  test "POST /v1/responses streams V2 compact-trigger metadata and keeps Lite incremental input",
-       %{conn: conn} do
-    upstream =
-      start_upstream(
-        FakeUpstream.sse_stream([
-          {"response.output_item.done",
-           %{
-             "type" => "response.output_item.done",
-             "item" => %{
-               "type" => "compaction",
-               "encrypted_content" => "synthetic-v2-compact-encrypted"
-             }
-           }},
-          {"response.completed",
-           %{
-             "type" => "response.completed",
-             "response" => %{
-               "id" => "resp_v1_v2_compact",
-               "object" => "response",
-               "status" => "completed",
-               "output" => [
-                 %{
-                   "type" => "compaction",
-                   "encrypted_content" => "synthetic-v2-compact-encrypted"
-                 }
-               ],
-               "usage" => %{"input_tokens" => 6, "output_tokens" => 2, "total_tokens" => 8}
-             }
-           }}
-        ])
-      )
-
-    setup =
-      upstream
-      |> gateway_setup(compact?: true)
-      |> put_setup_model_source_metadata!(%{
-        "use_responses_lite" => true,
-        "capabilities" => %{"reasoning" => true, "responses" => true, "tools" => true}
-      })
-
-    response =
-      conn
-      |> auth(setup)
-      |> post("/v1/responses", %{
-        "model" => setup.model.exposed_model_id,
-        "previous_response_id" => "resp_v1_v2_compact_previous",
-        "instructions" => "synthetic compact instructions",
-        "tools" => [
-          %{
-            "type" => "function",
-            "name" => "lookup_fixture",
-            "parameters" => %{"type" => "object", "properties" => %{}}
-          }
-        ],
-        "input" => public_tool_output_compaction_trigger_input("synthetic v2 compact"),
-        "client_metadata" => %{
-          "x-codex-turn-metadata" => Jason.encode!(%{"compaction" => %{"implementation" => "responses_compaction_v2"}})
-        }
-      })
-
-    assert %{"error" => %{"code" => "previous_response_not_found", "param" => "previous_response_id"}} =
-             json_response(response, 400)
-
-    assert FakeUpstream.requests(upstream) == []
   end
 
   @tag :public_compaction_trigger_http_qa
@@ -3573,7 +3681,7 @@ defmodule CodexPoolerWeb.V1.ResponsesControllerTest do
 
     assert [request] = Repo.all(from(r in Request, where: r.pool_id == ^setup.pool.id))
     assert request.endpoint == "/backend-api/codex/responses/compact"
-    assert request.transport == "http_sse"
+    assert request.transport == "http_compact_json"
     assert request.status == "succeeded"
 
     metadata_text = inspect(request.request_metadata)
@@ -5633,7 +5741,7 @@ defmodule CodexPoolerWeb.V1.ResponsesControllerTest do
              "replay_context" => "custom-call-context"
            }
 
-    refute Map.has_key?(custom_call, "status")
+    assert custom_call["status"] == "completed"
 
     assert custom_output["type"] == "custom_tool_call_output"
     assert custom_output["call_id"] == "call_v1_custom_namespaced"
@@ -5664,29 +5772,21 @@ defmodule CodexPoolerWeb.V1.ResponsesControllerTest do
   end
 
   @tag :custom_tool_replay
-  test "POST /v1/responses strips reserved tool-call metadata before dispatch", %{
+  @tag :invalid_request_error
+  test "POST /v1/responses rejects reserved tool-call metadata before dispatch or accounting", %{
     conn: conn
   } do
     reserved_key = "executed_tool_calls"
     reserved_sentinel = "reserved-executed-tool-calls-http-sentinel"
-
-    upstream =
-      start_upstream(
-        FakeUpstream.json_response(%{
-          "id" => "resp_v1_reserved_metadata_stripped",
-          "object" => "response",
-          "usage" => %{"input_tokens" => 4, "output_tokens" => 3, "total_tokens" => 7}
-        })
-      )
-
+    upstream = start_upstream(FakeUpstream.json_response(%{"id" => "should_not_dispatch"}))
     setup = gateway_setup(upstream)
+    assert :ok = Events.subscribe_pool(setup.pool)
 
-    conn =
+    response =
       conn
       |> auth(setup)
       |> post("/v1/responses", %{
         "model" => setup.model.exposed_model_id,
-        "store" => false,
         "input" => [
           %{
             "type" => "custom_tool_call_output",
@@ -5701,27 +5801,20 @@ defmodule CodexPoolerWeb.V1.ResponsesControllerTest do
         ]
       })
 
-    assert %{"id" => "resp_v1_reserved_metadata_stripped", "object" => "response"} =
-             json_response(conn, 200)
+    assert %{"error" => error} = json_response(response, 400)
+    assert error["type"] == "invalid_request_error"
+    assert error["code"] == "invalid_request"
+    assert error["param"] == "input"
+    refute response.resp_body =~ "internal_chat_message_metadata_passthrough"
+    refute response.resp_body =~ reserved_sentinel
+    assert FakeUpstream.count(upstream) == 0
+    assert Repo.aggregate(Request, :count) == 0
+    assert Repo.aggregate(Attempt, :count) == 0
+    refute_received {Events, %{reason: "request_finalized"}}
 
-    assert FakeUpstream.count(upstream) == 1
-    assert [captured] = FakeUpstream.requests(upstream)
-    assert [custom_output] = captured.json["input"]
-    assert custom_output["type"] == "custom_tool_call_output"
-
-    assert custom_output["internal_chat_message_metadata_passthrough"] == %{
-             "turn_id" => "turn_reserved_metadata_http"
-           }
-
-    refute inspect(captured.json) =~ reserved_sentinel
-
-    assert [request] = Repo.all(from(r in Request, where: r.pool_id == ^setup.pool.id))
-    assert request.status == "succeeded"
-
-    persistence_text = inspect({request.request_metadata, RequestLogs.list(setup.pool)})
+    persistence_text = inspect(RequestLogs.list(setup.pool))
     refute persistence_text =~ reserved_key
     refute persistence_text =~ reserved_sentinel
-    refute persistence_text =~ "turn_reserved_metadata_http"
   end
 
   @tag :custom_tool_replay
@@ -6825,7 +6918,7 @@ defmodule CodexPoolerWeb.V1.ResponsesControllerTest do
            ]
 
     refute inspect(captured.json["input"]) =~ "synthetic-omp-encrypted-reasoning"
-    refute Map.has_key?(Enum.at(captured.json["input"], 1), "status")
+    assert Enum.at(captured.json["input"], 1)["status"] == "completed"
 
     assert [request] = Repo.all(from(r in Request, where: r.pool_id == ^setup.pool.id))
     assert request.endpoint == "/backend-api/codex/responses"
@@ -7341,7 +7434,8 @@ defmodule CodexPoolerWeb.V1.ResponsesControllerTest do
     register_previous_response_anchor!(auth, setup.assignment, previous_response_id)
 
     anchored_cases = [
-      {"body previous_response_id", [], %{"previous_response_id" => previous_response_id}}
+      {"body previous_response_id", [], %{"previous_response_id" => previous_response_id}},
+      {"header previous response", [{"x-codex-previous-response-id", previous_response_id}], %{}}
     ]
 
     for {{label, headers, payload_updates}, index} <- Enum.with_index(anchored_cases) do
@@ -7361,12 +7455,7 @@ defmodule CodexPoolerWeb.V1.ResponsesControllerTest do
         |> put_request_headers(headers)
         |> post("/v1/responses", payload)
 
-      assert %{
-               "error" => %{
-                 "code" => "pinned_continuation_reauth_required",
-                 "recovery_kind" => "restart_with_full_context"
-               }
-             } = json_response(response, 503)
+      assert_pinned_reauth_recovery_body!(response)
 
       response_text = inspect(json_response(response, 503))
       assert_no_pinned_reauth_leakage!(response_text, setup, previous_response_id, label)
@@ -7387,6 +7476,9 @@ defmodule CodexPoolerWeb.V1.ResponsesControllerTest do
       denied_request = List.last(denied_requests)
       assert denied_request.status == "rejected", label
       assert denied_request.last_error_code == "pinned_continuation_reauth_required", label
+
+      assert denied_request.request_metadata["continuity_denial"]["denial_family"] ==
+               "pinned_continuation_reauth"
 
       assert denied_request.endpoint == "/backend-api/codex/responses", label
 
@@ -7426,7 +7518,6 @@ defmodule CodexPoolerWeb.V1.ResponsesControllerTest do
         CodexPooler.JSON.encode!(%{
           "type" => "response.create",
           "model" => setup.model.exposed_model_id,
-          "previous_response_id" => previous_response_id,
           "input" => visible_pinned_input(),
           "stream" => true,
           "generate" => true
@@ -7435,9 +7526,7 @@ defmodule CodexPoolerWeb.V1.ResponsesControllerTest do
       {conn, websocket} = public_websocket_send_text!(conn, websocket, ref, payload)
       {conn, _websocket, frame} = public_websocket_receive_text!(conn, websocket, ref)
 
-      assert %{"type" => "error", "status" => 503, "error" => %{"code" => "pinned_continuation_reauth_required"}} =
-               CodexPooler.JSON.decode!(frame)
-
+      assert_pinned_reauth_recovery_frame!(frame)
       assert_no_pinned_reauth_leakage!(frame, setup, previous_response_id)
 
       assert FakeUpstream.count(pinned_upstream) == 0
@@ -7445,6 +7534,14 @@ defmodule CodexPoolerWeb.V1.ResponsesControllerTest do
       assert Repo.aggregate(Attempt, :count) == 0
 
       assert [denied_request] = Repo.all(from(r in Request, where: r.pool_id == ^setup.pool.id))
+      assert denied_request.endpoint == "/backend-api/codex/responses"
+      assert denied_request.transport == "websocket"
+      assert denied_request.status == "rejected"
+      assert denied_request.response_status_code == 503
+      assert denied_request.last_error_code == "pinned_continuation_reauth_required"
+
+      assert denied_request.request_metadata["continuity_denial"]["denial_family"] ==
+               "pinned_continuation_reauth"
 
       denied_metadata_text =
         inspect({denied_request.request_metadata, RequestLogs.list(setup.pool)})
@@ -8876,16 +8973,21 @@ defmodule CodexPoolerWeb.V1.ResponsesControllerTest do
     assert FakeUpstream.count(upstream) == 1
 
     assert %{
-             "reason_class" => "upstream_stream_interrupted",
-             "reason" => "closed_before_terminal",
-             "phase" => "upstream_close",
-             "terminal_seen" => false,
+             "evidence_source" => "observed",
+             "termination_source" => "http_transport_error",
+             "reason_class" => "Mint.TransportError",
+             "reason" => "closed",
+             "phase" => "receive",
              "pre_visible_output" => false,
-             "text_frame_count" => text_frame_count,
              "exception" => "Finch.TransportError"
            } = attempt.response_metadata["transport_failure"]
 
-    assert text_frame_count >= 1
+    assert %{
+             "visible_seen" => true,
+             "delta_count" => 1,
+             "synthetic_terminal_sent" => true
+           } = attempt.response_metadata["public_openai_responses_stream"]
+
     assert Repo.all(from(d in BridgeDemotion)) == []
     assert Repo.all(from(c in RoutingCircuitState)) == []
 
@@ -10125,7 +10227,12 @@ defmodule CodexPoolerWeb.V1.ResponsesControllerTest do
       assert [attempt] = Repo.all(from(a in Attempt, where: a.request_id == ^request.id))
       assert attempt.status == "failed"
       assert attempt.network_error_code == "stream_idle_timeout"
-      refute Map.has_key?(attempt.response_metadata, "transport_failure")
+
+      assert %{
+               "termination_source" => "http_receive_timeout",
+               "evidence_source" => "observed",
+               "reason" => "timeout"
+             } = attempt.response_metadata["transport_failure"]
     after
       Process.send_after(upstream_pid, {:fake_upstream_release_timeout, release_ref}, 250)
       Mint.HTTP.close(http_conn)
@@ -10948,6 +11055,63 @@ defmodule CodexPoolerWeb.V1.ResponsesControllerTest do
     assert FakeUpstream.count(upstream) == 0
     assert Repo.aggregate(Request, :count) == 0
     assert Repo.aggregate(Attempt, :count) == 0
+  end
+
+  for {mime, metadata} <- [{"audio/wav", %{}}, {"audio/mp4", %{}}, {"audio/wav", %{"format" => %{"type" => "audio/wav"}}}] do
+    @tag :inline_audio
+    test "POST /v1/responses canonicalizes inline #{mime} with #{inspect(metadata)}", %{conn: conn} do
+      mime = unquote(mime)
+      source = if mime == "audio/wav", do: "wav response baseline", else: "m4a response fixture"
+      data = Base.encode64(source)
+      url = "data:" <> mime <> ";base64," <> with_ascii_whitespace(data)
+      part = Map.merge(%{"type" => "input_audio", "audio_url" => url}, unquote(Macro.escape(metadata)))
+      upstream = start_upstream(FakeUpstream.json_response(%{"id" => "resp_inline_audio"}))
+      setup = gateway_setup(upstream)
+      response = conn |> auth(setup) |> post("/v1/responses", %{"model" => setup.model.exposed_model_id, "input" => [%{"role" => "user", "content" => [part]}]})
+      assert %{"id" => "resp_inline_audio"} = json_response(response, 200)
+      assert FakeUpstream.count(upstream) == 1
+      assert_captured_audio_summary!(upstream, expected_audio_summary(mime, source))
+      assert_audio_accounting_metadata_only!(setup.pool, [source, data, url])
+    end
+  end
+
+  @tag :inline_audio
+  test "inline audio reaches model resolution for Responses input including Chat fallback", %{conn: conn} do
+    upstream = start_upstream(FakeUpstream.json_response(%{"id" => "must_not_dispatch"}))
+    setup = gateway_setup(upstream)
+    part = %{"type" => "input_audio", "audio_url" => "data:audio/wav;base64," <> Base.encode64("synthetic audio")}
+    payload = %{"model" => "unknown-audio-model", "input" => [%{"role" => "user", "content" => [part]}]}
+
+    for path <- ["/v1/responses", "/v1/chat/completions"] do
+      response = conn |> auth(setup) |> post(path, payload)
+      assert %{"error" => %{"code" => "invalid_model", "param" => "model"}} = json_response(response, 400)
+    end
+
+    assert FakeUpstream.count(upstream) == 0
+  end
+
+  @tag :inline_audio
+  test "POST /v1/responses rejects ambiguous or invalid inline audio before accounting", %{conn: conn} do
+    upstream = start_upstream(FakeUpstream.json_response(%{"id" => "must_not_dispatch"}))
+    setup = gateway_setup(upstream)
+    url = "data:audio/wav;base64," <> Base.encode64("synthetic audio")
+
+    for fields <- [
+          %{"audio_url" => "https://example.com/audio.wav"},
+          %{"audio_url" => "data:audio/pcm;base64,AAAA"},
+          %{"audio_url" => "data:audio/wav;base64,"},
+          %{"audio_url" => "data:audio/wav;base64,%%%"},
+          %{"audio_url" => url, "format" => %{"type" => "audio/ogg"}},
+          %{"audio_url" => url, "format" => %{"type" => "audio/wav", "sample_rate" => 16_000}},
+          %{"audio_url" => url, "input_audio" => %{"data" => "AAAA", "format" => "wav"}},
+          %{"audio_url" => url, "file_id" => "file_example"}
+        ] do
+      part = Map.put(fields, "type", "input_audio")
+      response = conn |> auth(setup) |> post("/v1/responses", %{"model" => setup.model.exposed_model_id, "input" => [%{"role" => "user", "content" => [part]}]})
+      assert %{"error" => %{"param" => "input"}} = json_response(response, 400)
+      refute response.resp_body =~ fields["audio_url"]
+      assert_no_audio_side_effects!(upstream)
+    end
   end
 
   @tag :input_audio_responses_baseline

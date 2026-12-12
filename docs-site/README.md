@@ -14,8 +14,9 @@ From the repository root, `make dev` also reinstalls this project's locked depen
 ## Check and build
 
 ```sh
-npm run check    # astro check and the docs contract checks
+npm run check    # astro check, website regression tests and docs contract checks
 npm run build    # static site in dist/
+npm run check:seo # audit every built page, sitemap, canonical and internal link
 npm run preview  # serve the build locally
 ```
 
@@ -33,19 +34,23 @@ npm run preview  # serve the build locally
 | `public/` | Files served at the site root: images (the docs banners are 1440px WebP copies of the README banners), `llms.txt`, `answers.md`, `pricing.md`, `robots.txt`, the landing page's social card `og.jpg`, the monitoring dashboards, and the landing page's logos and icons |
 | `scripts/`, `dashboards/` | Checks run by `npm run check`, and the dashboard build |
 
-The 404 page (`src/content/docs/404.mdx`) serves the whole site and forwards links from before the docs moved under `/docs` to their new address.
+Known documentation links from before the move under `/docs` get a static redirect page from `src/pages/[...legacy].astro`. The paths come from the docs collection, and renamed guides point directly to their final address. GitHub Pages serves these as HTTP 200 pages with an immediate HTML refresh, a canonical destination and a fallback link; they do not depend on JavaScript or return a 404. Unknown paths keep the site-wide 404 page (`src/content/docs/404.mdx`). Permanent HTTP redirects at the hosting edge remain preferable when available.
+
+The post-build SEO check verifies sitemap coverage, canonical URLs, index/noindex separation, unique titles and descriptions, headings, image alt attributes, social-card files, structured data and internal links and anchors. It runs before the Pages artifact can be uploaded. It checks the generated site; live redirects, edge filtering, Google indexing and real-user Core Web Vitals require separate production checks.
 
 The landing page carries one structured-data graph (Organization, WebSite, SoftwareApplication) that every docs page points at by `@id`. The docs use the same variable Roboto Condensed WOFF2 files as the landing page, from `@fontsource-variable/roboto-condensed`.
+
+The project explicitly uses Astro's `scopedStyleStrategy: "where"` to preserve low-specificity component styles and class-based scope propagation across the landing page and docs. Starlight respects this setting rather than forcing its own strategy; keep it explicit so a dependency update cannot silently switch the site to higher-specificity attribute scopes. The custom sidebar still reveals the current page on a fresh visit and when the mobile menu opens, and the page actions stay outside the search index.
 
 ## Social card rendering
 
 Docs social cards are rendered at build time by `src/og/card.ts`: the bundled Roboto Condensed 400 and 700 TTF files supply the glyph outlines, and sharp rasterizes the complete SVG into a 1200×630 JPEG. The renderer does not depend on system fonts or Pango.
 
-`opentype.js` remains pinned to 1.3.4. The published 2.0.0 release applies a `ccmp` composition lookup that requires GSUB chaining contextual substitution type 6, format 2, which it cannot execute. Both bundled fonts throw `substitutionType : 62 lookupType: 6 - substFormat: 2 is not yet supported` even when measuring `CODEX POOLER`; passing `features: { ccmp: false }` does not disable that lookup. Removing font lookup tables or bypassing word shaping is not a safe upgrade.
+`opentype.js` remains pinned to 1.3.4. The published 2.0.0 release applies a `ccmp` composition lookup that requires GSUB chaining contextual substitution type 6, format 2, which it cannot execute. Both bundled fonts throw `substitutionType : 62 lookupType: 6 - substFormat: 2 is not yet supported` even when measuring `CODEX POOLER`; passing `features: { ccmp: false }` does not disable that lookup. The publisher also deprecated 1.3.5 as an accidental publication of 2.0.0, so it is not a compatible v1 update. Removing font lookup tables or bypassing word shaping is not a safe upgrade.
 
 The dependency update remains pending until a published release can execute these fonts' class-based chaining substitutions correctly. Before upgrading, verify glyph selection, advance widths, wrapping and SVG path placement with both weights; font changes or exception fallbacks must not hide an incompatibility.
 
-The other apparent updates have separate compatibility constraints: TypeScript stays on the newest 6.x release while `@astrojs/check` requires the TypeScript JavaScript API and accepts only `^5.0.0 || ^6.0.0`, and the Grafana Foundation SDK follows its `11-6-latest` channel rather than the older `latest` tag. Lock-file maintenance still refreshes compatible transitive dependencies without moving these exact pins.
+TypeScript stays on the newest 6.x release while `@astrojs/check` requires the TypeScript JavaScript API and accepts only `^5.0.0 || ^6.0.0`. The Grafana Foundation SDK uses its stable `latest` release, pinned to `0.0.22`; the older `11-6-latest` channel is not the update target. Lock-file maintenance refreshes compatible transitive dependencies without overriding consumers' exact version or major-version constraints.
 
 ## Landing page
 

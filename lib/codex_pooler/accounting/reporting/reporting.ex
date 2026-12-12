@@ -6,14 +6,17 @@ defmodule CodexPooler.Accounting.Reporting do
   import Ecto.Query
 
   alias CodexPooler.Accounting.{DailyRollup, DailyRollupCoverage, LedgerEntry}
+  alias CodexPooler.Accounting.Reporting.Amount
   alias CodexPooler.Accounting.Reporting.ModelUsage
+  alias CodexPooler.Accounting.Reporting.StatsUsage
   alias CodexPooler.Repo
 
   @settlement "settlement"
   @recorded "recorded"
   @usage_known "usage_known"
   @type model_usage_source ::
-          :hourly_model_usage_rollups_with_exact_edges
+          :raw_settlement_buckets
+          | :hourly_model_usage_rollups_with_exact_edges
           | :daily_model_rollups_with_exact_edges
   @type model_usage_bucket :: %{
           required(:bucket) => Date.t() | DateTime.t(),
@@ -33,12 +36,12 @@ defmodule CodexPooler.Accounting.Reporting do
         }
   @type model_usage_bucket_result :: %{
           required(:source) => model_usage_source(),
-          required(:rollup_source) => :hourly_model_usage_rollups | :daily_model_rollups,
-          required(:edge_source) => :raw_settlement_edges,
+          required(:rollup_source) => :hourly_model_usage_rollups | :daily_model_rollups | nil,
+          required(:edge_source) => :raw_settlement_edges | nil,
           required(:confidence) => :temporal_containment_only,
           required(:rows) => [model_usage_bucket()]
         }
-  @type settlement_bucket_granularity :: :hour | :day
+  @type settlement_bucket_granularity :: :five_minutes | :hour | :day
   @type daily_rollup_coverage_status :: :complete | :incomplete | :missing | :incompatible
   @type covered_pool_daily_usage_row :: %{
           required(:pool_id) => Ecto.UUID.t(),
@@ -166,6 +169,9 @@ defmodule CodexPooler.Accounting.Reporting do
     )
   end
 
+  @spec stats_usage_for_pool_ids([Ecto.UUID.t()], :five_minutes | :hour | :day, DateTime.t(), DateTime.t()) :: StatsUsage.result()
+  defdelegate stats_usage_for_pool_ids(pool_ids, granularity, started_at, ended_at), to: StatsUsage, as: :query
+
   @spec settlement_usage_buckets_for_pool_ids(
           [Ecto.UUID.t()],
           settlement_bucket_granularity(),
@@ -180,7 +186,7 @@ defmodule CodexPooler.Accounting.Reporting do
         %DateTime{} = started_at,
         %DateTime{} = ended_at
       )
-      when granularity in [:hour, :day] do
+      when granularity in [:five_minutes, :hour, :day] do
     pool_ids = valid_pool_ids(pool_ids)
 
     if pool_ids == [] or DateTime.compare(started_at, ended_at) == :gt do
@@ -495,7 +501,7 @@ defmodule CodexPooler.Accounting.Reporting do
     %{
       source: source,
       rollup_source: model_usage_rollup_source(granularity),
-      edge_source: :raw_settlement_edges,
+      edge_source: if(granularity == :five_minutes, do: nil, else: :raw_settlement_edges),
       confidence: :temporal_containment_only,
       rows: rows
     }
@@ -524,10 +530,25 @@ defmodule CodexPooler.Accounting.Reporting do
     |> aggregate_settlement_buckets()
   end
 
+  defp select_settlement_bucket(query, :five_minutes) do
+    select(query, [entry], %{
+      pool_id: entry.pool_id,
+      bucket: type(fragment("date_bin(INTERVAL '5 minutes', ? AT TIME ZONE 'UTC', TIMESTAMP '1970-01-01')", entry.occurred_at), :utc_datetime_usec),
+      request_count: entry.request_count,
+      usage_status: entry.usage_status,
+      input_tokens: entry.input_tokens,
+      cached_input_tokens: entry.cached_input_tokens,
+      output_tokens: entry.output_tokens,
+      reasoning_tokens: entry.reasoning_tokens,
+      total_tokens: entry.total_tokens,
+      settled_cost_micros: entry.settled_cost_micros
+    })
+  end
+
   defp select_settlement_bucket(query, :hour) do
     select(query, [entry], %{
       pool_id: entry.pool_id,
-      bucket: fragment("date_trunc('hour', ?)", entry.occurred_at),
+      bucket: fragment("date_trunc('hour', ?, 'UTC')", entry.occurred_at),
       request_count: entry.request_count,
       usage_status: entry.usage_status,
       input_tokens: entry.input_tokens,
@@ -542,7 +563,7 @@ defmodule CodexPooler.Accounting.Reporting do
   defp select_settlement_bucket(query, :day) do
     select(query, [entry], %{
       pool_id: entry.pool_id,
-      bucket: fragment("date_trunc('day', ?)", entry.occurred_at),
+      bucket: fragment("date_trunc('day', ?, 'UTC')", entry.occurred_at),
       request_count: entry.request_count,
       usage_status: entry.usage_status,
       input_tokens: entry.input_tokens,
@@ -736,17 +757,20 @@ defmodule CodexPooler.Accounting.Reporting do
 
   defp valid_pool_ids(_pool_ids), do: []
 
+  defp model_usage_granularity(:one_hour), do: :five_minutes
   defp model_usage_granularity(:seven_days), do: :day
 
   defp model_usage_granularity(window)
-       when window in [:one_hour, :five_hours, :twenty_four_hours],
+       when window in [:five_hours, :twenty_four_hours],
        do: :hour
 
   defp model_usage_granularity(_window), do: nil
 
+  defp model_usage_source(:five_minutes), do: :raw_settlement_buckets
   defp model_usage_source(:day), do: :daily_model_rollups_with_exact_edges
   defp model_usage_source(_granularity), do: :hourly_model_usage_rollups_with_exact_edges
 
+  defp model_usage_rollup_source(:five_minutes), do: nil
   defp model_usage_rollup_source(:day), do: :daily_model_rollups
   defp model_usage_rollup_source(_granularity), do: :hourly_model_usage_rollups
 
@@ -756,7 +780,7 @@ defmodule CodexPooler.Accounting.Reporting do
   defp valid_bounds?(_started_at, _ended_at), do: false
 
   defp non_negative_integer(%Decimal{} = value),
-    do: value |> Decimal.round(0) |> Decimal.to_integer()
+    do: Amount.integer(value)
 
   defp non_negative_integer(value) when is_integer(value), do: max(value, 0)
   defp non_negative_integer(value) when is_float(value), do: max(round(value), 0)

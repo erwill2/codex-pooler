@@ -6,6 +6,7 @@ defmodule CodexPooler.Gateway.OpenAICompatibility.Responses.Input.Validation do
   alias CodexPooler.Gateway.OpenAICompatibility.Responses.Input.Audio
   alias CodexPooler.Gateway.OpenAICompatibility.Responses.Input.ConfigurationUpdate
   alias CodexPooler.Gateway.OpenAICompatibility.Responses.Input.HostedShell
+  alias CodexPooler.Gateway.OpenAICompatibility.Responses.Input.ImageGenerationCall
   alias CodexPooler.Gateway.OpenAICompatibility.Responses.Input.ToolSearch
   alias CodexPooler.Gateway.OpenAICompatibility.Responses.Input.WebSearchCall
   alias CodexPooler.Gateway.OpenAICompatibility.Validation, as: BoundaryValidation
@@ -82,6 +83,9 @@ defmodule CodexPooler.Gateway.OpenAICompatibility.Responses.Input.Validation do
   defp validate_input_item(%{"type" => "web_search_call"} = item, _payload),
     do: WebSearchCall.validate_item(item)
 
+  defp validate_input_item(%{"type" => "image_generation_call"} = item, _payload),
+    do: ImageGenerationCall.validate_item(item)
+
   defp validate_input_item(%{"type" => type} = item, _payload) when type in ["tool_search_call", "tool_search_output"],
     do: ToolSearch.validate_item(item)
 
@@ -116,9 +120,6 @@ defmodule CodexPooler.Gateway.OpenAICompatibility.Responses.Input.Validation do
       {:error, reason} -> {:error, reason}
     end
   end
-
-  defp validate_input_item(%{"type" => "image_generation_call"} = item, _payload),
-    do: validate_image_generation_call_replay_item(item)
 
   defp validate_input_item(%{"type" => "local_shell_call"} = item, _payload),
     do: validate_local_shell_call_replay_item(item)
@@ -241,17 +242,26 @@ defmodule CodexPooler.Gateway.OpenAICompatibility.Responses.Input.Validation do
 
   def validate_previous_response_continuation(
         %{"previous_response_id" => response_id},
-        _has_tool_result?
+        has_tool_result?
       )
       when is_binary(response_id) do
-    if String.trim(response_id) == "" do
-      {:error,
-       Error.invalid_request(
-         "previous_response_id requires a tool-output continuation",
-         "previous_response_id"
-       )}
-    else
-      :ok
+    cond do
+      String.trim(response_id) == "" ->
+        {:error,
+         Error.invalid_request(
+           "previous_response_id requires a tool-output continuation",
+           "previous_response_id"
+         )}
+
+      not has_tool_result? ->
+        {:error,
+         Error.invalid_request(
+           "previous_response_id requires a tool-output continuation",
+           "previous_response_id"
+         )}
+
+      true ->
+        :ok
     end
   end
 
@@ -512,9 +522,7 @@ defmodule CodexPooler.Gateway.OpenAICompatibility.Responses.Input.Validation do
   defp validate_compaction_replay_item(_item),
     do: {:error, Error.invalid_request("input item shape is not translatable", "input")}
 
-  defp validate_context_compaction_replay_item(
-         %{@metadata_passthrough_key => %{"turn_id" => turn_id} = metadata} = item
-       ) do
+  defp validate_context_compaction_replay_item(%{@metadata_passthrough_key => %{"turn_id" => turn_id} = metadata} = item) do
     with :ok <-
            validate_exact_item_keys(item, [
              "type",
@@ -551,38 +559,6 @@ defmodule CodexPooler.Gateway.OpenAICompatibility.Responses.Input.Validation do
 
   defp validate_optional_context_compaction_encrypted_content(_item),
     do: {:error, Error.invalid_request("input item shape is not translatable", "input")}
-
-  defp validate_image_generation_call_replay_item(%{"result" => result} = item)
-       when is_binary(result) do
-    with :ok <-
-           validate_exact_item_keys(item, [
-             "type",
-             "id",
-             "status",
-             "revised_prompt",
-             "result",
-             "metadata",
-             @metadata_passthrough_key
-           ]),
-         :ok <- validate_optional_id(item),
-         :ok <- validate_optional_hosted_call_status(item),
-         :ok <- validate_optional_revised_prompt(item) do
-      validate_optional_item_metadata(item)
-    end
-  end
-
-  defp validate_image_generation_call_replay_item(_item),
-    do: {:error, Error.invalid_request("input item shape is not translatable", "input")}
-
-  defp validate_optional_revised_prompt(%{"revised_prompt" => prompt}) when is_binary(prompt),
-    do: :ok
-
-  defp validate_optional_revised_prompt(%{"revised_prompt" => nil}), do: :ok
-
-  defp validate_optional_revised_prompt(%{"revised_prompt" => _prompt}),
-    do: {:error, Error.invalid_request("input item shape is not translatable", "input")}
-
-  defp validate_optional_revised_prompt(_item), do: :ok
 
   defp validate_optional_hosted_call_status(%{"status" => status})
        when status in ["completed", "incomplete", "in_progress", "searching", "failed"],
@@ -640,9 +616,7 @@ defmodule CodexPooler.Gateway.OpenAICompatibility.Responses.Input.Validation do
     end
   end
 
-  defp validate_apply_patch_call_replay_item(
-         %{"call_id" => call_id, "operation" => operation} = item
-       )
+  defp validate_apply_patch_call_replay_item(%{"call_id" => call_id, "operation" => operation} = item)
        when is_binary(call_id) and is_map(operation) do
     with :ok <-
            validate_exact_item_keys(item, [
@@ -745,6 +719,9 @@ defmodule CodexPooler.Gateway.OpenAICompatibility.Responses.Input.Validation do
 
   defp validate_program_output_replay_item(_item),
     do: {:error, Error.invalid_request("input item shape is not translatable", "input")}
+
+  defp validate_function_call_replay_item(%{"status" => "completed"} = item),
+    do: validate_function_call_replay_item(Map.delete(item, "status"))
 
   defp validate_function_call_replay_item(%{"call_id" => call_id, "name" => name, "arguments" => arguments} = item)
        when is_binary(call_id) and is_binary(name) and is_binary(arguments) do
@@ -1041,7 +1018,7 @@ defmodule CodexPooler.Gateway.OpenAICompatibility.Responses.Input.Validation do
   defp validate_optional_caller(_item), do: :ok
 
   defp validate_optional_custom_tool_call_status(%{"status" => status})
-       when status in ["completed", "incomplete", "in_progress"],
+       when status in ["completed", "incomplete"],
        do: :ok
 
   defp validate_optional_custom_tool_call_status(%{"status" => nil}), do: :ok
@@ -1107,6 +1084,9 @@ defmodule CodexPooler.Gateway.OpenAICompatibility.Responses.Input.Validation do
 
   defp validate_message_content_part(%{"prompt_cache_breakpoint" => _breakpoint} = part, "tool"),
     do: validate_cacheable_content_part(part, :tool)
+
+  defp validate_message_content_part(%{"type" => "input_audio", "audio_url" => url} = part, "user") when is_binary(url),
+    do: validate_content_part_keys(part, ["type", "audio_url", "format"])
 
   defp validate_message_content_part(part, _role),
     do: validate_unmarked_message_content_part(part)
@@ -1245,9 +1225,9 @@ defmodule CodexPooler.Gateway.OpenAICompatibility.Responses.Input.Validation do
   defp validate_prompt_cache_breakpoint(%{
          "prompt_cache_breakpoint" => %{"mode" => "explicit"} = breakpoint
        }) do
-    case breakpoint |> Map.keys() |> Enum.reject(&(&1 == "mode")) |> Enum.sort() do
+    case breakpoint |> Map.keys() |> Enum.reject(&(&1 in ["mode", "ttl"])) |> Enum.sort() do
       [] ->
-        :ok
+        validate_prompt_cache_breakpoint_ttl(Map.fetch(breakpoint, "ttl"))
 
       [key | _rest] ->
         {:error,
@@ -1267,6 +1247,12 @@ defmodule CodexPooler.Gateway.OpenAICompatibility.Responses.Input.Validation do
        )}
 
   defp validate_prompt_cache_breakpoint(_part), do: :ok
+
+  defp validate_prompt_cache_breakpoint_ttl(:error), do: :ok
+  defp validate_prompt_cache_breakpoint_ttl({:ok, ttl}) when ttl in ["30m", "12h"], do: :ok
+
+  defp validate_prompt_cache_breakpoint_ttl(_ttl),
+    do: {:error, Error.invalid_request("prompt_cache_breakpoint ttl is not supported", "input.prompt_cache_breakpoint.ttl")}
 
   defp validate_each(items, validator) when is_list(items) and is_function(validator, 1) do
     Enum.reduce_while(items, :ok, fn item, :ok ->

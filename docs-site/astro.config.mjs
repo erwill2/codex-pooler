@@ -1,10 +1,12 @@
-import { rm } from "node:fs/promises";
+import { readFile, rm, writeFile } from "node:fs/promises";
 import { defineConfig } from "astro/config";
 import starlight from "@astrojs/starlight";
 import starlightPageActions from "starlight-page-actions";
 import sitemap from "@astrojs/sitemap";
 import docsLinks from "./plugins/docs-links.mjs";
 import docsImages from "./plugins/docs-images.mjs";
+import { renderReleaseVersion } from "./plugins/release-version.mjs";
+import { DOCS_REDIRECTS, isIndexablePage } from "./src/legacyRedirects.mjs";
 
 // The landing page is the site root (src/pages/index.astro) and the docs are
 // served under /docs (see src/content.config.ts).
@@ -17,27 +19,28 @@ const autogenerateGroup = (label, directory) => ({
   items: [{ autogenerate: { directory } }],
 });
 
-const removePrivateMarkdownAssets = () => ({
-  name: "codex-pooler-docs-private-markdown-filter",
+const finalizeMarkdownAssets = () => ({
+  name: "codex-pooler-docs-markdown-assets",
   hooks: {
     "astro:build:done": async ({ dir }) => {
       await rm(new URL("_docs-contract.md", dir), { force: true });
       // The page-actions Markdown copy of the 404 page is only its title.
       await rm(new URL("404.md", dir), { force: true });
+      // Keep the exported Markdown install command equal to the rendered page.
+      const composeGuide = new URL("deployment/docker-compose.md", dir);
+      await writeFile(composeGuide, renderReleaseVersion(await readFile(composeGuide, "utf8")));
     },
   },
 });
 
 export default defineConfig({
   site: siteOrigin,
-  redirects: {
-    "/docs/clients/kilo/": "/docs/clients/kilo-code/",
-    "/docs/clients/codex-cli/": "/docs/clients/codex-cli-desktop/",
-    "/docs/reference/endpoint-routing/": "/docs/reference/runtime-routes/",
-  },
+  // Keep the low-specificity scopes and component class propagation used by the landing page.
+  scopedStyleStrategy: "where",
+  redirects: DOCS_REDIRECTS,
   integrations: [
-    // Starlight's default sitemap, minus a noindex page kept only for old bookmarks and their anchors.
-    sitemap({ filter: (page) => !page.endsWith("/docs/operators/monitoring/") }),
+    // Only canonical content belongs in the sitemap, never legacy redirect stubs.
+    sitemap({ filter: isIndexablePage }),
     starlight({
       title: "Codex Pooler",
       description: siteDescription,
@@ -156,6 +159,6 @@ export default defineConfig({
     }),
     docsLinks({ prefix: "/docs" }),
     docsImages(),
-    removePrivateMarkdownAssets(),
+    finalizeMarkdownAssets(),
   ],
 });

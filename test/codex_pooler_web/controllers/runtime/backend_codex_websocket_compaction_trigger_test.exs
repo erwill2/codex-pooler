@@ -48,6 +48,20 @@ defmodule CodexPoolerWeb.Runtime.BackendCodexWebsocketCompactionTriggerTest do
     end
   end
 
+  test "callback pumps acknowledge first-progress pings before returning the next JSON frame" do
+    first = ~s({"type":"response.output_text.delta","delta":"first fixture"})
+    second = ~s({"type":"response.output_text.delta","delta":"second fixture"})
+
+    for pump <- [&receive_queued_lite_message/1, &receive_socket_message/1] do
+      state = %{opts: RequestOptions.for_websocket(%{}), tasks: MapSet.new([self()]), task_monitors: %{}, native_turn_output_task_pids: MapSet.new()}
+      assert {:push, {:text, ^first}, state} = CodexResponsesSocket.handle_info({:codex_response_chunk, self(), first}, state)
+      send(self(), {:codex_response_chunk, self(), second})
+      assert {:push, {:text, ^second}, next} = pump.(state)
+      assert next.downstream_pong_observed?
+      assert next.downstream_delivery_evidence[self()].frames == 2
+    end
+  end
+
   defp queued_lite_compaction_case(topology, flip?) do
     previous = Application.fetch_env(:codex_pooler, :websocket_owner_forwarding_enabled)
 
@@ -252,6 +266,10 @@ defmodule CodexPoolerWeb.Runtime.BackendCodexWebsocketCompactionTriggerTest do
             if StreamProtocol.internal_control_event?(frame),
               do: receive_queued_lite_message(next),
               else: result
+
+          {:push, {:ping, payload}, next} ->
+            assert {:ok, next} = CodexResponsesSocket.handle_control({payload, [opcode: :pong]}, next)
+            receive_queued_lite_message(next)
 
           {:ok, next} ->
             receive_queued_lite_message(next)
@@ -771,6 +789,8 @@ defmodule CodexPoolerWeb.Runtime.BackendCodexWebsocketCompactionTriggerTest do
   end
 
   for {path, transport, optional_metadata} <- [
+        {"/backend-api/codex/responses", :buffered, :valid},
+        {"/backend-api/codex/v1/responses", :buffered, :malformed},
         {"/backend-api/codex/responses", :sse, :valid},
         {"/backend-api/codex/v1/responses", :sse, :malformed}
       ],
@@ -1752,7 +1772,6 @@ defmodule CodexPoolerWeb.Runtime.BackendCodexWebsocketCompactionTriggerTest do
                  "status" => 400,
                  "error" => %{
                    "code" => "stream_incomplete",
-                   "message" => "Previous response was not found. Retrying the full request.",
                    "type" => "invalid_request_error",
                    "param" => "previous_response_id"
                  }
@@ -1927,8 +1946,8 @@ defmodule CodexPoolerWeb.Runtime.BackendCodexWebsocketCompactionTriggerTest do
 
       assert %{
                "type" => "error",
-               "status" => 400,
-               "error" => %{"code" => "previous_response_not_found"}
+               "status" => 503,
+               "error" => %{"code" => "pinned_continuation_unavailable"}
              } = CodexPooler.JSON.decode!(error_frame)
 
       assert [_lineage_request] = FakeUpstream.requests(assignment_a_upstream)
@@ -1944,12 +1963,19 @@ defmodule CodexPoolerWeb.Runtime.BackendCodexWebsocketCompactionTriggerTest do
         )
 
       assert denied_request.endpoint == "/backend-api/codex/responses/compact"
-      assert denied_request.status == "failed"
-      assert denied_request.last_error_code == "stream_incomplete"
+      assert denied_request.status == "rejected"
+      assert denied_request.last_error_code == "pinned_continuation_unavailable"
       assert denied_request.retry_count == 0
 
       assert Repo.aggregate(from(a in Attempt, where: a.request_id == ^denied_request.id), :count) ==
-               1
+               0
+
+      assert settlement_count(denied_request.id) == 0
+
+      assert Repo.aggregate(
+               from(t in CodexTurn, where: t.request_id == ^denied_request.id),
+               :count
+             ) == 0
 
       assert FakeUpstream.requests(assignment_b_upstream) == []
       assert :ok = FakeUpstream.verify!(assignment_a_upstream)
@@ -2242,24 +2268,6 @@ defmodule CodexPoolerWeb.Runtime.BackendCodexWebsocketCompactionTriggerTest do
     end
   end
 
-  defp buffered_native_compaction_response(response_id, encrypted_content, :output) do
-    FakeUpstream.json_response(%{
-      "id" => response_id,
-      "output" => [
-        %{"type" => "compaction", "encrypted_content" => encrypted_content},
-        %{"type" => "compaction_summary", "encrypted_content" => @stale_native_content}
-      ],
-      "compaction_summary" => %{"encrypted_content" => @stale_native_content}
-    })
-  end
-
-  defp buffered_native_compaction_response(response_id, encrypted_content, :top_level) do
-    FakeUpstream.json_response(%{
-      "id" => response_id,
-      "compaction_summary" => %{"encrypted_content" => encrypted_content}
-    })
-  end
-
   test "native compact saturation emits one error, releases admission, and keeps the socket reusable" do
     unrelated_lease_holder = hold_admission_lease("proxy_http")
     configure_compact_saturation()
@@ -2451,6 +2459,22 @@ defmodule CodexPoolerWeb.Runtime.BackendCodexWebsocketCompactionTriggerTest do
         },
         key
       )
+
+  defp compact_expected(:buffered, key),
+    do:
+      Map.fetch!(
+        %{
+          method: "POST",
+          http_count: 1,
+          websocket?: false,
+          transport: "http_compact_json",
+          turn_transport: "http_json"
+        },
+        key
+      )
+
+  defp assert_compact_turn_state_header(headers, :buffered, frame_turn_state),
+    do: assert(header_values(headers, "x-codex-turn-state") == [frame_turn_state])
 
   defp assert_compact_turn_state_header(headers, :sse, _frame_turn_state),
     do: assert(header_values(headers, "x-codex-turn-state") == [])
@@ -2665,6 +2689,24 @@ defmodule CodexPoolerWeb.Runtime.BackendCodexWebsocketCompactionTriggerTest do
     }
     |> Map.merge(extra)
     |> CodexPooler.JSON.encode!()
+  end
+
+  defp buffered_native_compaction_response(response_id, encrypted_content, :output) do
+    FakeUpstream.json_response(%{
+      "id" => response_id,
+      "output" => [
+        %{"type" => "compaction", "encrypted_content" => encrypted_content},
+        %{"type" => "compaction_summary", "encrypted_content" => @stale_native_content}
+      ],
+      "compaction_summary" => %{"encrypted_content" => @stale_native_content}
+    })
+  end
+
+  defp buffered_native_compaction_response(response_id, encrypted_content, :top_level) do
+    FakeUpstream.json_response(%{
+      "id" => response_id,
+      "compaction_summary" => %{"encrypted_content" => encrypted_content}
+    })
   end
 
   defp invalid_turn_states do
@@ -3041,6 +3083,10 @@ defmodule CodexPoolerWeb.Runtime.BackendCodexWebsocketCompactionTriggerTest do
               result
             end
 
+          {:push, {:ping, payload}, next_state} ->
+            assert {:ok, next_state} = CodexResponsesSocket.handle_control({payload, [opcode: :pong]}, next_state)
+            receive_socket_message(next_state)
+
           {:ok, next_state} ->
             receive_socket_message(next_state)
         end
@@ -3059,6 +3105,10 @@ defmodule CodexPoolerWeb.Runtime.BackendCodexWebsocketCompactionTriggerTest do
             else
               receive_socket_completion(next_state)
             end
+
+          {:push, {:ping, payload}, next_state} ->
+            assert {:ok, next_state} = CodexResponsesSocket.handle_control({payload, [opcode: :pong]}, next_state)
+            receive_socket_completion(next_state)
 
           {:push, _frame, next_state} ->
             receive_socket_completion(next_state)

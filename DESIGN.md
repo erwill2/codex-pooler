@@ -405,6 +405,10 @@ sizes (labels, chips, nav); prose capped around 65–75ch.
 
 ## Layout
 
+Layout: request-log token summary - retain total, cached count and input-cache percentage in two lines -> main-with-rail ([pattern](https://github.com/changeroa/StyleGallery/blob/main/patterns/split-sidebar/main-with-rail.md)); scroll owner: existing admin main region, with desktop-only horizontal overflow inside `.request-log-table-scroll`; anti-patterns: wrapping the cache summary onto a third line, clipping numeric values, or sizing the numeric rail independently per row.
+
+Request-log token summary priorities are total/composition first, cached count and input-cache percentage second. Keep both numeric values visible together on the second line in English and Chinese. The repeated “of input” explanation belongs in accessible text and the existing tooltip. Preserve the recorded values, composition bar, missing/invalid states and row inspector action; the phone and tablet numeric rail keeps a common fixed width across rows.
+
 The admin surface is a fixed frame with exactly one scrolling region: chrome
 never moves, and everything the operator reads scrolls inside the content
 column. Density is deliberate — the frame is sized so the widest table fits
@@ -534,9 +538,9 @@ This is the complete inventory; it is not a new global scale:
 | `--observatory-type-wordmark-suffix-tracking` | `0.14em` | Wordmark suffix tracking |
 | `--observatory-type-control-size` | `0.6875rem` | Window and chart-mode segmented button type |
 | `--observatory-type-control-leading` | `1.3` | Segmented button line height |
-| `--observatory-type-fine-size` | `0.71875rem` | Freshness and fact-detail type |
+| `--observatory-type-fine-size` | `0.71875rem` | Freshness type; body metadata and fact details use `text-xs` |
 | `--observatory-type-fine-compact-size` | `0.65625rem` | Freshness type on phones at or below 420px |
-| `--observatory-type-fact-label-size` | `0.625rem` | Telemetry fact labels and Observatory micro metadata chips |
+| `--observatory-type-fact-label-size` | `0.625rem` | Telemetry fact labels; metadata chips use `text-xs` |
 | `--observatory-type-fact-label-tracking` | `0.08em` | Telemetry fact-label tracking |
 | `--observatory-type-fact-value-size` | `1.3125rem` | Standard telemetry fact value |
 | `--observatory-type-fact-value-leading` | `1.15` | Telemetry fact-value line height |
@@ -713,7 +717,13 @@ Traffic distribution keeps current assigned accounts visible at zero usage. Dele
 
 ### Upstream account card
 
-The existing Delete action is permanent and becomes available only after every Pool assignment has been removed, including disabled assignments. Disabled Delete explains this prerequisite without exposing hidden Pool names. Legacy deleted accounts appear in Any status and the Deleted filter; their list menu contains only Delete, and their cockpit keeps other actions unavailable. Deletion in progress and Deletion failed use the existing written status treatment. Reuse the typed-account-label confirmation dialog, explicitly naming permanent removal and retained shared request accounting; do not add a separate purge action.
+#### Permanent deletion feedback
+
+The durable `deletion_state` projection, rather than the raw `deleted` identity status, owns the pending treatment. While `:in_progress`, the card keeps its existing footprint and recognizable identity, dims its normal contents, and makes those contents inert for pointer and keyboard interaction. A centered foreground status panel uses the existing admin loading indicator, surface/title/body tokens and spacing, with explicit background-cleanup copy explaining that the card disappears on completion. The pending card isolates its stacking context and the notice uses a local foreground level; it must remain below expanded sidebar navigation and global dialogs. The status announcement sits outside the inert subtree; the content exposes `aria-busy`. No percentage, remaining-time estimate, new palette, or independent spinner animation is invented. Existing reduced-motion loading behavior applies.
+
+The cockpit presents the same pending explanation in its account summary while preserving page navigation. Paused live updates are explicitly identified in pending feedback; resume refreshes canonical state. Failure removes the busy treatment and keeps the existing Delete retry reachable. Pending and failed deletion states remain observed so a retry made in another page is detected; historical deleted accounts without a deletion job do not start that observer. Completion removes the list card and returns an already-open detail to the list with a completion message, distinct from loss of access. PostgreSQL/Oban state remains authoritative across workers; browser-local timers only refresh its projection and stop when no pending or failed deletion remains.
+
+The existing Delete action is permanent and becomes available only after every Pool assignment has been removed, including disabled assignments. Disabled Delete explains this prerequisite without exposing hidden Pool names. Legacy deleted accounts appear in Any status and the Deleted filter; their list menu contains only Delete, and their cockpit keeps other actions unavailable. Pending deletion uses the busy treatment above; failed deletion retains the written failure state and available retry. Reuse the typed-account-label confirmation dialog, explicitly naming permanent removal and retained shared request accounting; do not add a separate purge action.
 
 - **Source:** `account_card/1` in
   [`account_card.ex`](lib/codex_pooler_web/live/admin/components/pages/upstreams/account_card.ex)
@@ -1017,9 +1027,9 @@ Three recurring list shapes, all `text-xs`-scale and truncation-guarded:
   [`detail_drawer.ex`](lib/codex_pooler_web/live/admin/components/pages/request_logs/detail_drawer.ex)):
 
 ```heex
-<div id={@row.id} data-role="request-log-detail-field" class="grid gap-1 rounded-box bg-base-200/60 px-3 py-2">
+<div id={@row.id} data-role="request-log-detail-field" class="grid min-w-0 gap-1 rounded-box bg-base-200/60 px-3 py-2">
   <dt class="text-xs font-semibold uppercase tracking-wide text-base-content/45">{@row.label}</dt>
-  <dd class="break-words text-base-content/80 text-xs tabular-nums">{@row.value}</dd>
+  <dd class="min-w-0 [overflow-wrap:anywhere] text-base-content/80 text-xs tabular-nums">{@row.value}</dd>
 </div>
 ```
 
@@ -1092,6 +1102,7 @@ verified in the local runtime with gold Pro, neutral Free and separate plan hues
   btn-square` ellipsis trigger (`aria-label="Actions for {label}"`) and a
   `menu dropdown-content z-20 mt-2 w-60 rounded-box border border-base-300
   bg-base-100 p-2 shadow-xl` list. Items are full-width icon+label rows.
+- **Stacking:** the upstream action-menu root becomes `z-50` while it contains focus, above the preceding plan diagnostic tooltip. The tooltip retains normal hover, focus and touch access after the menu closes; neither control may intercept the other's active actions.
 - **Variants:** `:secondary` (neutral), `:warning` (Pause), `:positive`
   (Reactivate), `:danger` (Delete) — text-toned with `hover:bg-{tone}/10`;
   disabled state drops to `text-base-content/35` with `pointer-events-none`.
@@ -1362,6 +1373,8 @@ control.
 
 ### Dialog shell (every admin modal)
 
+Upstream quota, provider-credit, saved-reset bank and rename dialogs identify the account in the small orange uppercase eyebrow above the main title, following the Pool editor's `Edit Pool · Pool name` pattern. Append ` · account label` to the existing eyebrow context and keep the main purpose title short, such as `Provider credits` or `Quota evidence`. Include both title and eyebrow in the accessible dialog name. Reuse the card or cockpit's label authority, preserve HTML escaping, and let long eyebrow labels wrap within the existing panel. Existing delete and relink headings already name their target; new-account creation dialogs keep their generic title until an upstream exists.
+
 The Pool wizard and editor reuse the same Compatibility toggle rows for `/v1`, image generation, and audio transcription, in that order. Pool cards expose the same three settings through the existing compact icon disclosure: code brackets, photo, and microphone. Audio uses the shared checked, disabled, focus and help-text treatments; it adds no separate palette, card style, or dialog layout. Keep the quick toggle and both forms synchronized through the canonical persisted Pool settings.
 
 The API-key Limits panel uses a compact tonal key-wide control band, a bordered default-policy group, and a subordinate single-model group separated by a hairline. Both policy groups share a three-column grid from `sm`, one column below it, `gap-3`, and standard inputs with fieldset outer margin/padding removed; input height and label typography remain unchanged. The active-request cap stays separate from model policy fields. Configured overrides and validation remain visible. A compact known/provisional/pending/effective budget breakdown explains reservations without changing measured burn. The existing policy dialog body owns scrolling and the footer remains reachable.
@@ -1614,9 +1627,15 @@ The API-key Limits panel uses a compact tonal key-wide control band, a bordered 
 </AdminComponents.card_fact_strip>
 ```
 
-- **Rules:** never re-declare the band, grid, divider padding, or micro-label
-  classes at a call site; add a fact rather than a second strip; numeric values
-  carry `tabular-nums`.
+- **Rules:** reuse the shared band, labels and values; add a fact rather than a second strip; numeric values carry `tabular-nums`. The Jobs worker variant may adapt footer columns, divider padding and wrapping through its own named card container, so compact cards retain the complete schedule and timestamp instead of squeezing three fixed columns. Other callers keep the default strip geometry.
+
+### Jobs worker overview
+
+The worker overview uses an intrinsic repeating grid, following the `ram-grid` spatial pattern: `repeat(auto-fit, minmax(min(100%, 15.5rem), 1fr))`, with a 12px gap and DOM/source order unchanged. The floor collapses on narrow phones; available content width determines column count, so portrait phones normally have one column, landscape phones and portrait tablets two, and wider tablet/desktop regions three or four. The existing admin main region remains the only scroll owner; the grid adds no scroll container. The pattern reference is [StyleGallery ram-grid](https://github.com/changeroa/StyleGallery/blob/main/patterns/grid-repetition/ram-grid.md); its role is geometry, while this project's theme and type tokens remain authoritative.
+
+Worker cards retain the neutral bordered shell and shared facts/markers/actions. Use 12px header/body padding, a 16px worker icon, 14px semibold title and 12px metadata; titles wrap within their available width instead of clipping, and no invisible action spacer occupies cards without manual actions. Existing action controls remain reachable at their normal touch-target size. Open/failure target markers retain their 32px size, existing labels/tooltips, overflow counts and inline failure expansion. The outer card must not clip action menus; preserve shell corners on header/footer themselves. Header content may wrap without overlapping executing status and the action trigger.
+
+Each worker card owns a named inline-size container. Below 26rem of card width, Next run and Schedule share the first facts row and Last run takes the full second row; timestamps and cadence text wrap rather than ellipsize. Facts use the existing 12px metadata scale with a 16px line height, 8px block padding and 4px row gap. At 26rem and above, the three facts may share one weighted row. Expanded failure details follow the card width rather than the viewport: stack summary and timing metadata in compact cards, split them only when the card itself is wide enough. Preserve complete diagnostic text, close/keyboard behavior, selectors, current URL/filter state and background-job semantics.
 
 ### Record row — the ledger contract
 
@@ -1652,8 +1671,8 @@ places the paired fields with stacked `max-lg:sm:` utilities — on request logs
 attribution and transport move beside the identity instead of under it, 141px
 becomes 79px, and ten records fit. Two things to keep in mind: each `tr` is its
 own grid container, so any `auto` track is measured per row and a record missing
-that field will shift its neighbours' columns — the figures track is a fixed
-`4.5rem` for exactly this reason; and the opt-in is per table, because a table
+that field will shift its neighbours' columns — the figures track keeps one fixed
+width across rows for exactly this reason; and the opt-in is per table, because a table
 whose fields do not pair up gains nothing from a second column.
 
 **Column widths belong to the `colgroup`, and only hold up with a floor under
@@ -1666,19 +1685,19 @@ elastic column stops being the one that gives. The min-width is safe *because*
 the table reflows below `lg` — it never applies at a width where it could push
 content off a phone. Request logs use a 58.4375rem floor without issues and a 69.8125rem floor when the current page contains issues. Their fixed content tracks are 128px time/status/duration, 136px model, 126px attribution, 162px tokens and 55px cost, with 14px gaps and 14px edge padding; the `colgroup` includes that padding in each width. Endpoint is the main elastic track, starting at 230px of content. Model and upstream tracks do not expand on wide screens. The optional issues track starts at 168px of content. The model column keeps model and effort together; different upstream declarations belong to the issues column with their warning icon and full diagnostic text. Matching or missing declarations add no warning. Jobs: `72rem`.
 
-**Request log groups.** Read each record from left to right as time/status/duration, model/effort/speed, upstream/Pool/key, endpoint/transport/client, errors/warnings, tokens/cache, and cost. The request-explorer structure is a 34px header and 52px desktop rows, with 12px primary text, 11px secondary text, 16px line height and 4px between the two lines. Typography remains Roboto Condensed and colors remain existing theme tokens. Time sits above the status label and a 12px icon; both use the semantic status color: success for succeeded, error for failed/rejected, warning for cancelled and info for in progress. The icon has a 4px gap before the label; the measured duration follows the colored label with one normal text space as `Succeeded in 3.2s`, using muted text and its existing millisecond tooltip. Missing duration adds no label. There is no separate duration column, duration bar or vertical status rail. The full date/time follows the operator's preference in the tooltip and accessible text. Model identity has an 8px square marker, followed by the model name and reasoning effort on the same line, separated by a middle dot (`sample-model · high`); the existing conditional `model default` label occupies that same effort position. Speed is three 12px bolts on the indented second line, aligned with the model marker's left edge (one filled normal, two filled fast/priority, three filled ultrafast, unfilled bolts at reduced opacity), and the requested-versus-effective tier detail lives in the inspector; declaration warnings move to the dedicated issues cell. Upstream and canonical plan label share the first line as plain text, with Pool and key separated by a middle dot below. The endpoint displays its complete recorded path, including `/backend-api` where present; the original rounded transport badge and client occupy the second line. Transport badges retain their full labels and semantic colors: WebSocket/info, HTTP SSE/success, HTTP JSON/primary, HTTP multipart/warning and unknown HTTP/neutral. Structural changes must preserve the existing presentation values rather than copying sample strings from a proposal. The timestamp button and whole-row click open the inspector. Preserve the existing page shell and filters.
+**Request log groups.** Read each record from left to right as time/status/duration, model/effort/speed, upstream/Pool/key, endpoint/transport/client, errors/warnings, tokens/cache, and cost. The request-explorer structure is a 34px header and 52px desktop rows, with 12px primary text, 11px secondary text, 16px line height and 4px between the two lines. Typography remains Roboto Condensed and colors remain existing theme tokens. Time sits above the status label and a 12px icon; both use the semantic status color: success for succeeded, error for failed/rejected, warning for cancelled and info for in progress. The icon has a 4px gap before the label; the measured duration follows the colored label with one normal text space as `Succeeded in 3.2s`, using muted text and its existing millisecond tooltip. Missing duration adds no label. There is no separate duration column, duration bar or vertical status rail. The full date/time follows the operator's preference in the tooltip and accessible text. Model identity has an 8px square marker, followed by the model name and reasoning effort on the same line, separated by a middle dot (`sample-model · high`); the existing conditional `default` label occupies that same effort position. Speed is three 12px bolts on the indented second line, aligned with the model marker's left edge (one filled normal, two filled fast/priority, three filled ultrafast, unfilled bolts at reduced opacity), and the requested-versus-effective tier detail lives in the inspector; declaration warnings move to the dedicated issues cell. Upstream and canonical plan label share the first line as plain text, with Pool and key separated by a middle dot below. The endpoint displays its complete recorded path, including `/backend-api` where present; the original rounded transport badge and client occupy the second line. Transport badges retain their full labels and semantic colors: WebSocket/info, HTTP SSE/success, HTTP JSON/primary, HTTP multipart/warning and unknown HTTP/neutral. Structural changes must preserve the existing presentation values rather than copying sample strings from a proposal. The timestamp button and whole-row click open the inspector. Preserve the existing page shell and filters.
 
-**Request token composition.** Each 8px token bar represents 100% of that request's recorded total, split into cached input (`info`), uncached input (`info/25`) and output (`success`). All tracks have the same width; segment lengths depend only on that request, never other rows, filters or page maxima. A visible legend above the table is titled `Token breakdown` and names the three colors. Its text uses `admin-control-label` to center the letters beside the 8px swatches within a 16px row. Tooltips and the accessible image label give exact segment counts; reasoning is already part of output and is not added again. The recorded total stays beside the bar. Beneath the left edge, retain the cached count and add its percentage of input, explicitly labelled `of input`; omit that percentage if input is zero or cache evidence is missing or invalid. Draw the composition only when all four counts are nonnegative integers, total is positive, input plus output equals total, and cached input does not exceed input. Otherwise show `breakdown n/a` in the bar slot while retaining the recorded numbers; never infer missing cache as zero or rewrite counts to fill the track. A recorded zero cache reads `0 cached`; an absent measurement reads `cache n/a`. Bars have no animation. Below `lg`, numeric values and the input-cache percentage remain visible while bars and their legend step aside; the percentage wraps beneath the cached count. Cost, duration, endpoint and transport retain their current placement and values.
+**Request token composition.** Each 8px token bar represents 100% of that request's recorded total, split into cached input (`info`), uncached input (`info/25`) and output (`success`). All tracks have the same width; segment lengths depend only on that request, never other rows, filters or page maxima. A visible legend above the table is titled `Token breakdown` and names the three colors. Its text uses `admin-control-label` to center the letters beside the 8px swatches within a 16px row. Tooltips and the accessible image label give exact segment counts; reasoning is already part of output and is not added again. The recorded total stays beside the bar. Beneath the left edge, retain the cached count and its input-cache percentage together on one non-wrapping line. Keep the explicit localized `of input` meaning in screen-reader text and the denominator tooltip; omit that percentage if input is zero or cache evidence is missing or invalid. Draw the composition only when all four counts are nonnegative integers, total is positive, input plus output equals total, and cached input does not exceed input. Otherwise show `breakdown n/a` in the bar slot while retaining the recorded numbers; never infer missing cache as zero or rewrite counts to fill the track. A recorded zero cache reads `0 cached`; an absent measurement reads `cache n/a`. Bars have no animation. Below `lg`, numeric values and the input-cache percentage remain visible together while bars and their legend step aside. Cost, duration, endpoint and transport retain their current placement and values.
 
-**Request log footer.** This table intentionally uses the proposal's footer instead of the shared sticky top pager: timezone, result range and page number sit at the left, with the selected request action and previous/next controls at the right. Paging still uses `LogPagination.metadata/1` and the existing pinned-window URL contract, including newer-count and Back to latest controls. The shared pager and rail rules below continue to govern the other ledgers. On narrow viewports the footer may wrap so its actions remain reachable; the ledger omits the old rail's empty column.
+**Request log pagination.** Matching bars above and below this table share one page-specific component: timezone, result range and page number sit at the left, with the selected request action and previous/next controls at the right. Paging uses `LogPagination.metadata/1` and the existing pinned-window URL contract, including newer-count and Back to latest controls. The upper bar has a bottom divider and the lower bar a top divider; both wrap on narrow viewports so their actions remain reachable. Existing lower-bar selectors remain stable and upper-bar selectors have a unique `-top` suffix. The shared sticky pager and rail rules below continue to govern the other ledgers; this ledger omits the old rail's empty column. Inspector fields retain complete values, including unbroken identifiers, with zero minimum inline sizing and `overflow-wrap: anywhere` inside their existing definition-grid cards.
 
 **Request issues.** An `Errors · Warnings` column sits between endpoint/transport/client and tokens/cache only when at least one currently displayed row has a formatted error, a different declared model or a model-name conflict. Omit its header, `col` and every body cell together on clean pages, and remove its minimum width from the table. Recompute from the current page's rows after filtering, pagination or live updates, including retry errors and warnings on successful requests. When present, show all formatted messages in a compact 11px/16px stack, allowing wrapping rather than truncating or limiting the list to two entries. Every request/attempt error has a decorative red triangle; model warnings use amber for both icon and text. Preserve the actual final request status and show a muted dash in unaffected rows of a mixed page. The issue column starts at 11.375rem including padding and receives 25% of spare width; endpoint receives the rest. On clean pages all spare width goes to endpoint. Time, model, attribution, tokens and cost retain fixed widths. The desktop scroll wrapper is the inline-size query container; one `--request-log-min-width` token drives the desktop floor and growth calculations. Long identity labels keep an ellipsis and full tooltip when space is limited; the plan may use up to half its line rather than a fixed 80px cap. On phones the same issues cell spans the record beneath endpoint metadata; from sm it spans all three ledger tracks beneath identity and route. Hide empty issue cells on narrow layouts. Failed rows may grow to show their evidence; healthy desktop rows retain their 52px rhythm.
 
 The endpoint/transport/translation/client group is at most two lines. For translated requests, the first line reads recorded source, the existing arrows-right-left icon, then recorded destination; the second contains only protocol, client and other existing route metadata. Prefer the accounting endpoint as destination when it differs from the source, preserving special routes such as `/backend-api/codex/responses/compact`; when accounting already records the source, use the recorded `translated_endpoint`. Native routes and equal or incomplete pairs show one available recorded path, without duplicate paths or invented mappings. Give the shorter source up to half the first line and let the destination use the remaining width; both may ellipsize when constrained, with complete original strings and the translation meaning in tooltips and accessible text. Give this column spare desktop width before expanding fixed identity columns. Keep icons and the protocol badge visible and never wrap the group into a third line.
 
-On phones, the numeric column is fixed at 4.5rem so token/cache text cannot take the model's available width. Cached count and percentage remain on separate lines; model plus effort share the remaining track, and long identifiers retain their full tooltip and accessible text.
+Below `lg`, request logs reserve the same fixed 7.5rem numeric track in phone and dense tablet layouts. Cached count and percentage share one line beneath the total, including Chinese text; the summary stays within two 16px lines separated by 4px. Model plus effort use the remaining track, and long identifiers retain their full tooltip and accessible text.
 
-Model name, separator and reasoning share one typographic line: Roboto Condensed, 12px, normal weight, 16px line height and a common text baseline. Preserve the established tones: model name uses base-content, reasoning and separator use base-content/60, and `model default` uses base-content/45. The effort and `model default` inherit the same font metrics; neither uses the smaller secondary-line size. The model swatch remains vertically centered beside the text.
+Model name, separator and reasoning share one typographic line: Roboto Condensed, 12px, normal weight, 16px line height and a common text baseline. Preserve the established tones: model name uses base-content, reasoning and separator use base-content/60, and `default` uses base-content/45. The effort and `default` inherit the same font metrics; neither uses the smaller secondary-line size. The model swatch remains vertically centered beside the text.
 
 When there is no recorded model, render the entire `— no model` placeholder with `text-base-content/45`; it is missing metadata, not a primary model identity.
 
@@ -1692,11 +1711,7 @@ Request user-agent labels use a local normalized brand mark when the client is r
 
 Status icons reuse the shared status mapping: clock for in progress, check-circle for succeeded, x-circle for failed, shield-exclamation for rejected, no-symbol for cancelled and question-mark-circle for unknown. Each 12px icon centers against the status/latency text's cap-to-baseline box using the shared `admin-control-label` primitive on that text group. The icon is decorative (`aria-hidden`) because visible and accessible status text already names the outcome. Preserve the surrounding 16px row rhythm, status colors and 4px horizontal gap.
 
-**Status tick.** Opt in with `admin-status-tick` and put `data-tone` on the row
-(`success` / `warning` / `error` / `info`). A rounded 4px bar is painted inside
-the leading cell's padding, and in ledger mode it becomes a grid item measuring
-the record — the identity and its figures — and stopping before anything that
-follows. Tone is never the only channel: the row spells its status out.
+**Table status.** Follow the request-log table: visible status text and its existing semantic icon/color carry the state; tables have no colored left status band and reserve no empty rail column. The common phone ledger grid has content plus trailing metadata, while dense tablet entries have two content tracks plus figures. Remap cell placement when removing the former rail so Jobs, Lens and incident tables use the available width without overlapping target, attempts or failure content. On portrait phones below `sm`, Alerts incident titles and summaries span the full record width, then status/severity, last seen, delivery and actions follow on separate full-width rows; from `sm` the status group returns beside the identity. Card and navigation treatments remain separate from this table contract.
 
 **The title is the trigger.** A row that opens a drawer makes its headline a
 `<button>` — the worker name in jobs, the timestamp in request logs and audit
@@ -1751,6 +1766,8 @@ avoid; it reads as a total when it is a page. Paging is a list control: the link
 carry the filters forward and drop the drawer selection, and changing any filter
 drops the page, because a page number only means something against the result set
 it was counted from.
+
+The Jobs explorer keeps its existing sticky pager and live offset-based list. Dropdown and form filter changes reset to page one. If a refresh or a direct URL requests a page beyond the current result set, recover the last valid page and replace the URL's page parameter while preserving the other filters. An entirely empty result returns to page one and renders the existing empty state; a page with surviving matches must remain reachable through the pager. Keep the rows, range, page number and URL synchronized, including when completed jobs leave the default view.
 
 **Offset paging only holds still if the list holds still.** These tables are
 live — request logs debounce a rebuild on every Pool event — and an offset into
@@ -1814,11 +1831,9 @@ live is always one click away and never something the operator has to arrange.
   the narrowest column** the grid produces. Corner cluster
   `absolute right-2.5 top-2 pointer-events-none`: a `hero-check size-3
   text-primary` glyph rendered only while the card is checked, composing with
-  a permanent micro tag when one exists (the Bridge ring card reads
+  a permanent micro tag when one exists (the Cache locality card reads
   "✓ DEFAULT" while selected; the tag alone otherwise).
-  The Bridge ring description is exactly "Stable rendezvous ordering, within
-  continuity and quota." and remains within the two-line description contract
-  at the narrowest strategy-card column.
+  Routing descriptions summarize the selected profile from the shared presentation mapping.
 - **States:** hover `border-primary/50`; checked `border-primary/60
   bg-primary/5` (the [Policy editor dialog and wizard](#policy-editor-dialog-and-wizard) wash recipe is retired for these cards); focus
   ring `outline-2 outline-primary outline-offset-2` driven by the hidden
@@ -1830,10 +1845,9 @@ live is always one click away and never something the operator has to arrange.
   cockpit form is submit-only and nested `&:has` re-invalidation proved
   unreliable there. New call sites should prefer the utility form unless they
   hit the same constraint.
-- **Dependent controls stay put:** a control owned by one option (Ring size
-  for Bridge ring) is always rendered and dims to `opacity-45` while its
-  option is unselected — never `hidden`, so changing the selection cannot
-  shift the layout.
+- **Routing profiles:** Cache locality, Rotation, Least recent success, and Quota first retain their persisted radio values. Ring size stays visible and fully opaque for all profiles; its help describes the candidate shortlist and credit/reset recovery exceptions.
+- **Routing explanation:** the left column below the radios has HOW IT ROUTES and the selected profile name, four compact icon-led rows (profile objective, session preference, safeguards, cache behavior). The fourth row uses the same information icon, title/description structure, spacing, and typography as the other rows, with no separate cache block or divider. Compatibility remains on the right, stacking after the explanation on mobile. Use existing neutral tokens, 18px Heroicons, 13px row titles and 12px descriptions; no icon tiles or new palette.
+- **Routing interaction:** native radios associate to static explanation panels with `aria-describedby`; scoped `:has(input:checked)` selectors display only the selected panel, removing inactive descriptions from layout and the accessibility tree. Selection is local and immediate without a server event or form-wide change handler. Preserve focus, unsaved fields, wizard navigation, and internal mobile body scrolling with the footer visible. Pool wizard step buttons are form-associated named submitters with `formnovalidate`: step requests retain current fields without validation or persistence. A hidden first submitter preserves Enter as the normal save action; other policy editors retain their existing click events.
 - **Toggle-gated tunables go read-only, not disabled:** when a whole panel
   of cards and fields is gated by a switch (auto-redeem and the saved-reset
   tunables), the off state keeps everything rendered and dimmed, makes text
@@ -2057,7 +2071,7 @@ and [Observatory rules in `app.css`](assets/css/app.css).
 - Top to bottom: a KPI row of four separate cards, a main row with the traffic section beside the model
   distribution, and the recent-outcomes table across the full width. At 1100px and above (`observatory-split`) the
   main row is `grid-template-columns: minmax(0,2fr) minmax(0,1fr)` with a 24px gap; below it everything is one column
-  and charts scroll inside their own `overflow-x-auto` region. The KPI row is 4 columns from `xl`, 2×2 from `sm` and
+  and charts scroll inside their own `overflow-x-auto` region. The KPI row is 4 columns from `lg` (1024px), 2×2 from `sm` and
   one column below. No horizontal scroll of primary content at any width (375/768/1280 are the checked breakpoints).
 - **KPI cards** (`.observatory-kpi`, bordered `rounded-box` cards, one fact each): an uppercase micro label with a 28px
   tinted icon tile, then the value in the sans face at 30px semibold with `tabular-nums` and a muted unit, then a
@@ -2078,18 +2092,18 @@ and [Observatory rules in `app.css`](assets/css/app.css).
   ApexTimeSeriesChart contract ([Time-series chart surface](#time-series-chart-surface)) in a `chart-scroll` body: stacked token
   columns **broken down by model** (top models plus a folded "Other" so the
   stack sums to total tokens) with a settled+estimated **cost line** on a
-  second (right) axis — the app's shipped "Traffic over time" pattern. Green
-  is reserved for the cost line, so the model columns draw from
-  primary/info/warning/accent/secondary and never collide with it. ~264px tall.
+  second (right) axis — the app's shipped "Traffic over time" pattern. Model columns retain the primary/info/warning/reset-bank/chart-requests palette by rank; green is reserved for the cost line. Distribution bars and outcome squares share that snapshot's model-code colour mapping, including appended outcome pages. The folded remainder and models outside the palette use chart-other-models. Small model values use neutral readable ink in both themes. ~264px tall.
+- Model labels in recent outcomes, distribution and chart legends prefer the catalog display name with the exposed model code as fallback. Aggregation and chart bucket matching retain the code so display-name collisions never merge usage.
+- Recent outcome model names have an 8px color square on their left, shaped like request logs but coloured from the Observatory chart mapping, with vertical center alignment. Unknown and not-applicable models omit the square. Single and grouped Not applicable labels share text-xs (12px, matching Activity labels such as Generation), normal weight and base-content/55 ink.
+- Above 640px the recent-outcome column header stays sticky immediately below the toolbar, using its observed height (including the two-row toolbar). The table wrapper allows page scrolling to drive sticky positioning; mobile keeps the labelled-card layout. Tablet column proportions are 16/34/12/6/22/10 for time/model/activity/status/tokens/cost. Tablet cells use 4px horizontal padding and icon-only status with an accessible full label and tooltip; desktop and mobile cards retain status text.
 - **Recent outcomes** (cardless: heading + hairline rule): a
   zebra table ([Compact and definition lists](#compact-and-definition-lists) idiom, `table-sm` density) inside its own
   `overflow-x-auto`. Columns: Time (muted, readable "Jul 16, 23:22:23"
-  format) · Model (name in semibold with the reasoning effort muted beside it, and under it the three speed bolts of
-  the request-log model cell: one filled normal, two fast, three ultrafast) · Endpoint class (muted) · Status
-  ([Chips](#chips-status-count-metadata-severity-protocol-redacted) micro chips: ok/warn/err/neutral) · Tokens (the
-  request-log token cell: a cached / uncached / output composition bar, the total, and "N cached · P% of input" below;
-  total only when the breakdown is incomplete) · Cost, both in the sans face with `tabular-nums`. Below `lg` the rows
-  reflow into labelled cards. Bounded at 12 rows drawn from the 40 most recent requests, with consecutive requests that name no model and move no tokens folded into one muted "— no model · N requests" row; only sanitized fields ever appear
+  format) · Model (name in semibold with the reasoning effort muted beside it, followed inline by the three speed bolts of
+  the request-log model cell: one filled normal, two fast, three ultrafast) · Activity (muted, single-word Catalog/Usage/Generation/Compaction/Files/Transcription; Other for unclassified calls) · Status
+  ([Chips](#chips-status-count-metadata-severity-protocol-redacted) micro chips: ok/warn/err/neutral) · Client (the existing local client mark and canonical label; unknown clients use the shared compact User-Agent fallback, at most 72 characters, or Unknown client when absent) · Tokens · Cache ("47.4k 98.6%", percentage of input; total only when the breakdown is incomplete) · Cost, both in the sans face with `tabular-nums`. Body metadata, status chips, model request counts and model token/cost details use `text-xs` (12px); model names and request token/cost values use `text-sm` (14px). All inherit Roboto Condensed; tabular figures align numbers. KPI detail lines also use `text-xs`, with their established larger values retained. Above 640px each request occupies one compact line; at or below 640px the rows
+  reflow into labelled cards and token details may wrap within their labelled cell. Below 1024px the client column steps aside; tables between 640px and 1024px use fixed proportions for time/model/endpoint/status/tokens/cost so the numeric columns remain visible without horizontal scrolling. The primary token and cost values share the model's 14px semibold Roboto Condensed styling; the cache percentage is 12px regular metadata. The ledger covers the last 60 minutes independently of the selected chart window. Reads fetch 200 requests per page with a pinned admission-time/id cursor; "Load older requests" appends further pages from that same hour, with no fixed total cutoff. A refresh replaces the hour snapshot and clears pending pagination. Consecutive token-free utility requests with the same activity, model label, status and normalized client fold into one muted row carrying that model label and the request count; only sanitized fields ever appear
+  Catalog, Usage and Files use "Not applicable" for Model and omit effort and speed. Grouped utility rows retain that label with the request count; unclassified groups retain "Unknown model". Generation, Compaction and Transcription with missing models stay separate as "Unknown model".
   (timestamp, model, endpoint class, safe status/code, latency, settled
   tokens/cost). No per-row status stripe and no `sanitized` chip — the status
   chip and the section's "metadata only" subtext carry that.
@@ -2167,9 +2181,7 @@ and [`Toolbar.toolbar`](lib/codex_pooler_web/live/observatory/components/toolbar
 - **Do** reuse the chip/metric/surface/pill primitives above before inventing
   new ones — chips come from `BadgeComponents`, metric strips from
   `metric_strip`/`metric_card`, and the Observatory explicitly composes them.
-- **Do** paint status stripes from data attributes (`data-routing-tone`,
-  `data-status`) in `app.css` — domain read models never emit CSS class
-  names, and a stripe always reinforces visible status text.
+- **Do** derive semantic status text and icons from the read-model state; tables follow the request-log contract without colored side bands. Domain read models never emit CSS class names; existing card routing accents remain separate from the table treatment.
 - **Do** match the data shape: a table for many homogeneous records, grouped
   cards for a small fixed set of known systems, an inspector or drawer for the
   detail behind one of them.

@@ -621,9 +621,79 @@ defmodule CodexPooler.Admin.StatsTest do
            ) == []
   end
 
-  test "stats labels cover both exact inclusive bounds without changing PoolUsage labels" do
+  @tag :stats_five_minutes
+  test "one-hour stats aligns requests tokens cost and models on inclusive UTC five-minute slots" do
+    scope = owner_scope()
+    pool = pool_fixture()
+    %{api_key: api_key} = active_api_key_fixture(pool)
+    %{identity: identity, assignment: assignment} = upstream_assignment_fixture(pool)
+    model = model_fixture(pool, %{exposed_model_id: "sample-five-minute-model"})
+    started_at = ~U[2026-01-10 23:12:30.123456Z]
+    as_of = ~U[2026-01-11 00:12:30.123456Z]
+
+    for {timestamp, tokens, usage_status} <- [
+          {DateTime.add(started_at, -1, :microsecond), 1_000, "usage_known"},
+          {started_at, 10, "usage_known"},
+          {~U[2026-01-10 23:14:59.999999Z], 20, "usage_known"},
+          {~U[2026-01-10 23:15:00.000000Z], 30, "usage_known"},
+          {~U[2026-01-10 23:15:00.000001Z], 40, "usage_known"},
+          {~U[2026-01-10 23:25:00.000000Z], 9_000, "usage_unknown"},
+          {as_of, 50, "usage_known"},
+          {DateTime.add(as_of, 1, :microsecond), 2_000, "usage_known"}
+        ] do
+      request = insert_timed_usage!(pool, api_key, assignment, identity, timestamp, tokens, %{usage_status: usage_status})
+
+      outcome =
+        case tokens do
+          10 -> %{status: "succeeded"}
+          20 -> %{status: "failed", last_error_code: "client_disconnected"}
+          30 -> %{status: "failed", last_error_code: "upstream_error"}
+          40 -> %{status: "in_progress"}
+          50 -> %{status: "succeeded"}
+          _other -> %{status: "accepted"}
+        end
+
+      request |> Ecto.Changeset.change(Map.put(outcome, :model_id, model.id)) |> Repo.update!()
+    end
+
+    other_pool = pool_fixture()
+    %{api_key: other_key} = active_api_key_fixture(other_pool)
+    %{identity: other_identity, assignment: other_assignment} = upstream_assignment_fixture(other_pool)
+    other_model = model_fixture(other_pool)
+    insert_model_request_and_settlement!(other_pool, other_key, other_assignment, other_identity, other_model, as_of, total_tokens: 50_000)
+    insert_hourly_model_usage_rollup!(pool, model, ~U[2026-01-10 23:00:00.000000Z], total_tokens: 99_999)
+    labels = Enum.map(~w(23:10 23:15 23:20 23:25 23:30 23:35 23:40 23:45 23:50 23:55), &("2026-01-10T" <> &1 <> ":00Z")) ++ Enum.map(~w(00:00 00:05 00:10), &("2026-01-11T" <> &1 <> ":00Z"))
+    expected_requests = [2, 2, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 1]
+    expected_tokens = [30, 70, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 50]
+
+    for zone <- ["UTC", "Asia/Kathmandu"] do
+      Repo.query!("SELECT set_config('TimeZone', $1, true)", [zone])
+      assert Repo.query!("SHOW TimeZone").rows == [[zone]]
+      assert {:ok, dashboard} = Stats.build_dashboard(scope, %{pool_id: pool.id, window: "1h", as_of: as_of})
+      assert Enum.map(dashboard.charts.requests, & &1.bucket) == labels
+      assert Enum.map(dashboard.charts.tokens, & &1.bucket) == labels
+      assert Enum.map(dashboard.charts.settled_cost, & &1.bucket) == labels
+      assert Enum.map(dashboard.charts.model_usage, & &1.bucket) == labels
+      assert Enum.map(dashboard.charts.requests, & &1.requests) == expected_requests
+      assert Enum.map(dashboard.charts.tokens, & &1.total_tokens) == expected_tokens
+      assert Enum.map(dashboard.charts.settled_cost, & &1.settled_cost_micros) == expected_tokens
+      assert Enum.map(dashboard.charts.model_usage, & &1.total_tokens) == expected_tokens
+      assert hd(dashboard.charts.requests).succeeded == 1
+      assert hd(dashboard.charts.requests).client_cancelled == 1
+      assert Enum.at(dashboard.charts.requests, 1).failed == 1
+      assert Enum.at(dashboard.charts.requests, 1).in_progress == 1
+      assert dashboard.kpis.requests.value == 6
+      assert dashboard.kpis.tokens.total_tokens == 150
+      assert dashboard.kpis.settled_cost.micros == 150
+      assert dashboard.sources.model_usage_source == :raw_settlement_buckets
+      assert dashboard.sources.model_usage_rollup_source == nil
+      assert dashboard.sources.model_usage_edge_source == nil
+    end
+  end
+
+  test "stats labels cover both exact inclusive bounds while fixed labels retain their counts" do
     for {window, seconds, stats_count, pool_usage_count} <- [
-          {:one_hour, 60 * 60, 2, 1},
+          {:one_hour, 60 * 60, 13, 1},
           {:five_hours, 5 * 60 * 60, 6, 5},
           {:twenty_four_hours, 24 * 60 * 60, 25, 24},
           {:seven_days, 7 * 24 * 60 * 60, 8, 7}
@@ -644,7 +714,7 @@ defmodule CodexPooler.Admin.StatsTest do
       ended_at: ~U[2026-08-14 08:00:00.000000Z]
     }
 
-    assert length(Buckets.stats_labels(aligned)) == 2
+    assert length(Buckets.stats_labels(aligned)) == 13
   end
 
   test "dashboard consumes bounded request buckets and database-limited recent failures" do
@@ -997,8 +1067,8 @@ defmodule CodexPooler.Admin.StatsTest do
 
     m55 =
       model_fixture(pool, %{
-        exposed_model_id: "gpt-6-sol",
-        display_name: "Display name must not label gpt-6-sol"
+        exposed_model_id: "gpt-6.1-sol",
+        display_name: "Display name must not label gpt-6.1-sol"
       })
 
     m54 =
@@ -1144,19 +1214,19 @@ defmodule CodexPooler.Admin.StatsTest do
 
     assert model_usage_series_order(model_usage) == [
              "gpt-5.3",
-             "gpt-6-sol",
+             "gpt-6.1-sol",
              "gpt-6-luna",
              "gpt-5.0",
              "gpt-5.1",
              "Other"
            ]
 
-    assert model_usage_total(model_usage, "gpt-6-sol") == 9
+    assert model_usage_total(model_usage, "gpt-6.1-sol") == 9
     assert model_usage_total(model_usage, "Other") == 1
     assert model_usage_bucket_labels(model_usage) == hourly_bucket_labels(as_of, 6)
     assert length(model_usage) <= 6 * 6
 
-    assert_model_usage_point!(model_usage, "gpt-6-sol", hourly_bucket(current_bucket), %{
+    assert_model_usage_point!(model_usage, "gpt-6.1-sol", hourly_bucket(current_bucket), %{
       request_count: 1,
       input_tokens: 9,
       cached_input_tokens: 0,
@@ -1249,7 +1319,7 @@ defmodule CodexPooler.Admin.StatsTest do
 
     model =
       model_fixture(pool, %{
-        exposed_model_id: "gpt-5.5-daily",
+        exposed_model_id: "gpt-6.1-sol-daily",
         display_name: "Daily display name must not label"
       })
 
@@ -1306,11 +1376,11 @@ defmodule CodexPooler.Admin.StatsTest do
 
     model_usage = Map.fetch!(dashboard.charts, :model_usage)
 
-    assert model_usage_series_order(model_usage) == ["gpt-5.5-daily"]
+    assert model_usage_series_order(model_usage) == ["gpt-6.1-sol-daily"]
     assert model_usage_bucket_labels(model_usage) == daily_bucket_labels(as_of, 8)
     assert length(model_usage) <= 8
 
-    assert_model_usage_point!(model_usage, "gpt-5.5-daily", Date.to_iso8601(in_range_date), %{
+    assert_model_usage_point!(model_usage, "gpt-6.1-sol-daily", Date.to_iso8601(in_range_date), %{
       request_count: 3,
       input_tokens: 200,
       cached_input_tokens: 20,
@@ -1323,7 +1393,7 @@ defmodule CodexPooler.Admin.StatsTest do
 
     assert_model_usage_point!(
       model_usage,
-      "gpt-5.5-daily",
+      "gpt-6.1-sol-daily",
       Date.to_iso8601(first_visible_date),
       %{
         request_count: 2,
@@ -1406,12 +1476,11 @@ defmodule CodexPooler.Admin.StatsTest do
     assert dashboard.quota.summary.state == :unknown
     assert Enum.map(dashboard.empty_states, & &1.code) == [:no_requests, :no_usage]
 
-    assert [
-             %{requests: 0, succeeded: 0, failed: 0, in_progress: 0},
-             %{requests: 0, succeeded: 0, failed: 0, in_progress: 0}
-           ] = dashboard.charts.requests
-
-    assert [%{total_tokens: 0}, %{total_tokens: 0}] = dashboard.charts.tokens
+    labels = Enum.map(~w(11:00 11:05 11:10 11:15 11:20 11:25 11:30 11:35 11:40 11:45 11:50 11:55 12:00), &("2026-01-10T" <> &1 <> ":00Z"))
+    assert Enum.map(dashboard.charts.requests, & &1.bucket) == labels
+    assert Enum.all?(dashboard.charts.requests, &(&1.requests == 0 and &1.succeeded == 0 and &1.failed == 0 and &1.client_cancelled == 0 and &1.in_progress == 0))
+    assert Enum.map(dashboard.charts.tokens, & &1.bucket) == labels
+    assert Enum.all?(dashboard.charts.tokens, &(&1.total_tokens == 0))
     assert Map.fetch!(dashboard.charts, :model_usage) == []
   end
 
@@ -1507,6 +1576,185 @@ defmodule CodexPooler.Admin.StatsTest do
     assert dashboard.sources.usage_source == :raw_ledger_fallback
   end
 
+  @tag :pool_five_minutes
+  test "pool one-hour traffic zero-fills UTC five-minute slots without losing inclusive edges" do
+    pool = pool_fixture()
+    %{api_key: api_key} = active_api_key_fixture(pool)
+    %{identity: identity, assignment: assignment} = upstream_assignment_fixture(pool)
+    as_of = ~U[2026-01-10 16:12:30.123456Z]
+    started_at = ~U[2026-01-10 15:12:30.123456Z]
+
+    for {timestamp, tokens} <- [
+          {DateTime.add(started_at, -1, :microsecond), 1_000},
+          {started_at, 10},
+          {~U[2026-01-10 15:14:59.999999Z], 20},
+          {~U[2026-01-10 15:15:00.000000Z], 30},
+          {~U[2026-01-10 15:15:00.000001Z], 40},
+          {~U[2026-01-10 15:20:00.000000Z], 50},
+          {as_of, 60},
+          {DateTime.add(as_of, 1, :microsecond), 2_000}
+        ] do
+      insert_timed_usage!(pool, api_key, assignment, identity, timestamp, tokens)
+    end
+
+    insert_timed_usage!(pool, api_key, assignment, identity, ~U[2026-01-10 15:25:00.000000Z], 9_000, %{usage_status: "usage_unknown"})
+    other_pool = pool_fixture()
+    %{api_key: other_key} = active_api_key_fixture(other_pool)
+    %{identity: other_identity, assignment: other_assignment} = upstream_assignment_fixture(other_pool)
+    insert_timed_usage!(other_pool, other_key, other_assignment, other_identity, as_of, 5_000)
+
+    labels = Enum.map(~w(15:10 15:15 15:20 15:25 15:30 15:35 15:40 15:45 15:50 15:55 16:00 16:05 16:10), &("2026-01-10T" <> &1 <> ":00Z"))
+    requests = [2, 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 1]
+    tokens = [30, 70, 50, 0, 0, 0, 0, 0, 0, 0, 0, 0, 60]
+
+    for zone <- ["UTC", "Asia/Kathmandu"] do
+      Repo.query!("SELECT set_config('TimeZone', $1, true)", [zone])
+      assert Repo.query!("SHOW TimeZone").rows == [[zone]]
+      metrics = Stats.pool_usage_metrics_by_pool_ids([pool.id], as_of: as_of, traffic_window: "1h")[pool.id]
+
+      assert metrics.request_count == 7
+      assert metrics.total_tokens == 210
+      assert metrics.request_histogram == Enum.zip_with(labels, requests, &%{bucket: &1, requests: &2})
+      assert metrics.token_histogram == Enum.zip_with(labels, tokens, &%{bucket: &1, total_tokens: &2})
+      assert Enum.sum_by(metrics.request_histogram, & &1.requests) == metrics.request_count
+      assert Enum.sum_by(metrics.token_histogram, & &1.total_tokens) == metrics.total_tokens
+    end
+  end
+
+  @tag :pool_five_minutes
+  test "pool one-hour histogram uses its custom start independently of summary bounds" do
+    pool = pool_fixture()
+    %{api_key: api_key} = active_api_key_fixture(pool)
+    %{identity: identity, assignment: assignment} = upstream_assignment_fixture(pool)
+    as_of = ~U[2026-01-10 16:12:30.000000Z]
+    histogram_started_at = ~U[2026-01-10 15:47:31.000000Z]
+
+    for {timestamp, tokens} <- [{~U[2026-01-10 15:20:00.000000Z], 10}, {DateTime.add(histogram_started_at, -1, :microsecond), 20}, {histogram_started_at, 30}, {as_of, 40}, {DateTime.add(as_of, 1, :microsecond), 5_000}] do
+      insert_timed_usage!(pool, api_key, assignment, identity, timestamp, tokens)
+    end
+
+    result = Stats.pool_usage_by_pool_ids([pool.id], as_of: as_of, traffic_window: "1h", histogram_started_at: histogram_started_at, histogram_pool_ids: [pool.id])
+    summary = result.summary_by_pool_id[pool.id]
+    histogram = result.histogram_by_pool_id[pool.id]
+    labels = Enum.map(~w(15:45 15:50 15:55 16:00 16:05 16:10), &("2026-01-10T" <> &1 <> ":00Z"))
+
+    assert summary.request_count == 4
+    assert summary.total_tokens == 100
+    assert histogram.request_histogram == Enum.zip_with(labels, [1, 0, 0, 0, 0, 1], &%{bucket: &1, requests: &2})
+    assert histogram.token_histogram == Enum.zip_with(labels, [30, 0, 0, 0, 0, 40], &%{bucket: &1, total_tokens: &2})
+  end
+
+  @tag :pool_partial_hour
+  test "pool rolling hour includes persisted requests and settlements from its first partial hour" do
+    pool = pool_fixture()
+    %{api_key: api_key} = active_api_key_fixture(pool)
+    %{identity: identity, assignment: assignment} = upstream_assignment_fixture(pool)
+    as_of = ~U[2026-01-10 16:10:00.000000Z]
+
+    insert_timed_usage!(pool, api_key, assignment, identity, ~U[2026-01-10 15:20:00.000000Z], 30)
+    insert_timed_usage!(pool, api_key, assignment, identity, ~U[2026-01-10 16:05:00.000000Z], 70)
+
+    metrics = Stats.pool_usage_metrics_by_pool_ids([pool.id], as_of: as_of, traffic_window: "1h")[pool.id]
+
+    assert metrics.request_count == 2
+    assert metrics.total_tokens == 100
+    assert Enum.sum_by(metrics.request_histogram, & &1.requests) == metrics.request_count
+    assert Enum.sum_by(metrics.token_histogram, & &1.total_tokens) == metrics.total_tokens
+  end
+
+  for {window, hours} <- [{"1h", 1}, {"5h", 5}, {"24h", 24}] do
+    @tag :pool_partial_hour
+    test "pool #{window} histograms preserve inclusive rolling boundaries and partial buckets" do
+      pool = pool_fixture()
+      %{api_key: api_key} = active_api_key_fixture(pool)
+      %{identity: identity, assignment: assignment} = upstream_assignment_fixture(pool)
+      as_of = ~U[2026-01-10 16:10:00.000000Z]
+      started_at = DateTime.add(as_of, -unquote(hours), :hour)
+
+      for {timestamp, tokens} <- [
+            {DateTime.add(started_at, -1, :microsecond), 1_000},
+            {started_at, 10},
+            {DateTime.add(started_at, 10, :minute), 20},
+            {DateTime.add(as_of, -5, :minute), 30},
+            {as_of, 40},
+            {DateTime.add(as_of, 1, :microsecond), 2_000}
+          ] do
+        insert_timed_usage!(pool, api_key, assignment, identity, timestamp, tokens)
+      end
+
+      metrics = Stats.pool_usage_metrics_by_pool_ids([pool.id], as_of: as_of, traffic_window: unquote(window))[pool.id]
+
+      assert metrics.request_count == 4
+      assert metrics.total_tokens == 100
+
+      if unquote(window) == "1h" do
+        assert length(metrics.request_histogram) == 13
+        assert hd(metrics.request_histogram).requests == 1
+        assert List.last(metrics.request_histogram).requests == 1
+        assert hd(metrics.token_histogram).total_tokens == 10
+        assert List.last(metrics.token_histogram).total_tokens == 40
+      else
+        assert length(metrics.request_histogram) == unquote(hours) + 1
+        assert hd(metrics.request_histogram).requests == 2
+        assert List.last(metrics.request_histogram).requests == 2
+        assert hd(metrics.token_histogram).total_tokens == 30
+        assert List.last(metrics.token_histogram).total_tokens == 70
+      end
+
+      assert Enum.sum_by(metrics.request_histogram, & &1.requests) == metrics.request_count
+      assert Enum.sum_by(metrics.token_histogram, & &1.total_tokens) == metrics.total_tokens
+    end
+  end
+
+  @tag :pool_five_minutes
+  @tag :pool_partial_hour
+  test "pool five-minute histogram includes exact aligned start and end buckets" do
+    pool = pool_fixture()
+    %{api_key: api_key} = active_api_key_fixture(pool)
+    %{identity: identity, assignment: assignment} = upstream_assignment_fixture(pool)
+    started_at = ~U[2026-01-10 15:00:00.000000Z]
+    as_of = ~U[2026-01-10 16:00:00.000000Z]
+
+    for {timestamp, tokens} <- [{DateTime.add(started_at, -1, :microsecond), 1_000}, {started_at, 30}, {as_of, 70}, {DateTime.add(as_of, 1, :microsecond), 2_000}] do
+      insert_timed_usage!(pool, api_key, assignment, identity, timestamp, tokens)
+    end
+
+    metrics = Stats.pool_usage_metrics_by_pool_ids([pool.id], as_of: as_of, traffic_window: "1h")[pool.id]
+    assert metrics.request_count == 2
+    assert metrics.total_tokens == 100
+    labels = Enum.map(~w(15:00 15:05 15:10 15:15 15:20 15:25 15:30 15:35 15:40 15:45 15:50 15:55 16:00), &("2026-01-10T" <> &1 <> ":00Z"))
+    assert metrics.request_histogram == Enum.zip_with(labels, [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1], &%{bucket: &1, requests: &2})
+    assert metrics.token_histogram == Enum.zip_with(labels, [30, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 70], &%{bucket: &1, total_tokens: &2})
+  end
+
+  @tag :pool_partial_hour
+  test "pool histogram labels honor a custom start independently of summary bounds" do
+    pool = pool_fixture()
+    %{api_key: api_key} = active_api_key_fixture(pool)
+    %{identity: identity, assignment: assignment} = upstream_assignment_fixture(pool)
+    as_of = ~U[2026-01-10 16:10:00.000000Z]
+    histogram_started_at = ~U[2026-01-10 15:30:00.000000Z]
+
+    for {timestamp, tokens} <- [
+          {~U[2026-01-10 12:00:00.000000Z], 100},
+          {DateTime.add(histogram_started_at, -1, :microsecond), 200},
+          {histogram_started_at, 30},
+          {as_of, 70},
+          {DateTime.add(as_of, 1, :microsecond), 400}
+        ] do
+      insert_timed_usage!(pool, api_key, assignment, identity, timestamp, tokens)
+    end
+
+    result = Stats.pool_usage_by_pool_ids([pool.id], as_of: as_of, traffic_window: "5h", histogram_started_at: histogram_started_at, histogram_pool_ids: [pool.id])
+    summary = result.summary_by_pool_id[pool.id]
+    histogram = result.histogram_by_pool_id[pool.id]
+
+    assert summary.request_count == 4
+    assert summary.total_tokens == 400
+    assert histogram.request_histogram == [%{bucket: "2026-01-10T15:00:00Z", requests: 1}, %{bucket: "2026-01-10T16:00:00Z", requests: 1}]
+    assert histogram.token_histogram == [%{bucket: "2026-01-10T15:00:00Z", total_tokens: 30}, %{bucket: "2026-01-10T16:00:00Z", total_tokens: 70}]
+  end
+
   test "pool_usage_metrics_by_pool_ids/2 returns per-pool request and usage aggregates" do
     pool = pool_fixture(%{slug: "stats-pool-usage", name: "Stats Pool Usage"})
     other_pool = pool_fixture(%{slug: "stats-pool-usage-other", name: "Stats Pool Usage Other"})
@@ -1568,10 +1816,10 @@ defmodule CodexPooler.Admin.StatsTest do
     assert metrics[pool.id].token_usage.cached_input_tokens == 20
     refute Map.has_key?(metrics[pool.id], :token_usage_weekly)
     assert metrics[pool.id].settled_cost_micros == 700_000
-    assert length(metrics[pool.id].token_histogram) == 24
+    assert length(metrics[pool.id].token_histogram) == 25
     assert Enum.any?(metrics[pool.id].token_histogram, &(&1.total_tokens == 100))
     assert Enum.sum(Enum.map(metrics[pool.id].token_histogram, & &1.total_tokens)) == 100
-    assert length(metrics[pool.id].request_histogram) == 24
+    assert length(metrics[pool.id].request_histogram) == 25
     assert Enum.any?(metrics[pool.id].request_histogram, &(&1.requests == 1))
     assert Enum.sum(Enum.map(metrics[pool.id].request_histogram, & &1.requests)) == 1
 
@@ -2038,7 +2286,7 @@ defmodule CodexPooler.Admin.StatsTest do
            end)
   end
 
-  test "pool usage buckets preserve fixed labels across every supported window" do
+  test "pool usage buckets cover rolling hourly and seven-day calendar windows" do
     pool = pool_fixture(%{slug: "stats-all-bucket-windows", name: "Stats All Bucket Windows"})
     %{api_key: api_key} = active_api_key_fixture(pool)
     %{identity: identity, assignment: assignment} = upstream_assignment_fixture(pool)
@@ -2053,7 +2301,7 @@ defmodule CodexPooler.Admin.StatsTest do
       10
     )
 
-    for {window, bucket_count} <- [{"1h", 1}, {"5h", 5}, {"24h", 24}, {"7d", 7}] do
+    for {window, bucket_count} <- [{"1h", 13}, {"5h", 6}, {"24h", 25}, {"7d", 7}] do
       metrics =
         Stats.pool_usage_metrics_by_pool_ids([pool.id],
           as_of: as_of,

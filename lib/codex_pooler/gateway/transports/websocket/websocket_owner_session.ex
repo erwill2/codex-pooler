@@ -13,6 +13,7 @@ defmodule CodexPooler.Gateway.Transports.Websocket.WebsocketOwnerSession do
   alias CodexPooler.Gateway.Persistence.SessionContinuity
   alias CodexPooler.Gateway.Runtime.Finalization.ExpiredOwnerGenerationCleanup
   alias CodexPooler.Gateway.Runtime.Finalization.Interruption
+  alias CodexPooler.Gateway.Runtime.Finalization.RetainedUsage
   alias CodexPooler.Gateway.Runtime.Finalization.SettlementRetry
   alias CodexPooler.Gateway.Runtime.NativeResponseSteering
   alias CodexPooler.Gateway.Transports.ProviderCreditsAdmission
@@ -51,6 +52,7 @@ defmodule CodexPooler.Gateway.Transports.Websocket.WebsocketOwnerSession do
   alias CodexPooler.Platform.InstancePresence
   alias CodexPooler.Platform.TransientDatabaseError
   alias CodexPooler.Repo
+  alias CodexPoolerWeb.Telemetry, as: WebTelemetry
 
   defmodule ForwardedSendWitnessState do
     @moduledoc false
@@ -79,6 +81,7 @@ defmodule CodexPooler.Gateway.Transports.Websocket.WebsocketOwnerSession do
   # The one-shot collection result belongs to this existing owner lifecycle.
   # credo:disable-for-next-line Credo.Check.Warning.StructFieldAmount
   defstruct [
+    :receipt_registry,
     :first_compact_result,
     :ordinary_success_result,
     :codex_session_id,
@@ -96,6 +99,9 @@ defmodule CodexPooler.Gateway.Transports.Websocket.WebsocketOwnerSession do
     :callbacks,
     :active_turn,
     :termination_cleanup_witness,
+    :compact_delivery,
+    :compact_delivery_read,
+    :compact_activity_deadline,
     :terminal_winner_detach,
     :pending_handoff,
     :suspended_replay,
@@ -130,7 +136,11 @@ defmodule CodexPooler.Gateway.Transports.Websocket.WebsocketOwnerSession do
     pending_admissions: %{},
     pending_admission_monitors: %{},
     abandoned_submissions: [],
-    exit_interrupted?: false
+    exit_interrupted?: false,
+    drain_observers: %{},
+    drain_requested?: false,
+    drain_result: nil,
+    drain_shutdown_failed?: false
   ]
 
   @type downstream :: %{
@@ -162,7 +172,8 @@ defmodule CodexPooler.Gateway.Transports.Websocket.WebsocketOwnerSession do
           required(:owner_instance_id) => binary(),
           required(:upstream_alive?) => boolean(),
           required(:draining?) => boolean(),
-          required(:active_turn?) => boolean()
+          required(:active_turn?) => boolean(),
+          optional(:compact_delivery_status) => nil | :pending | :delivered | :terminal_error | :aborted | :skipped
         }
 
   # An owner is registered before its `init/1` runs and marks itself ready
@@ -289,6 +300,27 @@ defmodule CodexPooler.Gateway.Transports.Websocket.WebsocketOwnerSession do
 
   @spec owner_status(GenServer.server()) :: {:ok, owner_status()}
   def owner_status(owner), do: GenServer.call(owner, :owner_status, owner_call_timeout())
+
+  @doc false
+  @spec local_drain_status(pid(), %{required(:at) => integer(), required(:now_ms) => (-> integer()), optional(:observer_ref) => reference()}, pos_integer()) :: {:ok, owner_status()}
+  def local_drain_status(owner, deadline, timeout \\ owner_call_timeout())
+
+  def local_drain_status(owner, %{at: at, now_ms: clock} = deadline, timeout) when is_pid(owner) and node(owner) == node() and is_integer(at) and is_function(clock, 0) and is_integer(timeout) and timeout > 0 do
+    GenServer.call(owner, {:local_drain_status, deadline}, timeout)
+  end
+
+  @spec capture_downstream_idle_timeout(GenServer.server(), map(), String.t()) :: term()
+  def capture_downstream_idle_timeout(owner, downstream, client_activity) when is_pid(owner) do
+    deadline = System.monotonic_time(:millisecond) + 100
+    # A rolling deployment can still have an older owner. Never send its
+    # GenServer an unknown call merely to add optional diagnostic evidence.
+    if node(owner) == node() or :erpc.call(node(owner), :erlang, :function_exported, [__MODULE__, :capture_downstream_idle_timeout, 3], 100),
+      do: GenServer.call(owner, {:capture_downstream_idle_timeout, downstream, client_activity}, max(deadline - System.monotonic_time(:millisecond), 0)),
+      else: {:error, :unsupported_owner}
+  catch
+    :exit, _reason -> {:error, :attribution_unavailable}
+    :error, {:erpc, _reason} -> {:error, :attribution_unavailable}
+  end
 
   @spec recover_expired_generation(map()) :: {:ok, term()} | {:error, term()}
   def recover_expired_generation(candidate) do
@@ -1435,6 +1467,7 @@ defmodule CodexPooler.Gateway.Transports.Websocket.WebsocketOwnerSession do
 
       {:ok,
        %__MODULE__{
+         receipt_registry: Keyword.get(opts, :receipt_registry, ActivityRegistry),
          codex_session_id: codex_session_id,
          turn_claim_session: turn_claim_session(codex_session_id, opts),
          owner_lease_token: owner_lease_token,
@@ -1653,7 +1686,16 @@ defmodule CodexPooler.Gateway.Transports.Websocket.WebsocketOwnerSession do
     end
   end
 
+  def handle_call({:local_drain_status, %{at: at, now_ms: clock} = deadline}, from, state) when is_integer(at) and is_function(clock, 0) do
+    state = register_drain_observer(state, from, Map.get(deadline, :observer_ref))
+    deadline = Map.delete(deadline, :observer_ref)
+    deadline = if state.compact_activity_deadline && state.compact_activity_deadline.at <= at, do: state.compact_activity_deadline, else: deadline
+    handle_call(:owner_status, from, %{state | compact_activity_deadline: deadline})
+  end
+
   def handle_call(:owner_status, _from, state) do
+    state = refresh_compact_delivery(state)
+
     {:reply,
      {:ok,
       %{
@@ -1662,10 +1704,11 @@ defmodule CodexPooler.Gateway.Transports.Websocket.WebsocketOwnerSession do
         owner_instance_id: state.owner_instance_id,
         upstream_alive?: Process.alive?(state.upstream_pid),
         draining?: state.draining?,
+        compact_delivery_status: if(state.compact_delivery, do: state.compact_delivery.status, else: nil),
         active_turn?:
           DownstreamState.active_turn?(state) or
             not is_nil(state.compaction_retry_submit_hold) or
-            (state.draining? and Persistence.pending_finalization?(state))
+            (state.draining? and pending_owner_finalization?(state))
       }}, state}
   end
 
@@ -1810,9 +1853,9 @@ defmodule CodexPooler.Gateway.Transports.Websocket.WebsocketOwnerSession do
 
   def handle_call({:admission_control_v1, control}, _from, %{draining?: true} = state) do
     if WebsocketOwnerAdmissionControlV1.validate(control) == :ok do
-      {:reply, {:error, :owner_drained}, clear_native_compaction_admission(state, :owner_drained)}
+      {:reply, {:error, :owner_drained}, drain_native_compaction_admission(state, :owner_drained)}
     else
-      {:reply, {:error, :owner_unavailable}, clear_native_compaction_admission(state, :invalid_input)}
+      {:reply, {:error, :owner_unavailable}, drain_native_compaction_admission(state, :invalid_input)}
     end
   end
 
@@ -1960,6 +2003,21 @@ defmodule CodexPooler.Gateway.Transports.Websocket.WebsocketOwnerSession do
     end
   end
 
+  def handle_call({:capture_downstream_idle_timeout, downstream, _client_activity}, {caller, _tag}, state) do
+    result =
+      with %{pid: ^caller} <- downstream,
+           :active <- DownstreamState.downstream_status(state.downstream, downstream),
+           false <- terminal_forwarded_to?(state, downstream),
+           %{cleanup_witness: %OwnerCleanup{} = witness, downstream: active_downstream} <- state.active_turn,
+           :active <- DownstreamState.downstream_status(active_downstream, downstream) do
+        {{:ok, :ok}, witness}
+      else
+        _stale -> {:ok, :stale}
+      end
+
+    {:reply, result, state}
+  end
+
   def handle_call({:detach_previsible_downstream, pid, epoch, correlation_id}, _from, state) do
     requested_downstream = %{pid: pid, epoch: epoch, correlation_id: correlation_id}
 
@@ -2104,14 +2162,22 @@ defmodule CodexPooler.Gateway.Transports.Websocket.WebsocketOwnerSession do
 
   def handle_call({:begin_steering_successor, lane, socket, identity, turn_id}, _from, %{native_response_steering: lane, downstream: %{pid: socket} = downstream, active_turn: nil, draining?: false} = state) do
     cleanup = OwnerCleanup.capture(state, identity, downstream, identity.replay_generation)
-    # Provider-created generations have no client replay payload or replay
-    # entitlement. The tagged descriptor keeps identity/lease cleanup but is
-    # deliberately excluded from inherited-turn and replay controls.
-    descriptor = Map.merge(identity, %{kind: :native_response_steering, codex_turn_id: turn_id, downstream_status: :attached, visible_output?: false})
-    descriptor = Map.merge(descriptor, %{semantic_turn_key: nil, semantic_turn_digest: nil, replay_claim_digest: nil, authorization_snapshot: nil, model_id: nil, endpoint: "/backend-api/codex/responses"})
-    active = %{ref: make_ref(), writer_capability: make_ref(), task_pid: lane, task_ref: nil, native_steering_monitor: Process.monitor(lane), submitter_monitor: nil, reply_to: nil, downstream: downstream, terminal_forwarded?: false, pending_result: nil, terminal_delivery_timeout: nil, terminal_delivery_timer_ref: nil, output_commit_probe: nil, collect?: false, submission_observed?: false, descriptor: descriptor, cleanup_witness: cleanup, visible_output?: false, upstream_pid: state.upstream_pid, admission_phase: nil, admission_request_id: identity.request_id, admission_attempt_id: identity.attempt_id, first_compact_request_identity: nil, ordinary_request_identity: nil, task_settled?: false, submitter_exited?: false, reply_sent?: false, native_response_steering: lane}
-    state.callbacks.downstream_sender.(socket, {:native_response_steering_open, lane, identity})
-    {:reply, :ok, %{state | active_turn: active}}
+
+    case begin_owner_receipt_producer(state, cleanup) do
+      {:ok, producer} ->
+        # Provider-created generations have no client replay payload or replay
+        # entitlement. The tagged descriptor keeps identity/lease cleanup but is
+        # deliberately excluded from inherited-turn and replay controls.
+        descriptor = Map.merge(identity, %{kind: :native_response_steering, codex_turn_id: turn_id, downstream_status: :attached, visible_output?: false})
+        descriptor = Map.merge(descriptor, %{semantic_turn_key: nil, semantic_turn_digest: nil, replay_claim_digest: nil, authorization_snapshot: nil, model_id: nil, endpoint: "/backend-api/codex/responses"})
+        active = %{ref: make_ref(), writer_capability: make_ref(), task_pid: lane, task_ref: nil, native_steering_monitor: Process.monitor(lane), submitter_monitor: nil, reply_to: nil, downstream: downstream, terminal_forwarded?: false, pending_result: nil, terminal_delivery_timeout: nil, terminal_delivery_timer_ref: nil, output_commit_probe: nil, collect?: false, submission_observed?: false, descriptor: descriptor, cleanup_witness: cleanup, visible_output?: false, upstream_pid: state.upstream_pid, admission_phase: nil, admission_request_id: identity.request_id, admission_attempt_id: identity.attempt_id, first_compact_request_identity: nil, ordinary_request_identity: nil, task_settled?: false, submitter_exited?: false, reply_sent?: false, native_response_steering: lane}
+        active = Map.merge(active, %{receipt_producer: producer, receipt_registry: state.receipt_registry, receipt_settlement: nil})
+        state.callbacks.downstream_sender.(socket, {:native_response_steering_open, lane, identity})
+        {:reply, :ok, %{state | active_turn: active}}
+
+      {:error, reason} ->
+        {:reply, {:error, reason}, state}
+    end
   end
 
   def handle_call({:begin_steering_successor, _lane, _socket, _identity, _turn}, _from, state), do: {:reply, {:error, :owner_busy}, state}
@@ -2131,7 +2197,8 @@ defmodule CodexPooler.Gateway.Transports.Websocket.WebsocketOwnerSession do
   def handle_call({:complete_steering_successor, lane, identity, result}, _from, %{active_turn: %{native_response_steering: lane, descriptor: descriptor}} = state) do
     if Map.take(descriptor, [:request_id, :attempt_id, :replay_generation]) == identity do
       if downstream = state.active_turn.downstream, do: state.callbacks.downstream_sender.(downstream.pid, {:native_response_steering_done, lane, identity, result})
-      state = %{state | termination_cleanup_witness: state.active_turn.cleanup_witness, forwarded_terminal_request_id: identity.request_id}
+      state = %{state | termination_cleanup_witness: state.active_turn.cleanup_witness}
+      state = %{state | forwarded_terminal_request_id: forwarded_terminal_request_id(state)}
       {:reply, :ok, state |> clear_active_turn() |> apply_native_steering_owner_success(result)}
     else
       {:reply, :ok, state}
@@ -2198,16 +2265,10 @@ defmodule CodexPooler.Gateway.Transports.Websocket.WebsocketOwnerSession do
     with {:ok, active_turn_downstream} <- active_turn_downstream(state.downstream, downstream),
          {:ok, upstream_payload, state, admission_phase} <-
            prepare_owner_admission_submission(state, active_turn_downstream, upstream_payload) do
-      ref = make_ref()
-      writer_capability = make_ref()
-      {submitter_pid, _tag} = from
-
       # The submission as it arrived: the admission it carries, validated just
       # above, still names its turn (`admission_turn_descriptor/1`).
       {descriptor, state} =
         take_next_turn_descriptor(state, active_turn_downstream, submitted_payload)
-
-      task = start_upstream_task(state, ref, upstream_payload, descriptor, writer_capability)
 
       cleanup_witness =
         OwnerCleanup.capture(
@@ -2217,62 +2278,94 @@ defmodule CodexPooler.Gateway.Transports.Websocket.WebsocketOwnerSession do
           cleanup_replay_generation(upstream_payload, descriptor)
         )
 
-      if cleanup_witness do
-        send(active_turn_downstream.pid, {
-          :websocket_owner_cleanup_witness,
-          active_turn_downstream.correlation_id,
-          active_turn_downstream.epoch,
-          Map.get(active_turn_downstream, :owner_turn_id),
-          cleanup_witness
-        })
+      case begin_owner_receipt_producer(state, cleanup_witness) do
+        {:ok, receipt_producer} -> install_upstream_submission(state, from, active_turn_downstream, upstream_payload, descriptor, {cleanup_witness, receipt_producer}, admission_phase, submission_notification?)
+        {:error, reason} -> {:reply, {:error, reason}, state}
       end
-
-      active_turn = %{
-        ref: ref,
-        writer_capability: writer_capability,
-        task_pid: task.pid,
-        task_ref: task.ref,
-        submitter_monitor: Process.monitor(submitter_pid),
-        reply_to: from,
-        downstream: active_turn_downstream,
-        terminal_forwarded?: false,
-        pending_result: nil,
-        terminal_delivery_timeout: nil,
-        terminal_delivery_timer_ref: nil,
-        output_commit_probe: nil,
-        collect?: collect_request?(upstream_payload),
-        submission_observed?: submission_notification?,
-        descriptor: descriptor,
-        cleanup_witness: cleanup_witness,
-        visible_output?: false,
-        upstream_pid: state.upstream_pid,
-        admission_phase: admission_phase,
-        admission_request_id: admission_request_id(upstream_payload),
-        admission_attempt_id: admission_attempt_id(upstream_payload),
-        first_compact_request_identity: NativeCompactionAdmission.FirstCompactResult.request_identity(upstream_payload),
-        ordinary_request_identity: ordinary_request_identity(upstream_payload),
-        task_settled?: false,
-        submitter_exited?: false,
-        reply_sent?: false
-      }
-
-      if context = Map.get(state.pending_admissions, Map.get(downstream, :owner_turn_id)),
-        do: ActivityRegistry.handoff_direct_cleanup(context)
-
-      state = forget_pending_admission(state, Map.get(downstream, :owner_turn_id))
-
-      {:noreply,
-       %{
-         state
-         | active_turn: active_turn,
-           first_compact_result: nil,
-           ordinary_success_result: nil
-       }}
     else
       {:error, reason, next_state} -> {:reply, {:error, reason}, next_state}
       {:error, reason} -> {:reply, {:error, reason}, state}
     end
   end
+
+  defp install_upstream_submission(state, from, active_turn_downstream, upstream_payload, descriptor, {cleanup_witness, receipt_producer}, admission_phase, submission_notification?) do
+    ref = make_ref()
+    writer_capability = make_ref()
+    {submitter_pid, _tag} = from
+    upstream_payload = mark_http_bridge_request(upstream_payload, active_turn_downstream)
+    task = start_upstream_task(state, ref, upstream_payload, descriptor, writer_capability)
+
+    if cleanup_witness do
+      send(active_turn_downstream.pid, {
+        :websocket_owner_cleanup_witness,
+        active_turn_downstream.correlation_id,
+        active_turn_downstream.epoch,
+        Map.get(active_turn_downstream, :owner_turn_id),
+        cleanup_witness
+      })
+    end
+
+    active_turn = %{
+      ref: ref,
+      writer_capability: writer_capability,
+      compaction_pending_context: Map.get(state.pending_admissions, Map.get(active_turn_downstream, :owner_turn_id)),
+      compaction_pending_sequence: 0,
+      compaction_pending_probe: nil,
+      task_pid: task.pid,
+      task_ref: task.ref,
+      submitter_monitor: Process.monitor(submitter_pid),
+      reply_to: from,
+      downstream: active_turn_downstream,
+      terminal_forwarded?: false,
+      pending_result: nil,
+      terminal_delivery_timeout: nil,
+      terminal_delivery_timer_ref: nil,
+      output_commit_probe: nil,
+      collect?: collect_request?(upstream_payload),
+      submission_observed?: submission_notification?,
+      descriptor: descriptor,
+      cleanup_witness: cleanup_witness,
+      receipt_producer: receipt_producer,
+      receipt_registry: state.receipt_registry,
+      receipt_settlement: nil,
+      visible_output?: false,
+      upstream_pid: state.upstream_pid,
+      admission_phase: admission_phase,
+      admission_request_id: admission_request_id(upstream_payload),
+      admission_attempt_id: admission_attempt_id(upstream_payload),
+      first_compact_request_identity: NativeCompactionAdmission.FirstCompactResult.request_identity(upstream_payload),
+      ordinary_request_identity: ordinary_request_identity(upstream_payload),
+      task_settled?: false,
+      submitter_exited?: false,
+      reply_sent?: false
+    }
+
+    if context = Map.get(state.pending_admissions, Map.get(active_turn_downstream, :owner_turn_id)),
+      do: ActivityRegistry.handoff_direct_cleanup(context)
+
+    state = forget_pending_admission(state, Map.get(active_turn_downstream, :owner_turn_id))
+
+    {:noreply,
+     %{
+       state
+       | active_turn: active_turn,
+         first_compact_result: nil,
+         ordinary_success_result: nil
+     }}
+  end
+
+  # Public websocket turns use a validated per-call downstream. The HTTP
+  # bridge has a dedicated relay and uses the stable downstream directly.
+  # Derive the flag on the owner node from the existing submission contract.
+  defp mark_http_bridge_request(%UpstreamWebsocketSession.Request{} = request, downstream) do
+    bridge? =
+      exact_keys?(downstream, @stable_downstream_keys) and
+        request.message_mapper == (&StreamProtocol.normalize_public_openai_responses_json_message/1)
+
+    Map.put(request, :upstream_websocket_bridge?, bridge?)
+  end
+
+  defp mark_http_bridge_request(payload, _downstream), do: payload
 
   defp prepare_owner_admission_submission(
          state,
@@ -2590,10 +2683,16 @@ defmodule CodexPooler.Gateway.Transports.Websocket.WebsocketOwnerSession do
 
   def handle_cast({:abandon_attach, _pid, _correlation_id}, state), do: {:noreply, state}
 
+  def handle_cast({:cancel_drain_observation, observer, ref}, state) do
+    {:noreply, remove_drain_observer(state, observer, ref)}
+  end
+
   def handle_cast(:begin_drain, state), do: {:noreply, begin_drain_state(state)}
 
   @impl GenServer
   def handle_info({:drain_settlement_poll, ref}, %{drain_settlement: %{ref: ref} = settlement} = state) do
+    state = refresh_compact_delivery(state)
+
     case forwarded_turn_settlement(state) do
       :settled ->
         finish_drain_settlement(state, :settled)
@@ -2612,6 +2711,16 @@ defmodule CodexPooler.Gateway.Transports.Websocket.WebsocketOwnerSession do
   end
 
   def handle_info({:drain_settlement_poll, _stale_ref}, state), do: {:noreply, state}
+
+  def handle_info({ref, result}, %{compact_delivery_read: %{ref: ref, witness: witness, deadline: deadline}} = state) do
+    Process.demonitor(ref, [:flush])
+    state = %{state | compact_delivery_read: nil}
+    state = if accept_compact_delivery_result?(state, witness, deadline), do: put_in(state.compact_delivery.status, result), else: state
+    {:noreply, state}
+  end
+
+  def handle_info({:DOWN, ref, :process, _pid, _reason}, %{compact_delivery_read: %{ref: ref}} = state),
+    do: {:noreply, %{state | compact_delivery_read: nil}}
 
   def handle_info(
         {:compaction_retry_submit_hold_expired, ref},
@@ -2670,16 +2779,66 @@ defmodule CodexPooler.Gateway.Transports.Websocket.WebsocketOwnerSession do
 
   def handle_info({:websocket_owner_upstream_frame, _ref, _payload}, state), do: {:noreply, state}
 
+  def handle_info({:owner_compaction_pending, ref, capability, event}, %{active_turn: %{ref: ref, writer_capability: capability} = active} = state) do
+    if pending_compaction_current?(state, event) and event.sequence > active.compaction_pending_sequence do
+      context = active.compaction_pending_context
+      source = {self(), active.downstream.correlation_id, active.downstream.epoch}
+      send(context.parent, {:native_compaction_pending, context.task, context.ref, source, event})
+      {:noreply, put_in(state.active_turn.compaction_pending_sequence, event.sequence)}
+    else
+      {:noreply, state}
+    end
+  end
+
+  def handle_info({:owner_compaction_pending, _ref, _capability, _event}, state), do: {:noreply, state}
+
+  def handle_info({:owner_compaction_pending_probe, task, ref, source, event, challenge, caller}, state) when is_reference(challenge) and is_pid(caller) do
+    with %{compaction_pending_context: %DirectCleanup{task: ^task, ref: ^ref, parent: ^caller}, downstream: downstream} = active <- state.active_turn,
+         true <- source == {self(), downstream.correlation_id, downstream.epoch},
+         true <- pending_compaction_current?(state, event),
+         true <- event.sequence == active.compaction_pending_sequence do
+      send(event.upstream_pid, {:compaction_pending_probe, self(), challenge, event.token, event.request_id, event.attempt_id, event.sequence})
+      probe = %{challenge: challenge, caller: caller, event: event, started_at: System.monotonic_time(:millisecond)}
+      {:noreply, put_in(state.active_turn.compaction_pending_probe, probe)}
+    else
+      _stale -> {:noreply, state}
+    end
+  end
+
+  def handle_info({:compaction_pending_ack, challenge, token, request_id, attempt_id, sequence, remaining_ms} = ack, state) do
+    with %{compaction_pending_probe: %{challenge: ^challenge, event: %{token: ^token, request_id: ^request_id, attempt_id: ^attempt_id, sequence: ^sequence} = event, caller: caller, started_at: started_at}} <- state.active_turn,
+         true <- is_integer(remaining_ms) and remaining_ms > 0,
+         true <- System.monotonic_time(:millisecond) - started_at < min(1_000, remaining_ms),
+         true <- pending_compaction_current?(state, event) do
+      send(caller, ack)
+      {:noreply, put_in(state.active_turn.compaction_pending_probe, nil)}
+    else
+      _stale -> {:noreply, state}
+    end
+  end
+
+  def handle_info({:websocket_owner_receipt_settled, turn_ref, ref, token, disposition}, %{active_turn: %{ref: turn_ref, receipt_settlement: %{ref: ref, token: token, monitor: monitor}}} = state) do
+    Process.demonitor(monitor, [:flush])
+    state |> complete_owner_receipt(disposition) |> continue_or_retire()
+  end
+
+  def handle_info({:websocket_owner_receipt_settled, _turn_ref, _ref, _token, _disposition}, state), do: {:noreply, state}
+
+  def handle_info({:DOWN, monitor, :process, pid, _reason}, %{active_turn: %{receipt_settlement: %{monitor: monitor, pid: pid}}} = state) do
+    # Registry independently observes this failure; it cannot become a committed receipt.
+    state |> complete_owner_receipt(:failed) |> continue_or_retire()
+  end
+
   def handle_info({ref, result}, %{active_turn: %{task_ref: ref}} = state) do
     Process.demonitor(ref, [:flush])
     state = put_in(state.active_turn.task_ref, nil)
+    state = retain_cancelled_task_receipt(state, result)
+    result = DownstreamState.effective_active_turn_result(state.active_turn, result)
     {result, state} = retain_first_compact_result(result, state)
     {result, state} = retain_ordinary_success_result(result, state)
-    state = settle_owner_admission_transport(state, result)
+    {result, state} = settle_owner_admission_transport(state, result)
 
     if Process.alive?(state.upstream_pid) do
-      result = DownstreamState.effective_active_turn_result(state.active_turn, result)
-
       if is_map(state.pending_handoff) do
         state
         |> settle_predecessor_task(result)
@@ -2789,7 +2948,7 @@ defmodule CodexPooler.Gateway.Transports.Websocket.WebsocketOwnerSession do
 
       state
       |> clear_native_compaction_admission(:caller_exit)
-      |> finish_active_turn({:error, :client_disconnected})
+      |> settle_active_turn({:error, :client_disconnected})
       |> continue_or_retire()
     end
   end
@@ -2852,6 +3011,7 @@ defmodule CodexPooler.Gateway.Transports.Websocket.WebsocketOwnerSession do
       end
 
     state
+    |> put_in([Access.key(:active_turn), :receipt_failure], receipt_failure(:upstream_websocket_terminal_delivery_timeout))
     |> settle_active_turn(result)
     |> continue_or_retire()
   end
@@ -3007,6 +3167,13 @@ defmodule CodexPooler.Gateway.Transports.Websocket.WebsocketOwnerSession do
     end
   end
 
+  def handle_info({:DOWN, monitor, :process, observer, _reason}, %{drain_observers: observers} = state) when is_map_key(observers, observer) do
+    case Map.fetch!(observers, observer) do
+      %{monitor: ^monitor, ref: ref} -> {:noreply, remove_drain_observer(state, observer, ref)}
+      _other_monitor -> {:noreply, state}
+    end
+  end
+
   def handle_info({:DOWN, monitor, :process, restorer, _reason}, state) do
     sensitivity = state.native_compaction_trace_sensitivity
 
@@ -3034,6 +3201,7 @@ defmodule CodexPooler.Gateway.Transports.Websocket.WebsocketOwnerSession do
 
   @impl GenServer
   def terminate(reason, state) do
+    if state.compact_delivery_read, do: Task.shutdown(state.compact_delivery_read.task, :brutal_kill)
     :ok = log_abandoned_upstream_close(state, :draining)
     state = cancel_owner_renewal(state)
     state = cancel_pending_admissions(state, Atom.to_string(owner_exit_reason(reason, state)))
@@ -3043,19 +3211,79 @@ defmodule CodexPooler.Gateway.Transports.Websocket.WebsocketOwnerSession do
     owner_exit_cause = owner_exit_cause(reason, state)
     Logger.owner_terminated(reason, owner_exit_reason, owner_exit_cause, state)
 
-    try do
-      state = OwnerCleanup.resolve_owner_state(state)
+    if reason == :normal and state.drain_requested? and map_size(state.drain_observers) > 0 do
+      complete_observed_drain(state, owner_exit_reason, owner_exit_cause)
+    else
+      try do
+        state = OwnerCleanup.resolve_owner_state(state)
 
-      case exit_interruption(state, owner_exit_reason) do
-        :ok -> Persistence.release_owner_lease(state, owner_exit_reason, owner_exit_cause)
-        {:error, _reason} -> :ok
+        case exit_interruption(state, owner_exit_reason) do
+          :ok -> Persistence.release_owner_lease(state, owner_exit_reason, owner_exit_cause)
+          {:error, _reason} -> :ok
+        end
+      after
+        close_upstream(state.callbacks.upstream_closer, state.upstream_pid)
+        answer_drain_waiters(state)
       end
-    after
-      close_upstream(state.callbacks.upstream_closer, state.upstream_pid)
-      answer_drain_waiters(state)
     end
 
     :ok
+  end
+
+  # The observing rollout worker may lose a race to a different drain caller.
+  # Its private ref is acknowledged only after this exact owner completed all
+  # shutdown obligations. A normal exit alone is never this evidence.
+  defp register_drain_observer(state, {observer, _tag}, ref) when is_reference(ref) do
+    case Map.get(state.drain_observers, observer) do
+      %{ref: ^ref} ->
+        state
+
+      previous ->
+        if previous, do: Process.demonitor(previous.monitor, [:flush])
+        entry = %{ref: ref, monitor: Process.monitor(observer)}
+        send(observer, {:websocket_owner_drain_observing, self(), ref})
+        %{state | drain_observers: Map.put(state.drain_observers, observer, entry)}
+    end
+  end
+
+  defp register_drain_observer(state, _from, _ref), do: state
+
+  defp remove_drain_observer(state, observer, ref) do
+    case Map.get(state.drain_observers, observer) do
+      %{ref: ^ref, monitor: monitor} ->
+        Process.demonitor(monitor, [:flush])
+        %{state | drain_observers: Map.delete(state.drain_observers, observer)}
+
+      _stale ->
+        state
+    end
+  end
+
+  defp complete_observed_drain(state, reason, cause) do
+    persisted = checked_owner_exit(state, reason, cause)
+    closed = checked_upstream_close(state)
+    complete? = persisted == :ok and closed == :ok and not state.drain_shutdown_failed? and is_nil(state.active_turn) and map_size(state.pending_admissions) == 0
+    result = if complete?, do: state.drain_result, else: {:error, :shutdown_incomplete}
+    Enum.each(state.drain_observers, fn {observer, %{ref: ref}} -> send(observer, {:websocket_owner_drain_finished, self(), ref, result}) end)
+    answer_drain_waiters(state)
+  end
+
+  defp checked_owner_exit(state, reason, cause) do
+    state = OwnerCleanup.resolve_owner_state(state)
+    with :ok <- exit_interruption(state, reason), do: Persistence.release_owner_lease_checked(state, reason, cause)
+  rescue
+    _exception -> {:error, :shutdown_incomplete}
+  catch
+    _kind, _reason -> {:error, :shutdown_incomplete}
+  end
+
+  defp checked_upstream_close(state) do
+    close_upstream(state.callbacks.upstream_closer, state.upstream_pid)
+    if is_pid(state.upstream_pid) and Process.alive?(state.upstream_pid), do: {:error, :upstream_alive}, else: :ok
+  rescue
+    _exception -> {:error, :upstream_close_failed}
+  catch
+    _kind, _reason -> {:error, :upstream_close_failed}
   end
 
   # A retiring owner persisted its exit when it settled the turn it held
@@ -3064,11 +3292,14 @@ defmodule CodexPooler.Gateway.Transports.Websocket.WebsocketOwnerSession do
   defp exit_interruption(state, owner_exit_reason), do: Persistence.interrupt_codex_session(state, owner_exit_reason)
 
   defp cancel_pending_admissions(state, reason) do
-    Enum.each(state.pending_admissions, fn {_task, context} ->
-      log_admitted_cleanup(DirectCleanup.terminate_admission(context, reason), state)
-    end)
+    failed? =
+      Enum.reduce(state.pending_admissions, state.drain_shutdown_failed?, fn {_task, context}, failed? ->
+        result = DirectCleanup.terminate_admission(context, reason)
+        log_admitted_cleanup(result, state)
+        failed? or match?({:error, _}, result)
+      end)
 
-    Enum.reduce(Map.keys(state.pending_admissions), state, &forget_pending_admission(&2, &1))
+    Enum.reduce(Map.keys(state.pending_admissions), %{state | drain_shutdown_failed?: failed?}, &forget_pending_admission(&2, &1))
   end
 
   defp cancel_admitted_context(state, context, reason) do
@@ -3296,6 +3527,7 @@ defmodule CodexPooler.Gateway.Transports.Websocket.WebsocketOwnerSession do
   end
 
   defp deliver_internal_frame(state, request_id, attempt_id, payload) do
+    started_at = System.monotonic_time()
     descriptor = state.active_turn.descriptor
 
     request = %CodexPooler.Accounting.Request{id: request_id}
@@ -3306,22 +3538,36 @@ defmodule CodexPooler.Gateway.Transports.Websocket.WebsocketOwnerSession do
       replay_generation: descriptor.replay_generation
     }
 
-    case CodexPooler.Accounting.with_current_replay_generation(request, attempt, fn ->
-           send_downstream(
-             state,
-             DownstreamState.active_turn_downstream(state),
-             {:data, payload}
-           )
-         end) do
-      {:ok, result} -> result
-      {:error, _reason} -> :stale_generation
-    end
-  rescue
-    Ecto.NoResultsError ->
-      :stale_generation
+    try do
+      case CodexPooler.Accounting.with_current_lifecycle_generation(request, attempt, fn ->
+             send_downstream(
+               state,
+               DownstreamState.active_turn_downstream(state),
+               {:data, payload}
+             )
+           end) do
+        {:ok, result} ->
+          WebTelemetry.emit_lifecycle_authorization(:internal_delivery, :authorized, started_at)
+          result
 
-    error in [DBConnection.ConnectionError, Postgrex.Error] ->
-      if TransientDatabaseError.transient?(error), do: :visible_output_unavailable, else: reraise(error, __STACKTRACE__)
+        {:error, :stale_generation} ->
+          WebTelemetry.emit_lifecycle_authorization(:internal_delivery, :stale_generation, started_at)
+          :stale_generation
+      end
+    rescue
+      Ecto.NoResultsError ->
+        WebTelemetry.emit_lifecycle_authorization(:internal_delivery, :missing_row, started_at)
+        :stale_generation
+
+      error in [DBConnection.ConnectionError, Postgrex.Error] ->
+        if TransientDatabaseError.transient?(error) do
+          WebTelemetry.emit_lifecycle_authorization(:internal_delivery, :transient_db_error, started_at)
+          :visible_output_unavailable
+        else
+          WebTelemetry.emit_lifecycle_authorization(:internal_delivery, :other, started_at)
+          reraise(error, __STACKTRACE__)
+        end
+    end
   end
 
   defp authorize_visible_delivery(
@@ -3383,7 +3629,7 @@ defmodule CodexPooler.Gateway.Transports.Websocket.WebsocketOwnerSession do
          upstream_payload
        ) do
     writer = owner_writer(collect?, owner, ref, writer_capability, descriptor)
-    upstream_payload = bind_native_steering_owner(upstream_payload, owner)
+    upstream_payload = upstream_payload |> bind_native_steering_owner(owner) |> bind_compaction_pending_observer(owner, ref, writer_capability)
 
     case sender.(upstream_pid, upstream_payload, writer) do
       {:error, response} when is_map(response) ->
@@ -3393,6 +3639,23 @@ defmodule CodexPooler.Gateway.Transports.Websocket.WebsocketOwnerSession do
         result
     end
   end
+
+  defp pending_compaction_current?(%{draining?: false, active_turn: %{collect?: true, terminal_forwarded?: false, task_settled?: false, pending_result: nil, compaction_pending_context: %DirectCleanup{} = context, downstream: downstream, upstream_pid: upstream, admission_request_id: request_id, admission_attempt_id: attempt_id} = active, downstream: current}, %{request_id: request_id, attempt_id: attempt_id, upstream_pid: upstream, token: token, sequence: sequence, remaining_ms: remaining_ms}) do
+    pending_compaction_event_valid?(token, sequence, remaining_ms) and not Map.has_key?(active, :canceled_result) and is_map(current) and
+      current.pid == downstream.pid and current.epoch == downstream.epoch and current.correlation_id == downstream.correlation_id and
+      context.parent == downstream.pid and context.task == Map.get(downstream, :owner_turn_id)
+  end
+
+  defp pending_compaction_current?(_state, _event), do: false
+
+  defp pending_compaction_event_valid?(token, sequence, remaining_ms),
+    do: is_reference(token) and is_integer(sequence) and sequence > 0 and is_integer(remaining_ms) and remaining_ms > 0
+
+  defp bind_compaction_pending_observer(%UpstreamWebsocketSession.Request{} = request, owner, ref, capability) do
+    %{request | compaction_pending_observer: fn event -> send(owner, {:owner_compaction_pending, ref, capability, event}) end}
+  end
+
+  defp bind_compaction_pending_observer(request, _owner, _ref, _capability), do: request
 
   defp bind_native_steering_owner(%UpstreamWebsocketSession.Request{native_response_steering: lane} = request, owner) when is_pid(lane),
     do: %{request | native_response_steering: {lane, owner}}
@@ -3459,16 +3722,35 @@ defmodule CodexPooler.Gateway.Transports.Websocket.WebsocketOwnerSession do
   defp authorize_writer_frame(_authority, _frame, _deliver), do: {:ok, :not_committed}
 
   defp authorize_writer_lifecycle_frame(request, attempt, deliver) do
-    CodexPooler.Accounting.with_current_replay_generation(request, attempt, fn ->
-      deliver.(:not_committed)
-      :delivered
-    end)
-  rescue
-    Ecto.NoResultsError ->
-      {:error, :stale_generation}
+    started_at = System.monotonic_time()
 
-    error in [DBConnection.ConnectionError, Postgrex.Error] ->
-      if TransientDatabaseError.transient?(error), do: {:error, :visible_output_unavailable}, else: reraise(error, __STACKTRACE__)
+    try do
+      case CodexPooler.Accounting.with_current_lifecycle_generation(request, attempt, fn ->
+             deliver.(:not_committed)
+             :delivered
+           end) do
+        {:ok, _result} = ok ->
+          WebTelemetry.emit_lifecycle_authorization(:writer_delivery, :authorized, started_at)
+          ok
+
+        {:error, :stale_generation} = stale ->
+          WebTelemetry.emit_lifecycle_authorization(:writer_delivery, :stale_generation, started_at)
+          stale
+      end
+    rescue
+      Ecto.NoResultsError ->
+        WebTelemetry.emit_lifecycle_authorization(:writer_delivery, :missing_row, started_at)
+        {:error, :stale_generation}
+
+      error in [DBConnection.ConnectionError, Postgrex.Error] ->
+        if TransientDatabaseError.transient?(error) do
+          WebTelemetry.emit_lifecycle_authorization(:writer_delivery, :transient_db_error, started_at)
+          {:error, :visible_output_unavailable}
+        else
+          WebTelemetry.emit_lifecycle_authorization(:writer_delivery, :other, started_at)
+          reraise(error, __STACKTRACE__)
+        end
+    end
   end
 
   defp send_authorized_writer_frame(owner, ref, capability, authority, frame, discriminator, :not_committed) do
@@ -3531,7 +3813,6 @@ defmodule CodexPooler.Gateway.Transports.Websocket.WebsocketOwnerSession do
     state =
       state
       |> clear_compaction_retry_submit_hold()
-      |> cancel_pending_admissions("owner_drained")
       |> drop_deferred_upstream_close(:draining)
 
     state = %{
@@ -3544,15 +3825,26 @@ defmodule CodexPooler.Gateway.Transports.Websocket.WebsocketOwnerSession do
     state =
       if DownstreamState.active_turn?(state) do
         terminate_predecessor_task(state.active_turn)
-        _result = Persistence.interrupt_codex_session(state, :owner_drained)
-        reply_active_turn(state, {:error, :owner_drained})
-        finish_active_turn(state, {:error, :owner_drained})
+        state = put_in(state.active_turn[:receipt_failure], %{receipt_failure(:owner_drained) | response_status_code: 499})
+
+        case retain_interrupted_receipt(state, {:error, :owner_drained}) do
+          {:started, next} -> next
+          :none -> state |> record_drain_interruption() |> settle_active_turn({:error, :owner_drained})
+        end
       else
         :ok = notify_drained_downstream(state, how)
         state
       end
 
+    state = if match?(%{receipt_settlement: receipt} when is_map(receipt), state.active_turn), do: state, else: cancel_pending_admissions(state, "owner_drained")
     %{state | draining?: true, owner_exit_cause: :drain_cut}
+  end
+
+  defp record_drain_interruption(state) do
+    case Persistence.interrupt_codex_session(state, :owner_drained) do
+      :ok -> put_in(state.active_turn[:receipt_failure], %{receipt_failure(:owner_drained) | response_status_code: 499})
+      {:error, _reason} -> state
+    end
   end
 
   # After a forwarded turn that settled, its downstream may still be taking
@@ -3560,6 +3852,11 @@ defmodule CodexPooler.Gateway.Transports.Websocket.WebsocketOwnerSession do
   # out and put an error frame after it (findings#287). That downstream learns
   # of the exit from its monitor instead.
   defp notify_drained_downstream(_state, :settled), do: :ok
+
+  # A collected provider terminal may already have reached the client even
+  # when persisting its delivery receipt failed. Cut conservatively without
+  # manufacturing another terminal or declaring successful delivery.
+  defp notify_drained_downstream(%{compact_delivery: %{witness: %OwnerCleanup{}}}, :cut), do: :ok
 
   defp notify_drained_downstream(state, :cut) do
     _result = send_owner_error(state, state.downstream, :owner_drained)
@@ -3571,6 +3868,10 @@ defmodule CodexPooler.Gateway.Transports.Websocket.WebsocketOwnerSession do
   # session, or the owner already finished it and the request it witnessed is
   # still settling; `:settled` once that request settled; `:none` for any
   # other owner, which the drain cuts at once as it always did.
+  defp forwarded_turn_settlement(%{suspended_replay: nil, active_turn: nil, compact_delivery: %{status: :pending}}), do: :pending
+  defp forwarded_turn_settlement(%{suspended_replay: nil, active_turn: nil, compact_delivery: %{status: :delivered}}), do: :settled
+  defp forwarded_turn_settlement(%{suspended_replay: nil, active_turn: nil, compact_delivery: delivery}) when is_map(delivery), do: :none
+
   defp forwarded_turn_settlement(%{suspended_replay: nil} = state) do
     cond do
       forwarded_turn_awaiting_result?(state.active_turn) -> :pending
@@ -3592,16 +3893,41 @@ defmodule CodexPooler.Gateway.Transports.Websocket.WebsocketOwnerSession do
     ref = make_ref()
     Process.send_after(self(), {:drain_settlement_poll, ref}, @drain_settlement_poll_ms)
     deadline_ms = System.monotonic_time(:millisecond) + drain_settlement_budget_ms()
-    %{begin_drain_state(state) | drain_settlement: %{waiters: [waiter], ref: ref, deadline_ms: deadline_ms}}
+    refresh_compact_delivery(%{begin_drain_state(state) | drain_settlement: %{waiters: [waiter], ref: ref, deadline_ms: deadline_ms}})
   end
 
   defp begin_drain_state(state) do
     state
-    |> clear_native_compaction_admission(:owner_drained)
+    |> drain_native_compaction_admission(:owner_drained)
     |> fail_pending_handoff(:owner_drained)
     |> drop_deferred_upstream_close(:draining)
     |> Map.put(:draining?, true)
   end
+
+  # Drain refuses submission controls but does not revoke the collection
+  # already consumed by this exact active turn. Its result still needs the
+  # original admission; no successor or new final is authorized here.
+  defp drain_native_compaction_admission(state, reason) do
+    if active_compaction_collection?(state),
+      do: state,
+      else: clear_native_compaction_admission(state, reason)
+  end
+
+  defp active_compaction_collection?(
+         %{
+           active_turn: %{admission_phase: :compact, collect?: true, downstream: downstream} = active,
+           native_compaction_admission: %NativeCompactionAdmission{phase: :consumed_compact, binding: binding, capability: %{control_ref: control_ref}},
+           forwarded_send_witness: %ForwardedSendWitnessState{status: :redeemed, binding: binding, control_ref: control_ref, downstream: witnessed_downstream}
+         } = state
+       )
+       when is_map(downstream) do
+    not Map.has_key?(active, :canceled_result) and
+      DownstreamState.downstream_status(state.downstream, downstream) == :active and
+      DownstreamState.downstream_status(witnessed_downstream, downstream) == :active and
+      current_owner_binding?(state, binding, downstream)
+  end
+
+  defp active_compaction_collection?(_state), do: false
 
   # Inside the drain call's own timeout (`drain_owner/1`), so the drain always
   # gets its answer before it gives up on the owner.
@@ -3611,20 +3937,36 @@ defmodule CodexPooler.Gateway.Transports.Websocket.WebsocketOwnerSession do
     do: {:noreply, %{state | drain_settlement: %{settlement | waiters: [from | waiters]}}}
 
   defp drain(from, state) do
+    state = begin_drain_state(%{state | drain_requested?: true})
+
     case forwarded_turn_settlement(state) do
       :pending -> {:noreply, await_forwarded_turn_settlement(state, from)}
-      :settled -> {:stop, :normal, drain_reply(:settled), drain_now(state, :settled)}
-      :none -> {:stop, :normal, drain_reply(:cut), drain_now(state, :cut)}
+      :settled -> finish_or_defer_owner_drain(state, from, :settled)
+      :none -> finish_or_defer_owner_drain(state, from, :cut)
     end
   end
+
+  defp finish_or_defer_owner_drain(state, from, how) do
+    state = drain_now(%{state | drain_result: drain_reply(how)}, how)
+
+    if match?(%{receipt_settlement: receipt} when is_map(receipt), state.active_turn) do
+      {:noreply, append_receipt_drain_waiter(state, from, how)}
+    else
+      {:stop, :normal, drain_reply(how), state}
+    end
+  end
+
+  defp append_receipt_drain_waiter(%{drain_replies: {waiters, reply}} = state, from, _how), do: %{state | drain_replies: {[from | waiters], reply}}
+  defp append_receipt_drain_waiter(state, from, how), do: %{state | drain_replies: {[from], drain_reply(how)}}
 
   # A waiting drain is answered once the owner's exit is persisted
   # (`terminate/2`), as `{:stop, _, reply, _}` answers a drain that does not
   # wait: its caller, the rollout drain or a closing downstream, goes on to
   # what follows the owner's exit.
   defp finish_drain_settlement(%{drain_settlement: %{waiters: waiters}} = state, how) do
-    state = drain_now(%{state | drain_settlement: nil}, how)
-    {:stop, :normal, %{state | drain_replies: {Enum.reverse(waiters), drain_reply(how)}}}
+    state = drain_now(%{state | drain_settlement: nil, drain_result: drain_reply(how)}, how)
+    state = %{state | drain_replies: {Enum.reverse(waiters), drain_reply(how)}}
+    if match?(%{receipt_settlement: receipt} when is_map(receipt), state.active_turn), do: {:noreply, state}, else: {:stop, :normal, state}
   end
 
   defp answer_drain_waiters(%{drain_replies: {waiters, reply}}), do: Enum.each(waiters, &GenServer.reply(&1, reply))
@@ -4004,6 +4346,7 @@ defmodule CodexPooler.Gateway.Transports.Websocket.WebsocketOwnerSession do
     deferred_upstream_close = deferred_upstream_close(state.active_turn)
 
     state = %{state | termination_cleanup_witness: OwnerCleanup.from_owner_state(state)}
+    state = %{state | compact_delivery: completed_compact_delivery(state, result)}
     state = %{state | forwarded_terminal_request_id: forwarded_terminal_request_id(state)}
 
     clear_active_turn_resources(state.active_turn)
@@ -4022,6 +4365,53 @@ defmodule CodexPooler.Gateway.Transports.Websocket.WebsocketOwnerSession do
     |> apply_native_steering_owner_success(native_steering_finalized_result(result))
     |> complete_terminal_winner_detach()
     |> apply_deferred_upstream_close(deferred_upstream_close)
+  end
+
+  defp completed_compact_delivery(%{active_turn: %{collect?: true} = active, termination_cleanup_witness: %OwnerCleanup{} = witness}, result) do
+    if completed_compaction_result?(result) and (active.admission_phase == :compact or not is_nil(active.first_compact_request_identity)),
+      do: %{witness: witness, status: :pending},
+      else: nil
+  end
+
+  defp completed_compact_delivery(_state, _result), do: nil
+
+  defp compact_delivery_pending?(%{compact_delivery: %{status: :pending}}), do: true
+  defp compact_delivery_pending?(_state), do: false
+
+  defp accept_compact_delivery_result?(state, witness, deadline) do
+    match?(%{witness: ^witness}, state.compact_delivery) and
+      state.owner_instance_id == witness.owner_instance_id and state.owner_lease_token == witness.owner_lease_token and
+      compact_read_phase(state) == deadline.phase and compact_read_deadline(state).at == deadline.at and deadline.now_ms.() < deadline.at
+  end
+
+  defp compact_read_phase(%{drain_settlement: settlement}) when is_map(settlement), do: :settlement
+  defp compact_read_phase(_state), do: :activity
+
+  defp compact_read_deadline(%{drain_settlement: %{deadline_ms: deadline}}), do: %{phase: :settlement, at: deadline, now_ms: fn -> System.monotonic_time(:millisecond) end}
+  defp compact_read_deadline(%{compact_activity_deadline: deadline}) when is_map(deadline), do: Map.put(deadline, :phase, :activity)
+  defp compact_read_deadline(_state), do: nil
+
+  defp pending_owner_finalization?(%{compact_delivery: delivery} = state) when is_map(delivery), do: compact_delivery_pending?(state)
+  defp pending_owner_finalization?(state), do: Persistence.pending_finalization?(state)
+
+  # Read outside the mailbox: unavailable PostgreSQL must not hold status or
+  # drain calls past the coordinator's deadline. One bounded read at a time;
+  # the existing coordinator/settlement polls decide when to sample again.
+  defp refresh_compact_delivery(%{draining?: true, active_turn: nil, compact_delivery: %{status: :pending, witness: witness}, compact_delivery_read: nil} = state) do
+    if deadline = compact_read_deadline(state) do
+      task = Task.Supervisor.async_nolink(@task_supervisor, fn -> read_compact_delivery(witness, deadline) end)
+
+      %{state | compact_delivery_read: %{task: task, ref: task.ref, witness: witness, deadline: deadline}}
+    else
+      state
+    end
+  end
+
+  defp refresh_compact_delivery(state), do: state
+
+  defp read_compact_delivery(witness, deadline) do
+    remaining = deadline.at - deadline.now_ms.()
+    if remaining > 0, do: Persistence.compact_delivery_status(witness, min(remaining, min(100, owner_call_timeout() - 1))), else: :pending
   end
 
   defp native_steering_finalized_result({:ok, result}) when is_map(result), do: Map.get(result, :native_response_steering_finalized)
@@ -4048,12 +4438,15 @@ defmodule CodexPooler.Gateway.Transports.Websocket.WebsocketOwnerSession do
          result
        ) do
     if completed_compaction_result?(result) do
-      case NativeCompactionAdmission.record_compact_collected(state.native_compaction_admission, System.system_time(:millisecond)) do
-        {:ok, admission} -> put_admission(state, admission)
-        {:error, reason} -> clear_native_compaction_admission(state, reason)
+      with true <- active_compaction_collection?(state),
+           %NativeCompactionAdmission{} = current <- state.native_compaction_admission,
+           {:ok, admission} <- NativeCompactionAdmission.record_compact_collected(current, System.system_time(:millisecond)) do
+        {result, put_admission(state, admission)}
+      else
+        _revoked -> {{:error, :native_compaction_capability_rejected}, clear_native_compaction_admission(state, :capability_rejected)}
       end
     else
-      clear_native_compaction_admission(state, :compact_failure)
+      {result, clear_native_compaction_admission(state, :compact_failure)}
     end
   end
 
@@ -4063,13 +4456,13 @@ defmodule CodexPooler.Gateway.Transports.Websocket.WebsocketOwnerSession do
        ) do
     if successful_upstream_result?(result) do
       :ok = emit_final_completed(state)
-      state
+      {result, state}
     else
-      clear_native_compaction_admission(state, :final_failure)
+      {result, clear_native_compaction_admission(state, :final_failure)}
     end
   end
 
-  defp settle_owner_admission_transport(state, _result), do: state
+  defp settle_owner_admission_transport(state, result), do: {result, state}
 
   defp retain_first_compact_result(
          {:ok,
@@ -4117,7 +4510,9 @@ defmodule CodexPooler.Gateway.Transports.Websocket.WebsocketOwnerSession do
          {:ok, %{ordinary_success_result: %OrdinarySuccessResult{} = receipt} = result},
          %{active_turn: active} = state
        ) do
-    if receipt.owner == state.upstream_pid and
+    # A downstream can detach after receiving its terminal but before this
+    # result arrives. Its socket-bound admission was cleared by the detach.
+    if is_map(active.downstream) and receipt.owner == state.upstream_pid and
          {receipt.request_id, receipt.attempt_id} == active.ordinary_request_identity do
       topology =
         WebsocketOwnerAdmissionControlV1.forwarded_topology(
@@ -4203,6 +4598,139 @@ defmodule CodexPooler.Gateway.Transports.Websocket.WebsocketOwnerSession do
     |> DownstreamState.maybe_schedule_idle_shutdown()
   end
 
+  defp begin_owner_receipt_producer(_state, nil), do: {:ok, nil}
+
+  defp begin_owner_receipt_producer(state, %OwnerCleanup{} = cleanup) do
+    ActivityRegistry.begin_receipt_producer(receipt_identity(cleanup), name: state.receipt_registry)
+  end
+
+  defp receipt_identity(cleanup), do: Map.take(cleanup, [:request_id, :attempt_id, :replay_generation])
+
+  defp finish_owner_receipt_producer(%{receipt_producer: producer, receipt_registry: registry}) when is_reference(producer) do
+    ActivityRegistry.finish_receipt_producer(producer, name: registry)
+  end
+
+  defp finish_owner_receipt_producer(_active), do: :ok
+
+  defp retain_interrupted_receipt(%{active_turn: %{receipt_settlement: receipt}} = state, _result) when is_map(receipt), do: {:started, state}
+
+  defp retain_interrupted_receipt(%{active_turn: active} = state, {:error, error} = cancellation) do
+    held = active.pending_result || get_in(active, [:output_commit_probe, :result])
+    failure = Map.get(active, :receipt_failure) || receipt_failure(if(is_map(error), do: error[:reason], else: error))
+
+    with false <- active.terminal_forwarded?,
+         {:ok, result} when is_map(result) <- held,
+         false <- Map.has_key?(result, :native_response_steering_finalized),
+         {:ok, snapshot} <- capture_owner_receipt(active.cleanup_witness, state.turn_claim_session, result[:response_usage], failure),
+         producer when is_reference(producer) <- Map.get(active, :receipt_producer) do
+      start_owner_receipt(state, producer, snapshot, cancellation)
+    else
+      _absent_or_invalid -> :none
+    end
+  end
+
+  defp retain_interrupted_receipt(_state, _result), do: :none
+
+  defp capture_owner_receipt(_cleanup, nil, %{status: "usage_known"}, _failure) do
+    Elixir.Logger.warning("websocket retained receipt unavailable reason_class=legacy_principal_unavailable")
+    {:error, :legacy_principal_unavailable}
+  end
+
+  defp capture_owner_receipt(cleanup, principal, usage, failure), do: RetainedUsage.capture(cleanup, principal, usage, failure)
+
+  defp start_owner_receipt(state, producer, snapshot, {:error, error}) do
+    owner = self()
+    ref = make_ref()
+    turn_ref = state.active_turn.ref
+    registry = state.receipt_registry
+    finalizer = Map.get(state.persistence, :retained_usage, &RetainedUsage.finalize/1)
+    # This closure carries only process identities and the finalizer boundary.
+    # The metadata-only snapshot arrives only after registry responsibility exists.
+    {:ok, worker} = Task.Supervisor.start_child(@task_supervisor, fn -> receipt_worker(owner, turn_ref, ref, registry, finalizer) end)
+    monitor = Process.monitor(worker)
+
+    case ActivityRegistry.register_receipt_settlement(producer, receipt_identity(snapshot), worker, name: registry) do
+      {:ok, token} ->
+        :ok = ActivityRegistry.finish_receipt_producer(producer, name: registry)
+        reply = {:error, %{body: "", headers: []} |> Map.merge(if(is_map(error), do: error, else: %{reason: error})) |> Map.put(:response_usage, snapshot.usage)}
+        active = state.active_turn |> cancel_predecessor_delivery_timers() |> Map.put(:receipt_producer, nil) |> Map.put(:receipt_settlement, %{ref: ref, pid: worker, monitor: monitor, token: token, cancellation_reply: reply})
+        state = %{state | active_turn: active}
+        interruption = if state.draining? and snapshot.failure.error_code == "owner_drained", do: {state.active_turn.cleanup_witness, state.persistence.interrupt_codex_session}
+        state = if state.retire_after_active_turn? or interruption, do: state, else: reply_receipt_cancellation(state, reply)
+        send(worker, {:initialize_receipt, token, snapshot, interruption})
+        {:started, state}
+
+      {:error, _reason} ->
+        Process.exit(worker, :kill)
+        Process.demonitor(monitor, [:flush])
+        :none
+    end
+  end
+
+  defp receipt_worker(owner, turn_ref, ref, registry, finalizer) do
+    owner_monitor = Process.monitor(owner)
+
+    receive do
+      {:initialize_receipt, token, snapshot, interruption} ->
+        Process.demonitor(owner_monitor, [:flush])
+        interrupted = interrupt_retained_drain(interruption)
+        disposition = receipt_disposition(finalizer.(snapshot))
+        :ok = ActivityRegistry.complete_receipt_settlement(token, disposition, name: registry)
+        send(owner, {:websocket_owner_receipt_settled, turn_ref, ref, token, {disposition, interrupted}})
+
+      {:DOWN, ^owner_monitor, :process, ^owner, _reason} ->
+        :ok
+    end
+  end
+
+  defp interrupt_retained_drain(nil), do: false
+  defp interrupt_retained_drain({witness, callback}), do: Persistence.interrupt_owner_receipt(witness, :owner_drained, callback) == :ok
+
+  defp receipt_disposition({:ok, %{finalization_disposition: disposition}}) when disposition in [:inserted, :reused, :replaced], do: disposition
+  defp receipt_disposition({:stale_generation, _result}), do: :superseded
+  defp receipt_disposition(_result), do: :failed
+
+  defp complete_owner_receipt(state, {disposition, interrupted}) do
+    complete_owner_receipt(%{state | exit_interrupted?: state.exit_interrupted? or interrupted}, disposition)
+  end
+
+  defp complete_owner_receipt(state, disposition) do
+    state = %{state | drain_shutdown_failed?: state.drain_shutdown_failed? or disposition in [:failed, :aborted]}
+    result = state.active_turn.receipt_settlement.cancellation_reply
+    state = if state.retire_after_active_turn? and disposition in [:inserted, :reused, :replaced], do: %{state | exit_interrupted?: true}, else: state
+    state = if state.active_turn.reply_sent?, do: state, else: state |> settle_retiring_turn() |> reply_receipt_cancellation(result)
+
+    if is_map(state.pending_handoff) do
+      state
+      |> put_in([Access.key(:active_turn), :receipt_settlement], nil)
+      |> settle_predecessor_without_receipt(result)
+      |> maybe_ready_pending_handoff()
+    else
+      finish_active_turn(state, result)
+    end
+  end
+
+  defp reply_receipt_cancellation(state, reply) do
+    reply_active_turn(state, reply)
+    put_in(state.active_turn.reply_sent?, true)
+  end
+
+  defp retain_cancelled_task_receipt(%{active_turn: %{canceled_result: _, pending_result: nil}} = state, {:ok, %{response_usage: %{status: "usage_known"}}} = result), do: put_in(state.active_turn.pending_result, result)
+  defp retain_cancelled_task_receipt(state, _result), do: state
+
+  defp reuse_finalized_steering_result(%{active_turn: %{pending_result: {:ok, %{native_response_steering_finalized: finalized}}}}, {:error, error}) do
+    {:error, %{body: "", headers: []} |> Map.merge(if(is_map(error), do: error, else: %{reason: error})) |> Map.put(:native_response_steering_finalized, finalized)}
+  end
+
+  defp reuse_finalized_steering_result(_state, result), do: result
+
+  defp receipt_failure(reason) when reason in [:client_disconnected, :owner_drained, :upstream_websocket_terminal_delivery_timeout, :owner_crashed, :owner_forward_timeout] do
+    {:ok, payload} = WebsocketOwnerContract.safe_error_payload(reason, nil)
+    %{status: "failed", response_status_code: payload.status, error_code: payload.code}
+  end
+
+  defp receipt_failure(_reason), do: nil
+
   defp settle_cancelled_active_turn(state, reason) do
     case state.active_turn do
       %{output_commit_probe: probe} when is_map(probe) ->
@@ -4226,7 +4754,18 @@ defmodule CodexPooler.Gateway.Transports.Websocket.WebsocketOwnerSession do
   defp maybe_settle_cancelled_without_pending_handoff(state, reason),
     do: settle_cancelled_active_turn(state, reason)
 
+  defp settle_active_turn(%{active_turn: %{receipt_settlement: receipt}} = state, _result) when is_map(receipt), do: state
+
   defp settle_active_turn(state, result) do
+    result = reuse_finalized_steering_result(state, result)
+
+    case retain_interrupted_receipt(state, result) do
+      {:started, state} -> state
+      :none -> settle_active_turn_without_receipt(state, result)
+    end
+  end
+
+  defp settle_active_turn_without_receipt(state, result) do
     if output_commit_probe_required?(state, result) do
       retain_output_commit_probe(state, result)
     else
@@ -4265,6 +4804,8 @@ defmodule CodexPooler.Gateway.Transports.Websocket.WebsocketOwnerSession do
     end
   end
 
+  defp continue_or_retire(%{drain_replies: {_waiters, _reply}, active_turn: nil} = state), do: {:stop, :normal, state}
+
   defp continue_or_retire(%{retire_after_active_turn?: true, active_turn: nil} = state),
     do: {:stop, :owner_crashed, state}
 
@@ -4289,6 +4830,7 @@ defmodule CodexPooler.Gateway.Transports.Websocket.WebsocketOwnerSession do
 
       active_turn when is_map(active_turn) ->
         state = cancel_active_turn_for_upstream_exit(state)
+        state = put_in(state.active_turn[:receipt_failure], %{receipt_failure(:owner_crashed) | response_status_code: 499})
 
         state
         |> settle_active_turn(upstream_exit_result(state, reason))
@@ -4387,9 +4929,15 @@ defmodule CodexPooler.Gateway.Transports.Websocket.WebsocketOwnerSession do
   end
 
   defp settle_active_turn_without_downstream_delivery(state, result) do
-    state = settle_retiring_turn(state)
-    reply_active_turn(state, result)
-    clear_active_turn(state)
+    case retain_interrupted_receipt(state, result) do
+      {:started, state} ->
+        state
+
+      :none ->
+        state = settle_retiring_turn(state)
+        reply_active_turn(state, result)
+        clear_active_turn(state)
+    end
   end
 
   defp settle_probe_before_reconnect(%{active_turn: %{output_commit_probe: %{result: result}}} = state) do
@@ -4409,12 +4957,20 @@ defmodule CodexPooler.Gateway.Transports.Websocket.WebsocketOwnerSession do
   end
 
   defp clear_active_turn_resources(active_turn) do
+    finish_owner_receipt_producer(active_turn)
     cancel_terminal_delivery_timer(active_turn)
     cancel_output_commit_probe_timer(active_turn)
     DownstreamState.clear_active_turn_monitors(active_turn)
   end
 
   defp settle_predecessor_task(state, result) do
+    case retain_interrupted_receipt(state, result) do
+      {:started, state} -> state
+      :none -> settle_predecessor_without_receipt(state, result)
+    end
+  end
+
+  defp settle_predecessor_without_receipt(state, result) do
     active_turn =
       state.active_turn
       |> cancel_predecessor_delivery_timers()
@@ -4443,6 +4999,8 @@ defmodule CodexPooler.Gateway.Transports.Websocket.WebsocketOwnerSession do
     |> Map.put(:terminal_delivery_timer_ref, nil)
   end
 
+  defp maybe_ready_pending_handoff(%{active_turn: %{receipt_settlement: receipt}} = state) when is_map(receipt), do: state
+
   defp maybe_ready_pending_handoff(
          %{
            pending_handoff: %{status: :waiting} = pending,
@@ -4455,7 +5013,7 @@ defmodule CodexPooler.Gateway.Transports.Websocket.WebsocketOwnerSession do
            }
          } = state
        ) do
-    DownstreamState.clear_active_turn_monitors(state.active_turn)
+    clear_active_turn_resources(state.active_turn)
     :ok = log_abandoned_upstream_close(state, :handoff)
     pending = %{pending | status: :ready}
 

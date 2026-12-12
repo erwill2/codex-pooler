@@ -1379,7 +1379,7 @@ defmodule CodexPoolerWeb.Admin.UpstreamAccountsReadModel.QuotaProjectionTest do
   end
 
   @tag :quota_projection
-  test "quota_limit_rows preserves stale gpt-reserve window as historical while rejecting other stale windows" do
+  test "quota_limit_rows omits stale gpt-reserve and other stale additional windows while keeping fresh reserve" do
     stale_reset = DateTime.add(@snapshot_at, -1, :day)
     observed_at = DateTime.add(@snapshot_at, -2, :day)
 
@@ -1398,6 +1398,21 @@ defmodule CodexPoolerWeb.Admin.UpstreamAccountsReadModel.QuotaProjectionTest do
         freshness_state: "stale"
       )
 
+    fresh_reserve =
+      account_window(
+        quota_scope: "model",
+        quota_family: "codex_model",
+        quota_key: "gpt_reserve",
+        model: "gpt-reserve",
+        display_label: "GPT-Reserve",
+        window_kind: "secondary",
+        window_minutes: 10_080,
+        used_percent: Decimal.new("0"),
+        reset_at: DateTime.add(@snapshot_at, 6, :day),
+        observed_at: @snapshot_at,
+        freshness_state: "fresh"
+      )
+
     stale_generic =
       account_window(
         quota_scope: "feature",
@@ -1412,7 +1427,7 @@ defmodule CodexPoolerWeb.Admin.UpstreamAccountsReadModel.QuotaProjectionTest do
         freshness_state: "stale"
       )
 
-    windows = [stale_reserve, stale_generic]
+    windows = [stale_reserve, fresh_reserve, stale_generic]
 
     rows =
       QuotaProjection.quota_limit_rows(
@@ -1425,8 +1440,8 @@ defmodule CodexPoolerWeb.Admin.UpstreamAccountsReadModel.QuotaProjectionTest do
 
     assert length(additional) == 1
     [reserve_row] = additional
-    assert reserve_row.meter_state == :historical
-    assert reserve_row.evidence_state == :stale
+    assert reserve_row.key == "model-gpt_reserve-secondary-10080"
+    assert reserve_row.evidence_state == :fresh
     assert reserve_row.percent_value == 100
   end
 
@@ -1649,6 +1664,7 @@ defmodule CodexPoolerWeb.Admin.UpstreamAccountsReadModel.QuotaProjectionTest do
   defp redemption(phase, consumed_at) do
     %{
       "phase" => phase,
+      "included_window_descriptors" => [%{"window_kind" => "secondary", "window_minutes" => 10_080}],
       "consumed_at" => DateTime.to_iso8601(consumed_at),
       "deadline_at" => DateTime.add(consumed_at, 15, :minute) |> DateTime.to_iso8601()
     }

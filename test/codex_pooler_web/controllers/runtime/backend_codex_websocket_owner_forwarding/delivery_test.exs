@@ -12,10 +12,12 @@ defmodule CodexPoolerWeb.Runtime.BackendCodexWebsocketOwnerForwarding.DeliveryTe
 
   alias CodexPooler.Access
   alias CodexPooler.Accounting.Attempt
+  alias CodexPooler.Accounting.LedgerEntry
   alias CodexPooler.Accounting.Request
   alias CodexPooler.FakeUpstream
   alias CodexPooler.Gateway.Payloads.RequestOptions
   alias CodexPooler.Gateway.Persistence.BridgeDemotion
+  alias CodexPooler.Gateway.Transports.Websocket.ActivityRegistry
   alias CodexPooler.Gateway.Transports.Websocket.UpstreamWebsocketSession
   alias CodexPooler.Gateway.Transports.Websocket.WebsocketOwnerContract
   alias CodexPooler.Gateway.Websocket, as: Gateway
@@ -39,6 +41,8 @@ defmodule CodexPoolerWeb.Runtime.BackendCodexWebsocketOwnerForwarding.DeliveryTe
   end
 
   test "owner-forwarded native turn records a delivered downstream receipt on the proxy side" do
+    lifecycle_frame = CodexPooler.JSON.encode!(%{"type" => "response.created", "response" => %{"id" => "resp_owner_delivery_receipt", "status" => "in_progress", "output" => []}})
+
     delta_frame =
       CodexPooler.JSON.encode!(%{
         "type" => "response.output_text.delta",
@@ -65,7 +69,7 @@ defmodule CodexPoolerWeb.Runtime.BackendCodexWebsocketOwnerForwarding.DeliveryTe
             path: "/backend-api/codex/responses",
             websocket_connection_ordinal: 1,
             json: [valid: true, equals: %{"type" => "response.create"}],
-            respond: FakeUpstream.websocket_text_frames([delta_frame, terminal_frame])
+            respond: FakeUpstream.websocket_text_frames([lifecycle_frame, delta_frame, lifecycle_frame, terminal_frame])
           )
         ])
       )
@@ -74,33 +78,44 @@ defmodule CodexPoolerWeb.Runtime.BackendCodexWebsocketOwnerForwarding.DeliveryTe
     {:ok, auth} = Access.authenticate_authorization_header(setup.authorization)
 
     {:ok, state} =
-      CodexResponsesSocket.init(%{
-        auth: auth,
-        opts: %{
-          request_id: "ws-owner-delivery-receipt",
-          accepted_turn_state: "stable-ws-owner-delivery-receipt",
-          client_ip: "127.0.0.1"
-        }
-      })
+      owner_socket(auth, "ws-owner-delivery-receipt", "stable-ws-owner-delivery-receipt", websocket_owner_forwarder_opts: [upstream: query_measured_upstream_boundary(self())])
 
     try do
       assert state.codex_session.owner_instance_id == Atom.to_string(node())
 
       {state, logs} =
         with_info_log(fn ->
+          thread_id = Ecto.UUID.generate()
+          payload = websocket_payload(setup, "owner receipt", %{"client_metadata" => %{"x-codex-turn-metadata" => CodexPooler.JSON.encode!(%{"thread_id" => thread_id, "turn_id" => Ecto.UUID.generate(), "request_kind" => "turn"})}})
+
           assert {:ok, state} =
                    CodexResponsesSocket.handle_in(
-                     {websocket_payload(setup, "owner receipt"), [opcode: :text]},
+                     {payload, [opcode: :text]},
                      state
                    )
 
+          task_monitors = Map.new(state.tasks, &{&1, Process.monitor(&1)})
+          assert {:push, {:text, ^lifecycle_frame}, state} = receive_owner_socket_push(state)
           assert {:push, {:text, ^delta_frame}, state} = receive_owner_socket_push(state)
+          assert {:push, {:text, ^lifecycle_frame}, state} = receive_owner_socket_push(state)
           assert {:push, {:text, ^terminal_frame}, state} = receive_owner_socket_push(state)
-          settle_owner_socket_turn(state)
+          state = settle_owner_socket_turn(state)
+          await_owner_delivery_receipt!(task_monitors)
+          state
         end)
 
       assert MapSet.size(state.tasks) == 0
       assert :ok = FakeUpstream.verify!(upstream)
+      assert_receive {:owner_writer_queries, "codex.response.metadata", metadata_selects}
+      assert metadata_selects == 9
+      assert_receive {:owner_writer_queries, "response.created", lifecycle_selects}
+      assert lifecycle_selects == 9
+      assert_receive {:owner_writer_queries, "response.output_text.delta", visible_selects}
+      assert visible_selects > 0
+      assert_receive {:owner_writer_queries, "response.created", 0}
+      assert_receive {:owner_writer_queries, "response.completed", 0}
+      refute_received {:owner_writer_queries, _, _}
+      refute_received {:websocket_owner_frame, _, _, _, {:data, _}}
 
       assert [request_log] = Repo.all(from(r in Request, where: r.pool_id == ^setup.pool.id))
       assert request_log.status == "succeeded"
@@ -113,7 +128,7 @@ defmodule CodexPoolerWeb.Runtime.BackendCodexWebsocketOwnerForwarding.DeliveryTe
                "outcome" => "delivered",
                "terminal_class" => "response.completed",
                "pushed_at" => pushed_at,
-               "frames_after_visible" => 2,
+               "frames_after_visible" => 4,
                "transport" => "websocket"
              } = attempt.response_metadata["downstream_delivery"]
 
@@ -123,7 +138,10 @@ defmodule CodexPoolerWeb.Runtime.BackendCodexWebsocketOwnerForwarding.DeliveryTe
       assert logs =~
                "websocket downstream terminal pushed request_id=#{request_log.id} " <>
                  "codex_session_id=#{state.codex_session.id} outcome=delivered " <>
-                 "terminal_class=response.completed frames_after_visible=2"
+                 "terminal_class=response.completed frames_after_visible=4"
+
+      assert length(Regex.scan(~r/websocket downstream terminal pushed request_id=#{request_log.id} /, logs)) == 1
+      assert Repo.aggregate(from(e in LedgerEntry, where: e.request_id == ^request_log.id and e.entry_kind == "settlement"), :count) == 1
 
       assert_no_leak!(
         "owner delivery receipt",
@@ -780,6 +798,50 @@ defmodule CodexPoolerWeb.Runtime.BackendCodexWebsocketOwnerForwarding.DeliveryTe
     end
   end
 
+  # Socket bookkeeping ends when it hands delivery to the registered actor.
+  # Keep capture open until that exact receipt finishes, including a fallback
+  # actor if the original response task exits before persisting it.
+  defp await_owner_delivery_receipt!(task_monitors) do
+    socket = self()
+    deadline = System.monotonic_time(:millisecond) + @handoff_detection_timeout_ms
+
+    assert [{token, %{identity: identity, task: task}}] =
+             for(
+               {token, entry} <- :sys.get_state(ActivityRegistry).delivery_receipts,
+               entry.socket == socket and is_map_key(task_monitors, entry.task),
+               do: {token, entry}
+             )
+
+    actor = await_owner_delivery_receipt!(token, identity, task, deadline)
+    actor_monitor = Process.monitor(actor)
+
+    for {pid, monitor} <- Map.put_new(task_monitors, actor, actor_monitor) do
+      assert_receive {:DOWN, ^monitor, :process, ^pid, _reason}, max(deadline - System.monotonic_time(:millisecond), 0)
+    end
+
+    Process.demonitor(actor_monitor, [:flush])
+  end
+
+  defp await_owner_delivery_receipt!(token, identity, task, deadline) do
+    assert %{identity: ^identity, task: ^task, socket: socket, actor: actor} = receipt = :sys.get_state(ActivityRegistry).delivery_receipts[token]
+    assert socket == self()
+    assert is_pid(actor)
+
+    case receipt do
+      %{finished?: true, result: result, actor: ^actor} ->
+        assert result == :ok
+        actor
+
+      _pending ->
+        assert System.monotonic_time(:millisecond) < deadline, "expected the registered downstream receipt to finish"
+
+        receive do
+        after
+          1 -> await_owner_delivery_receipt!(token, identity, task, deadline)
+        end
+    end
+  end
+
   defp frame_observer_failure_upstream_boundary(test_pid, marker) do
     %{
       start: fn -> UpstreamWebsocketSession.start_link([]) end,
@@ -798,6 +860,41 @@ defmodule CodexPoolerWeb.Runtime.BackendCodexWebsocketOwnerForwarding.DeliveryTe
       close: &UpstreamWebsocketSession.close/1
     }
   end
+
+  defp query_measured_upstream_boundary(test_pid) do
+    handler = {__MODULE__, make_ref()}
+    on_exit(fn -> :telemetry.detach(handler) end)
+    :ok = :telemetry.attach(handler, [:codex_pooler, :repo, :query], &__MODULE__.count_writer_select/4, handler)
+
+    %{
+      start: fn -> UpstreamWebsocketSession.start_link([]) end,
+      send: fn upstream_pid, request, writer ->
+        measured_writer = fn frame, discriminator ->
+          Process.put(handler, 0)
+
+          try do
+            result = writer.(frame, discriminator)
+            send(test_pid, {:owner_writer_queries, CodexPooler.JSON.decode!(frame)["type"], Process.get(handler)})
+            result
+          after
+            Process.delete(handler)
+          end
+        end
+
+        UpstreamWebsocketSession.request(upstream_pid, %{request | writer: measured_writer})
+      end,
+      close: &UpstreamWebsocketSession.close/1
+    }
+  end
+
+  @doc false
+  def count_writer_select(_event, _measurements, %{repo: Repo, query: query}, handler) do
+    if is_integer(Process.get(handler)) and String.starts_with?(String.trim_leading(query), "SELECT") do
+      Process.put(handler, Process.get(handler) + 1)
+    end
+  end
+
+  def count_writer_select(_event, _measurements, _metadata, _handler), do: :ok
 
   defp invoke_frame_observer(observer, frame, decoded) when is_function(observer, 2),
     do: observer.(frame, decoded)

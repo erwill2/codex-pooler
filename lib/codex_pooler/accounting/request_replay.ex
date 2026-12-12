@@ -12,6 +12,7 @@ defmodule CodexPooler.Accounting.RequestReplay do
     Attempt,
     LedgerEntry,
     LedgerReads,
+    Metadata,
     NativeReplayClaim,
     Request,
     RequestLifecycle,
@@ -618,6 +619,7 @@ defmodule CodexPooler.Accounting.RequestReplay do
          true <- future?(entitlement.expires_at, now),
          true <- future?(session.owner_lease_expires_at, now),
          true <- future?(owner_lease.expires_at, now) do
+      request = Metadata.clear_downstream_interruption!(request)
       replay_attempt = insert_replay_attempt!(request, attempt, provisional_digest, now)
 
       entitlement =
@@ -2095,8 +2097,9 @@ defmodule CodexPooler.Accounting.RequestReplay do
     )
   end
 
+  # Protect the status read from updates while allowing reservation FK KEY SHARE locks.
   defp lock_pool!(pool_id),
-    do: Repo.one!(from row in CodexPooler.Pools.Pool, where: row.id == ^pool_id, lock: "FOR UPDATE")
+    do: Repo.one!(from row in CodexPooler.Pools.Pool, where: row.id == ^pool_id, lock: "FOR SHARE")
 
   defp lock_api_key_policy_bindings!(api_key_id),
     do:

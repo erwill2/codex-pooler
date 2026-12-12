@@ -9,6 +9,8 @@ defmodule CodexPoolerWeb.Admin.UpstreamPageComponents.AccountCard do
   alias CodexPoolerWeb.Admin.Components, as: AdminComponents
   alias CodexPoolerWeb.Admin.Format
   alias CodexPoolerWeb.Admin.UpstreamAccountActions
+  alias CodexPoolerWeb.Admin.UpstreamAccountsReadModel.SavedResetProjection
+  alias CodexPoolerWeb.Admin.UpstreamCockpitComponents.Formatting, as: CockpitFormatting
 
   alias CodexPoolerWeb.Admin.UpstreamPageComponents.AccountCard.{
     QuotaLimitRow,
@@ -18,11 +20,11 @@ defmodule CodexPoolerWeb.Admin.UpstreamPageComponents.AccountCard do
   }
 
   alias CodexPoolerWeb.Admin.UpstreamPageComponents.{
+    DeletionNotice,
     ProviderCreditsComponents,
     ReconciliationStatus,
     ReinviteLink,
     RoutePath,
-    SavedResetOperation,
     UsagePollPause
   }
 
@@ -38,6 +40,7 @@ defmodule CodexPoolerWeb.Admin.UpstreamPageComponents.AccountCard do
 
   attr :datetime_preferences, :map, default: nil
 
+  @spec account_card(map()) :: Phoenix.LiveView.Rendered.t()
   def account_card(assigns) do
     datetime_preferences =
       Map.get(assigns, :datetime_preferences) || DateTimeDisplay.preferences_for_user(nil)
@@ -51,6 +54,7 @@ defmodule CodexPoolerWeb.Admin.UpstreamPageComponents.AccountCard do
     assigns =
       assigns
       |> assign(:datetime_preferences, datetime_preferences)
+      |> assign(:deleting?, Map.get(assigns.account, :deletion_state) == :in_progress)
       |> assign(:reported_quota_limits, reported_quota_limits(assigns.account.quota_limits))
       |> assign(:workspace_context_label, workspace_context_label(assigns.account))
       |> assign(:workspace_context_title, workspace_context_title(assigns.account))
@@ -70,380 +74,393 @@ defmodule CodexPoolerWeb.Admin.UpstreamPageComponents.AccountCard do
     <article
       id={"upstream-account-#{@account.identity.id}"}
       data-role="upstream-account-card"
+      data-deletion-state={Map.get(@account, :deletion_state, :none)}
       data-routing-state={@routing_readiness.state}
       data-routing-tone={@routing_readiness.tone}
       data-routing-ready-now={to_string(@routing_readiness.routing_ready_now?)}
       class={[
         "upstream-account-card min-w-0 rounded-box border border-base-300 bg-base-100 transition-colors",
+        @deleting? && "grid isolate",
         token_burn_active?(@account) && "admin-token-burn-active"
       ]}
       style={quota_shine_style(@account, @account_index)}
     >
-      <header
-        data-role="upstream-account-card-header"
-        class="flex items-center justify-between gap-2 border-b border-base-300 bg-base-200/35 px-4 py-3"
+      <div
+        data-role="upstream-account-card-content"
+        inert={@deleting?}
+        aria-busy={to_string(@deleting?)}
+        class={@deleting? && "pointer-events-none col-start-1 row-start-1 min-w-0 opacity-35"}
       >
-        <div class="min-w-0 flex-1">
-          <div class="flex flex-wrap items-center gap-2">
-            <h3 class="min-w-0 max-w-full text-base font-semibold leading-5 text-base-content">
-              <.link
-                id={"upstream-account-#{@account.identity.id}-mail"}
-                navigate={~p"/admin/upstreams/#{@account.identity.id}"}
-                class="block truncate hover:text-primary focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary"
-              >
-                {@account.label}
-              </.link>
-            </h3>
-            <span
-              :if={@workspace_context_label != ""}
-              id={"upstream-account-#{@account.identity.id}-workspace"}
-              data-role="upstream-workspace-context"
-              class={[
-                AdminBadges.metadata_chip_class(:neutral),
-                "!px-2 !py-0.5 !text-[10px] shrink-0 max-w-48 truncate"
-              ]}
-              title={@workspace_context_title}
-            >
-              {@workspace_context_label}
-            </span>
-          </div>
-          <p
-            id={"upstream-account-#{@account.identity.id}-auth-expiration"}
-            data-role="upstream-auth-expiration"
-            class="truncate text-xs leading-4 text-base-content/55"
-            title={@auth_expiration.title}
-          >
-            {@auth_expiration.label}
-          </p>
-        </div>
-        <div
-          id={"upstream-account-#{@account.identity.id}-header-actions"}
-          class="flex shrink-0 items-center gap-2 self-center"
+        <header
+          data-role="upstream-account-card-header"
+          class="flex items-center justify-between gap-2 border-b border-base-300 bg-base-200/35 px-4 py-3"
         >
-          <.upstream_plan_indicator account={@account} account_index={@account_index} />
-          <.upstream_account_actions account={@account} />
-        </div>
-      </header>
-
-      <div class="grid gap-4 p-4">
-        <div
-          id={"upstream-account-#{@account.identity.id}-panel-switcher"}
-          data-role="upstream-account-panel-switcher"
-          data-panel-view={@panel_view}
-          class="grid min-w-0"
-        >
-          <section
-            id={"upstream-account-#{@account.identity.id}-usage-panel"}
-            data-role="upstream-account-usage-panel"
-            aria-hidden={aria_bool(@panel_view != :usage)}
-            inert={@panel_view != :usage}
-            class={account_panel_class(@panel_view == :usage)}
-          >
-            <div class="grid grid-cols-[minmax(0,1fr)_auto] items-start gap-3">
-              <div class="min-w-0">
-                <p class="text-xs font-semibold uppercase text-primary">Status</p>
-                <p
-                  id={"upstream-account-#{@account.identity.id}-limits-summary"}
-                  class="truncate text-xs text-base-content/60"
+          <div class="min-w-0 flex-1">
+            <div class="flex flex-wrap items-center gap-2">
+              <h3 class="min-w-0 max-w-full text-base font-semibold leading-5 text-base-content">
+                <.link
+                  id={"upstream-account-#{@account.identity.id}-mail"}
+                  navigate={~p"/admin/upstreams/#{@account.identity.id}"}
+                  class="block truncate hover:text-primary focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary"
                 >
-                  {account_status_label(@account)}
-                </p>
+                  {@account.label}
+                </.link>
+              </h3>
+              <span
+                :if={@workspace_context_label != ""}
+                id={"upstream-account-#{@account.identity.id}-workspace"}
+                data-role="upstream-workspace-context"
+                class={[
+                  AdminBadges.metadata_chip_class(:neutral),
+                  "!px-2 !py-0.5 !text-[10px] shrink-0 max-w-48 truncate"
+                ]}
+                title={@workspace_context_title}
+              >
+                {@workspace_context_label}
+              </span>
+            </div>
+            <p
+              id={"upstream-account-#{@account.identity.id}-auth-expiration"}
+              data-role="upstream-auth-expiration"
+              class="truncate text-xs leading-4 text-base-content/55"
+              title={@auth_expiration.title}
+            >
+              {@auth_expiration.label}
+            </p>
+          </div>
+          <div
+            id={"upstream-account-#{@account.identity.id}-header-actions"}
+            class="flex shrink-0 items-center gap-2 self-center"
+          >
+            <.upstream_plan_indicator account={@account} account_index={@account_index} />
+            <.upstream_account_actions account={@account} />
+          </div>
+        </header>
+
+        <div class="grid gap-4 p-4">
+          <div
+            id={"upstream-account-#{@account.identity.id}-panel-switcher"}
+            data-role="upstream-account-panel-switcher"
+            data-panel-view={@panel_view}
+            class="grid min-w-0"
+          >
+            <section
+              id={"upstream-account-#{@account.identity.id}-usage-panel"}
+              data-role="upstream-account-usage-panel"
+              aria-hidden={aria_bool(@panel_view != :usage)}
+              inert={@panel_view != :usage}
+              class={account_panel_class(@panel_view == :usage)}
+            >
+              <div class="grid grid-cols-[minmax(0,1fr)_auto] items-start gap-3">
+                <div class="min-w-0">
+                  <p class="text-xs font-semibold uppercase text-primary">{gettext("Status")}</p>
+                  <p
+                    id={"upstream-account-#{@account.identity.id}-limits-summary"}
+                    class="truncate text-xs text-base-content/60"
+                  >
+                    {account_status_label(@account)}
+                  </p>
+                </div>
+                <div
+                  id={"upstream-account-#{@account.identity.id}-token-burn"}
+                  data-role="upstream-token-burn-summary"
+                  data-usage-state={token_burn_usage_state(@account)}
+                  class="text-right"
+                >
+                  <p
+                    id={"upstream-account-#{@account.identity.id}-token-burn-label"}
+                    class="text-xs font-semibold uppercase text-primary"
+                  >
+                    {gettext("TOKEN BURN")}
+                  </p>
+                  <TokenBurnPopover.token_burn_popover
+                    id={"upstream-account-#{@account.identity.id}-token-burn-value"}
+                    content_id={"upstream-account-#{@account.identity.id}-token-burn-content"}
+                    token_burn={@account.token_burn}
+                  />
+                </div>
               </div>
               <div
-                id={"upstream-account-#{@account.identity.id}-token-burn"}
-                data-role="upstream-token-burn-summary"
-                data-usage-state={token_burn_usage_state(@account)}
-                class="text-right"
+                id={"upstream-account-#{@account.identity.id}-limits"}
+                data-role="upstream-account-quota-limits"
+                class={quota_limits_grid_class(@reported_quota_limits)}
               >
-                <p
-                  id={"upstream-account-#{@account.identity.id}-token-burn-label"}
-                  class="text-xs font-semibold uppercase text-primary"
-                >
-                  TOKEN BURN
+                <QuotaLimitRow.quota_limit_row
+                  :for={limit <- @reported_quota_limits}
+                  id={"upstream-account-#{@account.identity.id}-limit-#{limit.key}"}
+                  account_label={@account.label}
+                  limit={limit}
+                />
+                <p :if={Map.get(@account, :usage_cap_unmeasurable?, false)} id={"upstream-account-#{@account.identity.id}-usage-cap-unmeasurable"} data-role="usage-cap-unmeasurable" class="text-xs leading-5 text-warning">
+                  {gettext("Usage cap %{percent}% has no effect right now: the account has no current weekly or 30-day quota reading.", percent: @account.usage_cap_percent)}
                 </p>
-                <TokenBurnPopover.token_burn_popover
-                  id={"upstream-account-#{@account.identity.id}-token-burn-value"}
-                  content_id={"upstream-account-#{@account.identity.id}-token-burn-content"}
-                  token_burn={@account.token_burn}
+                <ProviderCreditsComponents.provider_credits_summary
+                  :if={Map.has_key?(@account, :provider_credits_summary)}
+                  id={"upstream-account-#{@account.identity.id}-provider-credits"}
+                  summary={@account.provider_credits_summary}
+                  open_policy={if @account.can_manage_provider_credits? and @account.identity.status != "deleted", do: JS.push_focus() |> JS.push("open_provider_credits_policy", value: %{id: @account.identity.id})}
+                />
+                <SavedResetMeter.saved_reset_meter
+                  :if={@account.identity.status != "deleted" and saved_reset_panel_available?(@saved_resets, @saved_reset_confirmation, Map.get(@account, :saved_reset_operation))}
+                  id={"upstream-account-#{@account.identity.id}-saved-reset-meter"}
+                  identity_id={@account.identity.id}
+                  saved_resets={@saved_resets}
+                  saved_reset_policy={@saved_reset_policy}
+                  class={saved_reset_meter_grid_class(@reported_quota_limits)}
                 />
               </div>
-            </div>
-            <div
-              id={"upstream-account-#{@account.identity.id}-limits"}
-              data-role="upstream-account-quota-limits"
-              class={quota_limits_grid_class(@reported_quota_limits)}
-            >
-              <QuotaLimitRow.quota_limit_row
-                :for={limit <- @reported_quota_limits}
-                id={"upstream-account-#{@account.identity.id}-limit-#{limit.key}"}
-                limit={limit}
-              />
-              <ProviderCreditsComponents.provider_credits_summary
-                :if={Map.has_key?(@account, :provider_credits_summary)}
-                id={"upstream-account-#{@account.identity.id}-provider-credits"}
-                summary={@account.provider_credits_summary}
-                open_policy={if @account.can_manage_provider_credits? and @account.identity.status != "deleted", do: JS.push_focus() |> JS.push("open_provider_credits_policy", value: %{id: @account.identity.id})}
-              />
-              <SavedResetMeter.saved_reset_meter
-                :if={@account.identity.status != "deleted" and saved_reset_panel_available?(@saved_resets, @saved_reset_confirmation)}
-                id={"upstream-account-#{@account.identity.id}-saved-reset-meter"}
-                identity_id={@account.identity.id}
-                saved_resets={@saved_resets}
-                saved_reset_policy={@saved_reset_policy}
-                class={saved_reset_meter_grid_class(@reported_quota_limits)}
-              />
-            </div>
-            <AdminComponents.saved_reset_operation
-              :if={Map.has_key?(@account, :saved_reset_operation) && SavedResetOperation.list_visible?(@account.saved_reset_operation)}
-              identity_id={@account.identity.id}
-              surface={:list}
-              operation={@account.saved_reset_operation}
-              refreshing={Map.get(@account, :saved_reset_status_refreshing?, false)}
-              status_view_disabled={UpstreamAccountActions.assignment_unavailable_reason(@account.assignments) != nil or @account.identity.status == "deleted"}
-            />
-          </section>
+            </section>
 
-          <section
-            id={"upstream-account-#{@account.identity.id}-tokens-panel"}
-            data-role="upstream-account-tokens-panel"
-            aria-hidden={aria_bool(@panel_view != :tokens)}
-            inert={@panel_view != :tokens}
-            class={account_panel_class(@panel_view == :tokens)}
-          >
-            <div class="grid grid-cols-[minmax(0,1fr)_auto] items-start gap-3">
-              <div class="min-w-0">
-                <p class="text-xs font-semibold uppercase text-primary">
-                  tokens/<span class="normal-case">5m</span>
-                </p>
-                <p
-                  id={"upstream-account-#{@account.identity.id}-tokens-summary"}
-                  class="truncate text-xs text-base-content/60"
-                >
-                  {tokens_panel_summary(@token_leaderboard)}
-                </p>
-              </div>
-              <div class="min-w-0 text-right">
-                <p class="text-xs font-semibold uppercase text-primary">Requests</p>
-                <p
-                  id={"upstream-account-#{@account.identity.id}-tokens-requests-summary"}
-                  class="truncate text-xs text-base-content/60"
-                  title="Settled requests in the last 5 minutes"
-                >
-                  {recent_request_count_label(@account)}
-                </p>
-              </div>
-            </div>
-
-            <div
-              id={"upstream-account-#{@account.identity.id}-token-models"}
-              data-role="upstream-account-token-models"
-              class="upstream-account-token-model-grid grid max-h-[24rem] content-start gap-0.5 overflow-y-auto pr-1"
+            <section
+              id={"upstream-account-#{@account.identity.id}-tokens-panel"}
+              data-role="upstream-account-tokens-panel"
+              aria-hidden={aria_bool(@panel_view != :tokens)}
+              inert={@panel_view != :tokens}
+              class={account_panel_class(@panel_view == :tokens)}
             >
-              <p
-                :if={@token_leaderboard == []}
-                data-role="upstream-account-token-models-empty"
-                class="text-xs text-base-content/60"
-              >
-                No models advertised or used in the last 5 minutes.
-              </p>
+              <div class="grid grid-cols-[minmax(0,1fr)_auto] items-start gap-3">
+                <div class="min-w-0">
+                  <p class="text-xs font-semibold uppercase text-primary">
+                    {gettext("tokens/5m")}
+                  </p>
+                  <p
+                    id={"upstream-account-#{@account.identity.id}-tokens-summary"}
+                    class="truncate text-xs text-base-content/60"
+                  >
+                    {tokens_panel_summary(@token_leaderboard)}
+                  </p>
+                </div>
+                <div class="min-w-0 text-right">
+                  <p class="text-xs font-semibold uppercase text-primary">{gettext("Requests")}</p>
+                  <p
+                    id={"upstream-account-#{@account.identity.id}-tokens-requests-summary"}
+                    class="truncate text-xs text-base-content/60"
+                    title={gettext("Settled requests in the last 5 minutes")}
+                  >
+                    {recent_request_count_label(@account)}
+                  </p>
+                </div>
+              </div>
 
               <div
-                :for={row <- @token_leaderboard}
-                id={"upstream-account-#{@account.identity.id}-token-model-#{row.dom_id}"}
-                data-role="upstream-account-token-model"
-                class="upstream-account-token-model-row grid min-w-0 items-center rounded px-2 py-1.5 text-xs odd:bg-base-200/40"
+                id={"upstream-account-#{@account.identity.id}-token-models"}
+                data-role="upstream-account-token-models"
+                class="upstream-account-token-model-grid grid max-h-[24rem] content-start gap-0.5 overflow-y-auto pr-1"
               >
-                <div
-                  data-role="upstream-account-token-model-id"
-                  class="min-w-0"
-                  title={row.label}
+                <p
+                  :if={@token_leaderboard == []}
+                  data-role="upstream-account-token-models-empty"
+                  class="text-xs text-base-content/60"
                 >
-                  <AdminComponents.model_info_popover
-                    :if={ModelInfo.present?(row.model_info)}
-                    id={
+                  {gettext("No models advertised or used in the last 5 minutes.")}
+                </p>
+
+                <div
+                  :for={row <- @token_leaderboard}
+                  id={"upstream-account-#{@account.identity.id}-token-model-#{row.dom_id}"}
+                  data-role="upstream-account-token-model"
+                  class="upstream-account-token-model-row grid min-w-0 items-center rounded px-2 py-1.5 text-xs odd:bg-base-200/40"
+                >
+                  <div
+                    data-role="upstream-account-token-model-id"
+                    class="min-w-0"
+                    title={row.label}
+                  >
+                    <AdminComponents.model_info_popover
+                      :if={ModelInfo.present?(row.model_info)}
+                      id={
                       "upstream-account-#{@account.identity.id}-token-model-#{row.dom_id}-model-info"
                     }
-                    model_id={row.label}
-                    info={row.model_info}
-                    trigger={:label}
-                    class="w-full min-w-0"
-                    trigger_class="block w-full"
-                  />
+                      model_id={row.label}
+                      info={row.model_info}
+                      trigger={:label}
+                      class="w-full min-w-0"
+                      trigger_class="block w-full"
+                    />
+                    <span
+                      :if={!ModelInfo.present?(row.model_info)}
+                      class="block min-w-0 truncate font-medium text-base-content"
+                    >
+                      {row.label}
+                    </span>
+                  </div>
+                  <span class="h-1 overflow-hidden rounded-full bg-base-300/60" aria-hidden="true">
+                    <span
+                      class="block h-full rounded-full bg-primary/70"
+                      style={"width: #{row.share_percent}%"}
+                    ></span>
+                  </span>
                   <span
-                    :if={!ModelInfo.present?(row.model_info)}
-                    class="block min-w-0 truncate font-medium text-base-content"
+                    data-role="upstream-account-token-model-tokens"
+                    class={[
+                      "justify-self-end tabular-nums",
+                      if(row.tokens == 0, do: "text-base-content/45", else: "text-base-content/75")
+                    ]}
                   >
-                    {row.label}
+                    {Format.token_count(row.tokens)}
+                  </span>
+                  <span
+                    data-role="upstream-account-token-model-cost"
+                    class={[
+                      "justify-self-end tabular-nums",
+                      if(row.cost_micros == 0,
+                        do: "text-base-content/40",
+                        else: "text-base-content/60"
+                      )
+                    ]}
+                  >
+                    {Format.money_from_micros(row.cost_micros)}
                   </span>
                 </div>
-                <span class="h-1 overflow-hidden rounded-full bg-base-300/60" aria-hidden="true">
-                  <span
-                    class="block h-full rounded-full bg-primary/70"
-                    style={"width: #{row.share_percent}%"}
-                  ></span>
-                </span>
-                <span
-                  data-role="upstream-account-token-model-tokens"
-                  class={[
-                    "justify-self-end tabular-nums",
-                    if(row.tokens == 0, do: "text-base-content/45", else: "text-base-content/75")
-                  ]}
-                >
-                  {Format.token_count(row.tokens)}
-                </span>
-                <span
-                  data-role="upstream-account-token-model-cost"
-                  class={[
-                    "justify-self-end tabular-nums",
-                    if(row.cost_micros == 0,
-                      do: "text-base-content/40",
-                      else: "text-base-content/60"
-                    )
-                  ]}
-                >
-                  {Format.money_from_micros(row.cost_micros)}
-                </span>
               </div>
-            </div>
-          </section>
+            </section>
 
-          <section
-            :if={pools_panel_available?(@account)}
-            id={"upstream-account-#{@account.identity.id}-pools-panel"}
-            data-role="upstream-account-pools-panel"
-            aria-hidden={aria_bool(@panel_view != :pools)}
-            inert={@panel_view != :pools}
-            class={account_panel_class(@panel_view == :pools)}
-          >
-            <div class="grid grid-cols-[minmax(0,1fr)_auto] items-start gap-3">
-              <div class="min-w-0">
-                <p class="text-xs font-semibold uppercase text-primary">Pools</p>
-                <p
-                  id={"upstream-account-#{@account.identity.id}-pools-summary"}
-                  class="truncate text-xs text-base-content/60"
-                >
-                  {pool_assignment_summary_label(@account.assignments)}
-                </p>
-              </div>
-              <div class="min-w-0 text-right">
-                <p class="text-xs font-semibold uppercase text-primary">Routing</p>
-                <p
-                  id={"upstream-account-#{@account.identity.id}-pools-routing-summary"}
-                  class="truncate text-xs text-base-content/60"
-                  title={@routing_readiness.reason}
-                >
-                  {@routing_readiness.label}
-                </p>
-              </div>
-            </div>
-
-            <div
-              id={"upstream-account-#{@account.identity.id}-pool-assignments"}
-              data-role="upstream-account-pool-assignments"
-              class="grid max-h-[24rem] gap-3 overflow-y-auto pr-1"
+            <section
+              :if={pools_panel_available?(@account)}
+              id={"upstream-account-#{@account.identity.id}-pools-panel"}
+              data-role="upstream-account-pools-panel"
+              aria-hidden={aria_bool(@panel_view != :pools)}
+              inert={@panel_view != :pools}
+              class={account_panel_class(@panel_view == :pools)}
             >
-              <.pool_assignment_block
-                :for={assignment <- @account.assignments}
-                account_id={@account.identity.id}
-                assignment={assignment}
-                can_manage_pools?={@can_manage_pools?}
-                query_params={@pool_editor_query_params}
-              />
-            </div>
-          </section>
+              <div class="grid grid-cols-[minmax(0,1fr)_auto] items-start gap-3">
+                <div class="min-w-0">
+                  <p class="text-xs font-semibold uppercase text-primary">{gettext("Pools")}</p>
+                  <p
+                    id={"upstream-account-#{@account.identity.id}-pools-summary"}
+                    class="truncate text-xs text-base-content/60"
+                  >
+                    {pool_assignment_summary_label(@account.assignments)}
+                  </p>
+                </div>
+                <div class="min-w-0 text-right">
+                  <p class="text-xs font-semibold uppercase text-primary">{gettext("Routing")}</p>
+                  <p
+                    id={"upstream-account-#{@account.identity.id}-pools-routing-summary"}
+                    class="truncate text-xs text-base-content/60"
+                    title={@routing_readiness.reason}
+                  >
+                    {@routing_readiness.label}
+                  </p>
+                </div>
+              </div>
+
+              <div
+                id={"upstream-account-#{@account.identity.id}-pool-assignments"}
+                data-role="upstream-account-pool-assignments"
+                class="grid max-h-[24rem] gap-3 overflow-y-auto pr-1"
+              >
+                <.pool_assignment_block
+                  :for={assignment <- @account.assignments}
+                  account_id={@account.identity.id}
+                  assignment={assignment}
+                  can_manage_pools?={@can_manage_pools?}
+                  query_params={@pool_editor_query_params}
+                />
+              </div>
+            </section>
+          </div>
+
+          <ReconciliationStatus.reconciliation_status
+            id_prefix={"upstream-account-#{@account.identity.id}"}
+            identity_observability={@account.identity_observability}
+            reauth_required?={@account.reauth_required?}
+            lifecycle_warning={@lifecycle_warning}
+            relink_identity_id={if Map.get(@account, :can_relink?, false) && oauth_relink_available?(@account), do: @account.identity.id}
+          />
+
+          <UsagePollPause.usage_poll_pause
+            :if={@account.identity.status != "deleted"}
+            id_prefix={"upstream-account-#{@account.identity.id}"}
+            pause={Map.get(@account, :usage_poll_pause)}
+          />
         </div>
-
-        <ReconciliationStatus.reconciliation_status
-          id_prefix={"upstream-account-#{@account.identity.id}"}
-          identity_observability={@account.identity_observability}
-          reauth_required?={@account.reauth_required?}
-          lifecycle_warning={@lifecycle_warning}
-        />
-
-        <UsagePollPause.usage_poll_pause
-          :if={@account.identity.status != "deleted"}
-          id_prefix={"upstream-account-#{@account.identity.id}"}
-          pause={Map.get(@account, :usage_poll_pause)}
+        <AdminComponents.card_fact_strip
+          id={"upstream-account-#{@account.identity.id}-routing-readiness"}
+          data-role="upstream-account-card-footer"
+          class="upstream-account-card-footer"
+        >
+          <:fact role="upstream-routing-cell">
+            <AdminComponents.card_fact_label>{gettext("Routing")}</AdminComponents.card_fact_label>
+            <AdminComponents.card_fact_value title={@routing_readiness.reason}>
+              {@routing_readiness.label}
+            </AdminComponents.card_fact_value>
+          </:fact>
+          <:fact role="upstream-pool-count-cell" interactive>
+            <AdminComponents.card_fact_label
+              tone_class={footer_panel_label_tone(@panel_view == :pools)}
+              class="transition-colors"
+            >
+              <button
+                id={"upstream-account-#{@account.identity.id}-pools-panel-trigger"}
+                type="button"
+                class={footer_panel_trigger_class(@panel_view == :pools, :middle)}
+                phx-click="toggle_account_pools_panel"
+                phx-value-id={@account.identity.id}
+                aria-controls={"upstream-account-#{@account.identity.id}-pools-panel"}
+                aria-expanded={aria_bool(@panel_view == :pools)}
+                aria-label={pools_panel_trigger_label(@panel_view, @account.assignments)}
+              >
+                <span class="sr-only">{gettext("Pools")}</span>
+              </button>
+              <span class="pointer-events-none relative z-30 block max-w-full truncate text-left">
+                {gettext("Pools")}
+              </span>
+            </AdminComponents.card_fact_label>
+            <AdminComponents.card_fact_value
+              tone_class={
+                if @account.assignments == [],
+                  do: "text-warning",
+                  else: footer_panel_value_tone(@panel_view == :pools)
+              }
+              class="pointer-events-none relative z-30 transition-colors"
+            >
+              {assignment_count_label(@account.assignments)}
+            </AdminComponents.card_fact_value>
+          </:fact>
+          <:fact role="upstream-token-status-cell" interactive>
+            <AdminComponents.card_fact_label
+              tone_class={footer_panel_label_tone(@panel_view == :tokens)}
+              class="transition-colors"
+            >
+              <button
+                id={"upstream-account-#{@account.identity.id}-tokens-panel-trigger"}
+                type="button"
+                class={footer_panel_trigger_class(@panel_view == :tokens, :last)}
+                phx-click="toggle_account_tokens_panel"
+                phx-value-id={@account.identity.id}
+                aria-controls={"upstream-account-#{@account.identity.id}-tokens-panel"}
+                aria-describedby={"upstream-account-#{@account.identity.id}-tokens-5m-value"}
+                aria-expanded={aria_bool(@panel_view == :tokens)}
+                aria-label={tokens_panel_trigger_label(@panel_view)}
+              >
+                <span class="sr-only">{gettext("Tokens/5m")}</span>
+              </button>
+              <span class="pointer-events-none relative z-30 block max-w-full truncate text-left">
+                {gettext("tokens/5m")}
+              </span>
+            </AdminComponents.card_fact_label>
+            <AdminComponents.card_fact_value
+              id={"upstream-account-#{@account.identity.id}-tokens-5m-value"}
+              data-usage-state={token_burn_usage_state(@account)}
+              tone_class={footer_panel_value_tone(@panel_view == :tokens)}
+              class="pointer-events-none relative z-30 transition-colors"
+              title={token_burn_title(@account)}
+            >
+              {recent_token_count_label(@account)}
+            </AdminComponents.card_fact_value>
+          </:fact>
+        </AdminComponents.card_fact_strip>
+        <SelectorContracts.refresh_status account={@account} />
+        <SelectorContracts.selector_contracts account={@account} routing_readiness={@routing_readiness} />
+      </div>
+      <div :if={@deleting?} class="z-10 col-start-1 row-start-1 min-w-0 self-center p-4">
+        <DeletionNotice.deletion_notice
+          id={"upstream-account-#{@account.identity.id}-deletion-notice"}
+          label={@account.label}
+          paused={Map.get(@account, :deletion_updates_paused?, false)}
         />
       </div>
-      <AdminComponents.card_fact_strip
-        id={"upstream-account-#{@account.identity.id}-routing-readiness"}
-        data-role="upstream-account-card-footer"
-        class="upstream-account-card-footer"
-      >
-        <:fact role="upstream-routing-cell">
-          <AdminComponents.card_fact_label>Routing</AdminComponents.card_fact_label>
-          <AdminComponents.card_fact_value title={@routing_readiness.reason}>
-            {@routing_readiness.label}
-          </AdminComponents.card_fact_value>
-        </:fact>
-        <:fact role="upstream-pool-count-cell" interactive>
-          <AdminComponents.card_fact_label
-            tone_class={footer_panel_label_tone(@panel_view == :pools)}
-            class="transition-colors"
-          >
-            <button
-              id={"upstream-account-#{@account.identity.id}-pools-panel-trigger"}
-              type="button"
-              class={footer_panel_trigger_class(@panel_view == :pools, :middle)}
-              phx-click="toggle_account_pools_panel"
-              phx-value-id={@account.identity.id}
-              aria-controls={"upstream-account-#{@account.identity.id}-pools-panel"}
-              aria-expanded={aria_bool(@panel_view == :pools)}
-              aria-label={pools_panel_trigger_label(@panel_view, @account.assignments)}
-            >
-              <span class="sr-only">Pools</span>
-            </button>
-            <span class="pointer-events-none relative z-30 block max-w-full truncate text-left">
-              Pools
-            </span>
-          </AdminComponents.card_fact_label>
-          <AdminComponents.card_fact_value
-            tone_class={
-              if @account.assignments == [],
-                do: "text-warning",
-                else: footer_panel_value_tone(@panel_view == :pools)
-            }
-            class="pointer-events-none relative z-30 transition-colors"
-          >
-            {assignment_count_label(@account.assignments)}
-          </AdminComponents.card_fact_value>
-        </:fact>
-        <:fact role="upstream-token-status-cell" interactive>
-          <AdminComponents.card_fact_label
-            tone_class={footer_panel_label_tone(@panel_view == :tokens)}
-            class="transition-colors"
-          >
-            <button
-              id={"upstream-account-#{@account.identity.id}-tokens-panel-trigger"}
-              type="button"
-              class={footer_panel_trigger_class(@panel_view == :tokens, :last)}
-              phx-click="toggle_account_tokens_panel"
-              phx-value-id={@account.identity.id}
-              aria-controls={"upstream-account-#{@account.identity.id}-tokens-panel"}
-              aria-describedby={"upstream-account-#{@account.identity.id}-tokens-5m-value"}
-              aria-expanded={aria_bool(@panel_view == :tokens)}
-              aria-label={tokens_panel_trigger_label(@panel_view)}
-            >
-              <span class="sr-only">Tokens/5m</span>
-            </button>
-            <span class="pointer-events-none relative z-30 block max-w-full truncate text-left">
-              tokens/<span class="normal-case">5m</span>
-            </span>
-          </AdminComponents.card_fact_label>
-          <AdminComponents.card_fact_value
-            id={"upstream-account-#{@account.identity.id}-tokens-5m-value"}
-            data-usage-state={token_burn_usage_state(@account)}
-            tone_class={footer_panel_value_tone(@panel_view == :tokens)}
-            class="pointer-events-none relative z-30 transition-colors"
-            title={token_burn_title(@account)}
-          >
-            {recent_token_count_label(@account)}
-          </AdminComponents.card_fact_value>
-        </:fact>
-      </AdminComponents.card_fact_strip>
-      <SelectorContracts.refresh_status account={@account} />
-      <SelectorContracts.selector_contracts account={@account} routing_readiness={@routing_readiness} />
     </article>
     """
   end
@@ -471,7 +488,7 @@ defmodule CodexPoolerWeb.Admin.UpstreamPageComponents.AccountCard do
       id={@id}
       patch={@editor_path}
       data-role="upstream-account-pool-assignment"
-      aria-label={"Edit #{@assignment.pool_label} upstream assignments"}
+      aria-label={gettext("Edit %{pool} upstream assignments", pool: @assignment.pool_label)}
       class="saved-reset-open-gloss relative grid min-w-0 gap-1.5 overflow-hidden rounded border border-transparent px-2 py-1.5 transition-colors hover:border-primary/25 hover:bg-primary/5 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary"
     >
       <.pool_assignment_content
@@ -544,8 +561,8 @@ defmodule CodexPoolerWeb.Admin.UpstreamPageComponents.AccountCard do
   end
 
   defp saved_resets(%{saved_resets: saved_resets}), do: saved_resets
-  defp saved_resets(%{identity: identity}), do: SavedResets.snapshot(identity)
-  defp saved_resets(_account), do: SavedResets.snapshot(nil)
+  defp saved_resets(%{identity: identity}), do: SavedResetProjection.snapshot(identity, DateTimeDisplay.preferences_for_user(nil))
+  defp saved_resets(_account), do: SavedResetProjection.snapshot(nil, DateTimeDisplay.preferences_for_user(nil))
 
   defp saved_reset_policy(%{saved_reset_policy: saved_reset_policy}), do: saved_reset_policy
   defp saved_reset_policy(%{identity: identity}), do: SavedResets.auto_policy(identity)
@@ -561,27 +578,27 @@ defmodule CodexPoolerWeb.Admin.UpstreamPageComponents.AccountCard do
     case credential_expiry do
       %{state: "known_future", expires_at: %DateTime{} = expires_at} ->
         %{
-          label: "Access token expires #{credential_expiry_label(credential_expiry)}",
+          label: gettext("Access token expires %{age}", age: credential_expiry_label(credential_expiry)),
           title: DateTimeDisplay.format_datetime(expires_at, preferences)
         }
 
       %{state: "known_past", expires_at: %DateTime{} = expires_at} ->
         %{
-          label: "Access token expired #{credential_expiry_label(credential_expiry)}",
+          label: gettext("Access token expired %{age}", age: credential_expiry_label(credential_expiry)),
           title: DateTimeDisplay.format_datetime(expires_at, preferences)
         }
 
       _unavailable ->
-        %{label: "Access token expiry unavailable", title: nil}
+        %{label: gettext("Access token expiry unavailable"), title: nil}
     end
   end
 
   defp auth_expiration(_account, _preferences),
-    do: %{label: "Access token expiry unavailable", title: nil}
+    do: %{label: gettext("Access token expiry unavailable"), title: nil}
 
   @spec credential_expiry_label(map()) :: String.t()
   defp credential_expiry_label(%{age: age}) when is_binary(age) and age != "", do: age
-  defp credential_expiry_label(_credential_expiry), do: "at an unknown time"
+  defp credential_expiry_label(_credential_expiry), do: gettext("at an unknown time")
 
   defp normalize_panel_view(:tokens, _saved_resets, _account), do: :tokens
 
@@ -591,14 +608,16 @@ defmodule CodexPoolerWeb.Admin.UpstreamPageComponents.AccountCard do
 
   defp normalize_panel_view(_panel_view, _saved_resets, _account), do: :usage
 
-  defp saved_reset_panel_available?(_saved_resets, confirmation) when is_map(confirmation),
+  defp saved_reset_panel_available?(_saved_resets, _confirmation, %{open?: true}), do: true
+
+  defp saved_reset_panel_available?(_saved_resets, confirmation, _operation) when is_map(confirmation),
     do: true
 
-  defp saved_reset_panel_available?(%{reported?: true, available_count: count}, _confirmation)
+  defp saved_reset_panel_available?(%{reported?: true, available_count: count}, _confirmation, _operation)
        when is_integer(count) and count > 0,
        do: true
 
-  defp saved_reset_panel_available?(_saved_resets, _confirmation), do: false
+  defp saved_reset_panel_available?(_saved_resets, _confirmation, _operation), do: false
 
   defp pools_panel_available?(%{assignments: assignments}) when is_list(assignments),
     do: assignments != []
@@ -631,7 +650,7 @@ defmodule CodexPoolerWeb.Admin.UpstreamPageComponents.AccountCard do
 
     ~H"""
     <div
-      class="dropdown dropdown-end inline-block shrink-0 self-center"
+      class="dropdown dropdown-end relative inline-block shrink-0 self-center focus-within:z-50"
       data-role="upstream-account-actions"
     >
       <button
@@ -639,7 +658,7 @@ defmodule CodexPoolerWeb.Admin.UpstreamPageComponents.AccountCard do
         type="button"
         class="btn btn-ghost btn-sm btn-square"
         tabindex="0"
-        aria-label={"Actions for #{@account.label}"}
+        aria-label={gettext("Actions for %{label}", label: @account.label)}
         title={actions_menu_title(@account)}
       >
         <.icon name="hero-ellipsis-vertical" class="size-5" />
@@ -652,7 +671,7 @@ defmodule CodexPoolerWeb.Admin.UpstreamPageComponents.AccountCard do
           <AdminComponents.dropdown_action_item
             id={"assign-pool-upstream-account-#{@account.identity.id}"}
             icon="hero-server-stack"
-            label="Assign to Pool"
+            label={gettext("Assign to Pool")}
             phx-click="open_assign_pool"
             phx-value-id={@account.identity.id}
             disabled={@account.identity.status == "deleted"}
@@ -662,7 +681,7 @@ defmodule CodexPoolerWeb.Admin.UpstreamPageComponents.AccountCard do
           <AdminComponents.dropdown_action_item
             id={"rename-upstream-account-#{@account.identity.id}"}
             icon="hero-pencil-square"
-            label="Rename"
+            label={gettext("Rename")}
             phx-click="open_rename_account"
             phx-value-id={@account.identity.id}
             disabled={@assignment_unavailable_reason != nil or @account.identity.status == "deleted"}
@@ -673,7 +692,7 @@ defmodule CodexPoolerWeb.Admin.UpstreamPageComponents.AccountCard do
           <AdminComponents.dropdown_action_item
             id={"pause-upstream-account-#{@account.identity.id}"}
             icon="hero-pause"
-            label="Pause"
+            label={gettext("Pause")}
             variant={:warning}
             phx-click="pause_account"
             phx-value-id={@account.identity.id}
@@ -685,7 +704,7 @@ defmodule CodexPoolerWeb.Admin.UpstreamPageComponents.AccountCard do
           <AdminComponents.dropdown_action_item
             id={"reactivate-upstream-account-#{@account.identity.id}"}
             icon="hero-play"
-            label="Reactivate"
+            label={gettext("Reactivate")}
             variant={:positive}
             phx-click="reactivate_account"
             phx-value-id={@account.identity.id}
@@ -697,7 +716,7 @@ defmodule CodexPoolerWeb.Admin.UpstreamPageComponents.AccountCard do
           <AdminComponents.dropdown_action_item
             id={"replace-auth-json-upstream-account-#{@account.identity.id}"}
             icon="hero-document-arrow-up"
-            label="Replace auth.json"
+            label={gettext("Replace auth.json")}
             phx-click="open_import_auth_json"
             phx-value-pool-id={@recovery_default_pool_id}
           />
@@ -706,7 +725,7 @@ defmodule CodexPoolerWeb.Admin.UpstreamPageComponents.AccountCard do
           <AdminComponents.dropdown_action_item
             id={"oauth-relink-upstream-account-#{@account.identity.id}"}
             icon="hero-link"
-            label="Relink account"
+            label={gettext("Relink account")}
             phx-click="open_oauth_relink"
             phx-value-id={@account.identity.id}
             disabled={!@oauth_relink_available?}
@@ -718,23 +737,23 @@ defmodule CodexPoolerWeb.Admin.UpstreamPageComponents.AccountCard do
             :if={@recovery_reinvite_path}
             id={"reinvite-upstream-account-#{@account.identity.id}"}
             icon="hero-user-plus"
-            label="Reinvite account"
+            label={gettext("Reinvite account")}
             navigate={@recovery_reinvite_path}
           />
           <AdminComponents.dropdown_action_item
             :if={!@recovery_reinvite_path}
             id={"reinvite-upstream-account-#{@account.identity.id}"}
             icon="hero-user-plus"
-            label="Reinvite account"
+            label={gettext("Reinvite account")}
             disabled
-            title="Assign this account to a visible Pool before creating a reinvite."
+            title={gettext("Assign this account to a visible Pool before creating a reinvite.")}
           />
         </li>
         <li :if={@account.identity.status != "deleted"}>
           <AdminComponents.dropdown_action_item
             id={"refresh-upstream-account-#{@account.identity.id}"}
             icon="hero-arrow-path"
-            label="Refresh token"
+            label={gettext("Refresh token")}
             phx-click="refresh_account"
             phx-value-id={@account.identity.id}
             disabled={@assignment_unavailable_reason != nil or !refreshable?(@account.identity.status)}
@@ -745,10 +764,21 @@ defmodule CodexPoolerWeb.Admin.UpstreamPageComponents.AccountCard do
           <AdminComponents.dropdown_action_item
             id={"provider-credits-policy-upstream-account-#{@account.identity.id}"}
             icon="hero-currency-dollar"
-            label="Provider credits"
+            label={gettext("Provider credits")}
             phx-click={JS.push_focus() |> JS.push("open_provider_credits_policy")}
             phx-value-id={@account.identity.id}
             aria-controls="provider-credits-policy-dialog"
+            aria-haspopup="dialog"
+          />
+        </li>
+        <li :if={Map.get(@account, :can_manage_provider_credits?, false) and @account.identity.status != "deleted"}>
+          <AdminComponents.dropdown_action_item
+            id={"usage-cap-policy-upstream-account-#{@account.identity.id}"}
+            icon="hero-chart-bar"
+            label={gettext("Usage cap")}
+            phx-click={JS.push_focus() |> JS.push("open_usage_cap_policy")}
+            phx-value-id={@account.identity.id}
+            aria-controls="usage-cap-policy-dialog"
             aria-haspopup="dialog"
           />
         </li>
@@ -756,7 +786,7 @@ defmodule CodexPoolerWeb.Admin.UpstreamPageComponents.AccountCard do
           <AdminComponents.dropdown_action_item
             id={"reconcile-upstream-account-#{@account.identity.id}"}
             icon="hero-arrow-path"
-            label="Refresh quota"
+            label={gettext("Refresh quota")}
             phx-click="reconcile_account"
             phx-value-id={@account.identity.id}
             disabled={!refreshable?(@account.identity.status)}
@@ -766,8 +796,11 @@ defmodule CodexPoolerWeb.Admin.UpstreamPageComponents.AccountCard do
           <AdminComponents.dropdown_action_item
             id={"saved-reset-policy-upstream-account-#{@account.identity.id}"}
             icon="hero-building-library-micro"
-            label="Saved resets"
+            label={gettext("Saved resets")}
             phx-click="open_saved_reset_policy"
+            aria-controls="saved-reset-policy-dialog"
+            aria-haspopup="dialog"
+            data-bank-return-focus={"upstream-account-actions-menu-#{@account.identity.id}"}
             phx-value-id={@account.identity.id}
             disabled={@assignment_unavailable_reason != nil or @account.identity.status == "deleted"}
             title={@assignment_unavailable_reason}
@@ -777,7 +810,7 @@ defmodule CodexPoolerWeb.Admin.UpstreamPageComponents.AccountCard do
           <AdminComponents.dropdown_action_item
             id={"delete-upstream-account-#{@account.identity.id}"}
             icon="hero-trash"
-            label="Delete"
+            label={gettext("Delete")}
             variant={:danger}
             phx-click="open_delete_account"
             phx-value-id={@account.identity.id}
@@ -791,12 +824,12 @@ defmodule CodexPoolerWeb.Admin.UpstreamPageComponents.AccountCard do
   end
 
   defp delete_unavailable_reason(%{deletion_state: :in_progress}),
-    do: "Account deletion is already in progress."
+    do: gettext("Account deletion is already in progress.")
 
   defp delete_unavailable_reason(%{can_delete?: true}), do: nil
 
   defp delete_unavailable_reason(_account),
-    do: "You do not have permission to permanently delete this account."
+    do: gettext("You do not have permission to permanently delete this account.")
 
   defp actions_menu_title(%{identity: %{status: "deleted"}} = account),
     do: delete_unavailable_reason(account)
@@ -816,27 +849,27 @@ defmodule CodexPoolerWeb.Admin.UpstreamPageComponents.AccountCard do
       id={account_plan_label_id(@account, @account_index)}
       label={@account.plan_label}
       class="self-center"
-      aria-label={"Account plan: #{@account.plan_label}"}
+      aria-label={gettext("Account plan: %{plan}", plan: @account.plan_label)}
     />
     <AdminComponents.diagnostic_popover
       :if={!@account.plan_reported?}
       id={account_plan_label_id(@account, @account_index)}
-      label="Account did not report plan or quota details"
-      title="Plan and quota not reported"
-      description="This account did not report plan or quota details. Routing still depends on separate quota evidence before dispatch."
+      label={gettext("Account did not report plan or quota details")}
+      title={gettext("Plan and quota not reported")}
+      description={gettext("This account did not report plan or quota details. Routing still depends on separate quota evidence before dispatch.")}
       placement={:end}
     />
     """
   end
 
-  defp pool_assignment_summary_label([_assignment]), do: "1 routing lane"
-  defp pool_assignment_summary_label(assignments), do: "#{length(assignments)} routing lanes"
+  defp pool_assignment_summary_label(assignments),
+    do: ngettext("%{count} routing lane", "%{count} routing lanes", length(assignments))
 
   # The footer cell below already carries the window's token total, so the
   # panel summary adds what nothing else shows: the settled spend.
   defp tokens_panel_summary(leaderboard) do
     total_cost_micros = leaderboard |> Enum.map(& &1.cost_micros) |> Enum.sum()
-    "#{model_count_label(length(leaderboard))}, #{Format.money_from_micros(total_cost_micros)}"
+    ngettext("%{count} model, %{cost}", "%{count} models, %{cost}", length(leaderboard), cost: Format.money_from_micros(total_cost_micros))
   end
 
   # A leaderboard of the account's models over the trailing five minutes: one
@@ -907,18 +940,13 @@ defmodule CodexPoolerWeb.Admin.UpstreamPageComponents.AccountCard do
   defp model_dom_id(model_id),
     do: model_id |> String.replace(~r/[^A-Za-z0-9_-]+/, "-") |> String.slice(0, 80)
 
-  defp model_count_label(1), do: "1 model"
+  defp tokens_panel_trigger_label(:tokens), do: gettext("Show quota status")
+  defp tokens_panel_trigger_label(_panel_view), do: gettext("Show model usage for the last 5 minutes")
 
-  defp model_count_label(count) when is_integer(count) and count >= 0,
-    do: "#{count} models"
-
-  defp tokens_panel_trigger_label(:tokens), do: "Show quota status"
-  defp tokens_panel_trigger_label(_panel_view), do: "Show model usage for the last 5 minutes"
-
-  defp pools_panel_trigger_label(:pools, _assignments), do: "Show quota status"
+  defp pools_panel_trigger_label(:pools, _assignments), do: gettext("Show quota status")
 
   defp pools_panel_trigger_label(_panel_view, assignments),
-    do: "Show Pool assignments: #{assignment_count_label(assignments)}"
+    do: gettext("Show Pool assignments: %{count_label}", count_label: assignment_count_label(assignments))
 
   # The open panel keeps its trigger cell in the hover tint, so the footer
   # shows which panel the card body is currently disclosing.
@@ -959,10 +987,10 @@ defmodule CodexPoolerWeb.Admin.UpstreamPageComponents.AccountCard do
   defp routing_readiness(_account) do
     %{
       state: "unavailable",
-      label: "Routing unavailable",
+      label: gettext("Routing unavailable"),
       tone: :warning,
       routing_ready_now?: false,
-      reason: "Routing readiness is unavailable for this upstream account.",
+      reason: gettext("Routing readiness is unavailable for this upstream account."),
       reason_code: "routing_readiness_unavailable",
       recovery_action: nil
     }
@@ -975,8 +1003,8 @@ defmodule CodexPoolerWeb.Admin.UpstreamPageComponents.AccountCard do
        ) do
     %{
       id: "upstream-account-#{id}-refresh-failed-warning",
-      title: "Token refresh failed",
-      body: "This account is excluded from runtime routing until token refresh succeeds or credentials are relinked.",
+      title: gettext("Token refresh failed"),
+      body: gettext("This account is excluded from runtime routing until token refresh succeeds or credentials are relinked."),
       reason: lifecycle_reason(account)
     }
   end
@@ -987,8 +1015,8 @@ defmodule CodexPoolerWeb.Admin.UpstreamPageComponents.AccountCard do
        ) do
     %{
       id: "upstream-account-#{id}-reauth-warning",
-      title: "Reauthentication required",
-      body: "This account is excluded from routing until credentials are replaced.",
+      title: gettext("Reauthentication required"),
+      body: gettext("This account is excluded from routing until credentials are replaced."),
       reason: lifecycle_reason(account)
     }
   end
@@ -998,7 +1026,7 @@ defmodule CodexPoolerWeb.Admin.UpstreamPageComponents.AccountCard do
   @spec lifecycle_reason(map()) :: String.t() | nil
   defp lifecycle_reason(%{reauth_reason_message: message, reauth_reason_code: code})
        when is_binary(message) and message != "" do
-    "#{code || "token refresh failed"} - #{message}"
+    gettext("%{code} - %{message}", code: code || gettext("token refresh failed"), message: message)
   end
 
   defp lifecycle_reason(%{reauth_reason_code: code}) when is_binary(code) and code != "", do: code
@@ -1006,12 +1034,12 @@ defmodule CodexPoolerWeb.Admin.UpstreamPageComponents.AccountCard do
 
   @spec workspace_context_label(map()) :: String.t()
   defp workspace_context_label(%{workspace_label: label}) when is_binary(label) and label != "",
-    do: "Workspace " <> label
+    do: gettext("Workspace %{label}", label: label)
 
   defp workspace_context_label(%{workspace_ref: "legacy"}), do: ""
 
   defp workspace_context_label(%{workspace_ref: ref}) when is_binary(ref) and ref != "",
-    do: "Workspace " <> ref
+    do: gettext("Workspace %{label}", label: ref)
 
   defp workspace_context_label(_account), do: ""
 
@@ -1019,20 +1047,17 @@ defmodule CodexPoolerWeb.Admin.UpstreamPageComponents.AccountCard do
   defp workspace_context_title(%{workspace_ref: "legacy"}), do: nil
 
   defp workspace_context_title(%{workspace_ref: ref}) when is_binary(ref) and ref != "",
-    do: "Workspace reference " <> ref
+    do: gettext("Workspace reference %{ref}", ref: ref)
 
   defp workspace_context_title(_account), do: nil
 
-  defp account_status_label(%{deletion_state: :in_progress}), do: "Deletion in progress"
-  defp account_status_label(%{deletion_state: :failed}), do: "Deletion failed - retry Delete"
+  defp account_status_label(%{deletion_state: :in_progress}), do: gettext("Deletion in progress")
+  defp account_status_label(%{deletion_state: :failed}), do: gettext("Deletion failed - retry Delete")
 
-  defp account_status_label(%{identity: %{status: status}}) when is_binary(status) do
-    status
-    |> String.replace("_", " ")
-    |> String.capitalize()
-  end
+  defp account_status_label(%{identity: %{status: status}}) when is_binary(status),
+    do: CockpitFormatting.humanize_state(status)
 
-  defp account_status_label(_account), do: "Unknown"
+  defp account_status_label(_account), do: gettext("Unknown")
 
   defp reported_quota_limits(quota_limits) when is_list(quota_limits) do
     Enum.filter(quota_limits, &reported_quota_limit?/1)
@@ -1062,9 +1087,8 @@ defmodule CodexPoolerWeb.Admin.UpstreamPageComponents.AccountCard do
   defp account_plan_label_id(account, _index),
     do: "upstream-account-#{account.identity.id}-plan-label"
 
-  defp assignment_count_label([]), do: "No Pools"
-  defp assignment_count_label([_assignment]), do: "1 Pool"
-  defp assignment_count_label(assignments), do: "#{length(assignments)} Pools"
+  defp assignment_count_label([]), do: gettext("No Pools")
+  defp assignment_count_label(assignments), do: ngettext("%{count} Pool", "%{count} Pools", length(assignments))
 
   # Settled tokens this account routed toward the assignment's Pool in the
   # last 5 minutes — same window and ledger rows as the token burn indicator.
@@ -1083,18 +1107,20 @@ defmodule CodexPoolerWeb.Admin.UpstreamPageComponents.AccountCard do
   defp assignment_traffic_title(%{pool_label: pool_label} = assignment) do
     case assignment_recent_traffic(assignment) do
       %{request_count: 0} ->
-        "No requests toward #{pool_label} in the last 5 minutes."
+        gettext("No requests toward %{pool} in the last 5 minutes.", pool: pool_label)
 
       %{tokens: tokens, request_count: requests, unknown_request_count: 0} ->
-        "Last 5m toward #{pool_label}: #{Format.token_count(tokens)} settled tokens across #{request_count_label(requests)}."
+        gettext("Last 5m toward %{pool}: %{tokens} across %{requests}.", pool: pool_label, tokens: settled_token_count_label(tokens), requests: request_count_label(requests))
 
       %{tokens: tokens, request_count: requests, unknown_request_count: unknown} ->
-        "Last 5m toward #{pool_label}: #{Format.token_count(tokens)} settled tokens across #{request_count_label(requests)}; usage still missing for #{request_count_label(unknown)}."
+        gettext("Last 5m toward %{pool}: %{tokens} across %{requests}; usage still missing for %{missing}.", pool: pool_label, tokens: settled_token_count_label(tokens), requests: request_count_label(requests), missing: request_count_label(unknown))
     end
   end
 
-  defp request_count_label(1), do: "1 request"
-  defp request_count_label(count), do: "#{count} requests"
+  defp request_count_label(count), do: ngettext("%{count} request", "%{count} requests", count)
+
+  defp settled_token_count_label(tokens),
+    do: ngettext("%{tokens} settled token", "%{tokens} settled tokens", tokens, tokens: Format.token_count(tokens))
 
   defp assignment_recent_traffic(assignment) do
     Map.get(assignment, :recent_traffic) ||
@@ -1102,22 +1128,22 @@ defmodule CodexPoolerWeb.Admin.UpstreamPageComponents.AccountCard do
   end
 
   defp recent_token_count_label(%{token_burn: %{usage_state: :unknown}}),
-    do: "Usage unavailable"
+    do: gettext("Usage unavailable")
 
   defp recent_token_count_label(%{token_burn: %{usage_state: :partial, recent_tokens: tokens}})
        when is_integer(tokens) and tokens >= 0 do
-    "#{Format.token_count(tokens)}+ tokens"
+    ngettext("%{tokens}+ token", "%{tokens}+ tokens", tokens, tokens: Format.token_count(tokens))
   end
 
   defp recent_token_count_label(%{token_burn: %{recent_tokens: tokens}})
        when is_integer(tokens) and tokens >= 0 do
-    "#{Format.token_count(tokens)} tokens"
+    ngettext("%{tokens} token", "%{tokens} tokens", tokens, tokens: Format.token_count(tokens))
   end
 
-  defp recent_token_count_label(_account), do: "0 tokens"
+  defp recent_token_count_label(_account), do: ngettext("%{count} token", "%{count} tokens", 0)
 
   defp token_burn_title(%{token_burn: %{title: title}}) when is_binary(title), do: title
-  defp token_burn_title(_account), do: "Token usage in the last 5 minutes"
+  defp token_burn_title(_account), do: gettext("Token usage in the last 5 minutes")
 
   defp recent_request_count_label(%{token_burn: %{recent_requests: requests}})
        when is_integer(requests) and requests >= 0 do
@@ -1180,10 +1206,10 @@ defmodule CodexPoolerWeb.Admin.UpstreamPageComponents.AccountCard do
 
   @spec oauth_relink_unavailable_reason(map()) :: String.t() | nil
   defp oauth_relink_unavailable_reason(%{identity: %{status: "deleted"}}),
-    do: "Deleted accounts cannot be relinked."
+    do: gettext("Deleted accounts cannot be relinked.")
 
   defp oauth_relink_unavailable_reason(%{assignments: []}),
-    do: "Assign this account to a visible Pool before relinking."
+    do: gettext("Assign this account to a visible Pool before relinking.")
 
   defp oauth_relink_unavailable_reason(_account), do: nil
 

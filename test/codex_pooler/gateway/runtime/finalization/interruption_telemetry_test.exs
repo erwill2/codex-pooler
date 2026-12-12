@@ -46,7 +46,7 @@ defmodule CodexPooler.Gateway.Runtime.Finalization.InterruptionTelemetryTest do
 
   test "cleanup worker emits each expired-owner interruption after commit exactly once" do
     fixtures =
-      for mode <- [:active_attempt, :legacy_attempt, :without_attempt] do
+      for mode <- [:active_attempt, :without_attempt] do
         fixture = committed_interruption_fixture!(mode)
         expire_owner!(fixture)
         fixture
@@ -69,18 +69,43 @@ defmodule CodexPooler.Gateway.Runtime.Finalization.InterruptionTelemetryTest do
         assert committed_interruption_state(fixture).turn_status == "interrupted"
       end
 
-      [dead, legacy, _unattempted] = fixtures
+      [dead, _unattempted] = fixtures
 
       assert run_unboxed(fn -> Repo.get!(Request, dead.request.id).last_error_code end) ==
                "dead_execution_recovered"
-
-      assert run_unboxed(fn -> Repo.get!(Request, legacy.request.id).last_error_code end) ==
-               "owner_unavailable"
 
       refute_received {:stream_outcome, _}
       assert run_unboxed(fn -> perform_job(RuntimeStateCleanupWorker, %{}) end) == :ok
       refute_received {:stream_outcome, _}
     end)
+  end
+
+  test "cleanup worker emits nothing for an expired legacy executor without durable authority" do
+    fixture = committed_interruption_fixture!(:legacy_attempt)
+    expire_owner!(fixture)
+
+    before =
+      run_unboxed(fn ->
+        {Repo.get!(Request, fixture.request.id), Repo.get!(Attempt, fixture.attempt.id), Repo.get!(CodexTurn, fixture.turn.id), Repo.get!(CodexSession, fixture.session.id), Repo.get_by!(BridgeOwnerLease, codex_session_id: fixture.session.id), Repo.all(from e in LedgerEntry, where: e.request_id == ^fixture.request.id, order_by: e.id)}
+      end)
+
+    capture_outcomes(fn ->
+      log =
+        ExUnit.CaptureLog.capture_log(fn ->
+          assert {:error, {:runtime_state_cleanup_steps_failed, [:gateway_runtime], summary}} = run_unboxed(fn -> perform_job(RuntimeStateCleanupWorker, %{}) end)
+          assert summary.expired_owner_sessions_failed == 1
+          assert summary.expired_owner_sessions_recovered == 0
+        end)
+
+      assert log =~ ":owner_unavailable"
+      refute_received {:stream_outcome, _}
+      refute_received {:stream_outcome_transaction, _}
+    end)
+
+    assert before ==
+             run_unboxed(fn ->
+               {Repo.get!(Request, fixture.request.id), Repo.get!(Attempt, fixture.attempt.id), Repo.get!(CodexTurn, fixture.turn.id), Repo.get!(CodexSession, fixture.session.id), Repo.get_by!(BridgeOwnerLease, codex_session_id: fixture.session.id), Repo.all(from e in LedgerEntry, where: e.request_id == ^fixture.request.id, order_by: e.id)}
+             end)
   end
 
   test "cleanup worker recovery inside a rolled-back caller transaction emits nothing" do
@@ -272,9 +297,9 @@ defmodule CodexPooler.Gateway.Runtime.Finalization.InterruptionTelemetryTest do
     # `release_unattempted_request!/6`'s `Repo.get_by!(LedgerEntry, ...)` raises
     # `Ecto.NoResultsError` — past `rollback_interrupted_accounting/4`, which
     # never runs, and past both of that function's clauses, neither of which
-    # rescues. Nothing between here and `RuntimeStateCleanup.run_step/2`'s
-    # rescue catches it, which is why the failure reads `{:raised,
-    # :gateway_runtime, _}` and not `{:interrupt_accounting_failed, _}`. Two
+    # rescues. RuntimeCleanup's per-candidate boundary now catches the raise
+    # after its transaction rolls back, preserving `{:raised, Ecto.NoResultsError}`
+    # rather than `{:interrupt_accounting_failed, _}`. Two
     # reviews read this comment as the accounting-rollback path because the
     # error assertion was loose enough not to tell them apart.
     #
@@ -304,16 +329,17 @@ defmodule CodexPooler.Gateway.Runtime.Finalization.InterruptionTelemetryTest do
 
     log =
       ExUnit.CaptureLog.capture_log(fn ->
-        assert {:error, {:runtime_state_cleanup_steps_failed, [:gateway_runtime], _summary}} =
+        assert {:error, {:runtime_state_cleanup_steps_failed, [:gateway_runtime], summary}} =
                  run_unboxed(fn -> perform_job(RuntimeStateCleanupWorker, %{}) end)
+
+        assert summary.expired_owner_sessions_failed == 1
+        assert summary.expired_owner_sessions_recovered == 0
       end)
 
-    # Which failure, not just that one happened. `run_step/2`'s rescue is the
-    # only producer of `{:raised, name, _}`; a step that returned an error
-    # instead — `rollback_interrupted_accounting/4` reaching its own
-    # `{:interrupt_accounting_failed, _}` — reports a different shape here.
+    # Pin the raised class, not only the failed phase. Per-candidate isolation
+    # must retain the cause without including the exception's query or payload.
     assert log =~ "runtime state cleanup step gateway_runtime failed"
-    assert log =~ "{:raised, :gateway_runtime,"
+    assert log =~ "{:raised, Ecto.NoResultsError}"
     assert log =~ "Ecto.NoResultsError"
     refute log =~ "expected at least one result but got none"
     refute log =~ "interrupt_accounting_failed"
@@ -342,8 +368,8 @@ defmodule CodexPooler.Gateway.Runtime.Finalization.InterruptionTelemetryTest do
     # session's in-progress turns FIRST, so `recover_dead_request_execution/2`
     # raises out of `RequestLifecycle.lock_finalization_rows/2` before any turn
     # is interrupted. `recover_dead_request_execution/2` handles `{:error, _}`
-    # and not a raise, and nothing below `RuntimeStateCleanup.run_step/2`
-    # rescues, so the exception travels the whole way. Nothing is emitted
+    # and not a raise. RuntimeCleanup contains the exception at its candidate
+    # boundary and reports its class. Nothing is emitted
     # because nothing reached the code that builds a marker.
     #
     # So this test never exercised the interruption's accounting handling at
@@ -352,17 +378,21 @@ defmodule CodexPooler.Gateway.Runtime.Finalization.InterruptionTelemetryTest do
     # rollback" and its error tuple was loose enough to agree with anything.
     # findings#195 row 195-127, the same class as 195-103 one test over.
     fixture = committed_interruption_fixture!(:accounting_failure)
+    CodexPooler.ExecutionProofSupport.publish_committed_terminal!(fixture.attempt)
     expire_owner!(fixture)
 
     capture_outcomes(fn ->
       log =
         ExUnit.CaptureLog.capture_log(fn ->
-          assert {:error, {:runtime_state_cleanup_steps_failed, [:gateway_runtime], _summary}} =
+          assert {:error, {:runtime_state_cleanup_steps_failed, [:gateway_runtime], summary}} =
                    run_unboxed(fn -> perform_job(RuntimeStateCleanupWorker, %{}) end)
+
+          assert summary.expired_owner_sessions_failed == 1
+          assert summary.expired_owner_sessions_recovered == 0
         end)
 
       assert log =~ "runtime state cleanup step gateway_runtime failed"
-      assert log =~ "{:raised, :gateway_runtime,"
+      assert log =~ "{:raised, Ecto.NoResultsError}"
       assert log =~ "Ecto.NoResultsError"
       refute log =~ "expected at least one result but got none"
       refute log =~ "CodexPooler.Accounting.LedgerEntry"

@@ -6,6 +6,7 @@ defmodule CodexPooler.Gateway.Runtime.Service do
   alias CodexPooler.Access
   alias CodexPooler.Accounting
   alias CodexPooler.Accounting.ClientRetry
+  alias CodexPooler.Accounting.RequestLifecycle.DeadExecutionResendRecovery
   alias CodexPooler.Accounting.RequestLifecycle.Reservation, as: RequestReservation
   alias CodexPooler.Catalog
   alias CodexPooler.Catalog.Model
@@ -13,9 +14,12 @@ defmodule CodexPooler.Gateway.Runtime.Service do
   alias CodexPooler.Gateway.Denials
   alias CodexPooler.Gateway.Payloads.NativeCodexTurnMetadata
   alias CodexPooler.Gateway.Payloads.NativeHttpTurnIdentity
+  alias CodexPooler.Gateway.Payloads.NativeMailboxContinuation
+  alias CodexPooler.Gateway.Payloads.NativeTurnContinuation
   alias CodexPooler.Gateway.Payloads.RequestOptions
   alias CodexPooler.Gateway.Payloads.RequestOptions.ResetProbe
   alias CodexPooler.Gateway.Payloads.TranscriptionPayload
+  alias CodexPooler.Gateway.Payloads.WebsocketTurnIdentity
   alias CodexPooler.Gateway.Persistence.CodexSession
   alias CodexPooler.Gateway.Persistence.SessionContinuity, as: PersistenceSessionContinuity
   alias CodexPooler.Gateway.Persistence.SessionContinuity.Aliases, as: SessionAliases
@@ -112,7 +116,8 @@ defmodule CodexPooler.Gateway.Runtime.Service do
           required(:candidates) => list(),
           required(:route_state) => RouteState.t(),
           required(:turn_claim) => CodexPooler.Accounting.Request.t() | nil,
-          optional(:authorized_correlation_id) => String.t() | nil
+          optional(:authorized_correlation_id) => String.t() | nil,
+          optional(:prepared_native_payloads) => CodexPooler.Gateway.Runtime.Dispatch.PreparedNativePayloads.t() | nil
         }
   @typep session_routable_result ::
            {:ok, map(), list(), opts(), RouteState.t()} | {:error, term()} | {:error, term(), opts()}
@@ -361,81 +366,98 @@ defmodule CodexPooler.Gateway.Runtime.Service do
     policy = request_options.routing.api_key_policy
 
     cond do
-      match?(%RuntimeAdmissionProof{kind: :native_replay}, runtime_admission_proof(validation)) or
-        request_options.payload_context.masked_image_request? or
-        native_image_request?(endpoint, request_options) or
-        endpoint == "/backend-api/transcribe" or
-        SessionContinuity.hard_pinned_continuity?(request_options, requested_model) or
-        is_binary(policy.enforced_model_identifier) or
-          CandidateEligibility.policy_visible_models([requested_model], policy) == [] ->
+      fallback_blocked?(requested_model, endpoint, request_options, validation) ->
         context
 
       available_model_candidates(context, requested_model, auth, endpoint, payload, request_options) != [] ->
         context
 
       true ->
-        context.visible_models
-        |> CandidateEligibility.policy_visible_models(policy)
-        |> Enum.reject(&(&1.id == requested_model.id))
-        |> Enum.map(fn model ->
-          {model, available_model_candidates(context, model, auth, endpoint, payload, request_options)}
-        end)
-        |> Enum.reject(fn {_model, candidates} -> candidates == [] end)
-        |> Enum.sort_by(fn {model, candidates} -> fallback_model_rank(model, candidates) end)
-        |> List.first()
-        |> case do
-          {%Model{} = fallback, _candidates} ->
-            %{context | visible_model: fallback, effective_model: fallback.exposed_model_id, candidate_snapshots: Map.get(context.candidates_by_model_id, fallback.id, [])}
-
-          nil ->
-            context
-        end
+        select_fallback_model_context(context, requested_model, policy, auth, endpoint, payload, request_options)
     end
   end
 
   defp maybe_fallback_model_context(context, _auth, _endpoint, _payload, _request_options, _validation),
     do: context
 
+  defp fallback_blocked?(requested_model, endpoint, request_options, validation) do
+    policy = request_options.routing.api_key_policy
+
+    match?(%RuntimeAdmissionProof{kind: :native_replay}, runtime_admission_proof(validation)) or
+      request_options.payload_context.masked_image_request? or
+      native_image_request?(endpoint, request_options) or
+      endpoint == "/backend-api/transcribe" or
+      SessionContinuity.hard_pinned_continuity?(request_options, requested_model) or
+      is_binary(policy.enforced_model_identifier) or
+      CandidateEligibility.policy_visible_models([requested_model], policy) == []
+  end
+
+  defp select_fallback_model_context(context, requested_model, policy, auth, endpoint, payload, request_options) do
+    context.visible_models
+    |> CandidateEligibility.policy_visible_models(policy)
+    |> Enum.reject(&(&1.id == requested_model.id))
+    |> Enum.map(fn model ->
+      {model, available_model_candidates(context, model, auth, endpoint, payload, request_options)}
+    end)
+    |> Enum.reject(fn {_model, candidates} -> candidates == [] end)
+    |> Enum.sort_by(fn {model, candidates} -> fallback_model_rank(model, candidates) end)
+    |> List.first()
+    |> case do
+      {%Model{} = fallback, _candidates} ->
+        %{
+          context
+          | visible_model: fallback,
+            effective_model: fallback.exposed_model_id,
+            candidate_snapshots: Map.get(context.candidates_by_model_id, fallback.id, [])
+        }
+
+      nil ->
+        context
+    end
+  end
+
   defp available_model_candidates(context, model, auth, endpoint, payload, request_options) do
     candidates = Map.get(context.candidates_by_model_id, model.id, [])
 
-    if model.supports_responses and
-         (not RequestOptions.upstream_streaming?(request_options, payload) or
-            model.supports_streaming) and candidates != [] do
-      case CandidateEligibility.filter_runtime_compatible_candidates(
-             CandidateEligibility.FilterInput.new(%{
-               auth: auth,
-               model: model,
-               endpoint: endpoint,
-               payload: payload,
-               request_options: request_options,
-               candidates: candidates
-             })
-           ) do
-        {:ok, compatible} ->
-          quota_available_ids =
-            PartitionRoutability.routable_assignment_ids_by_model_id(
-              [model],
-              %{model.id => compatible},
-              request_options
-            )
-            |> Map.get(model.id, MapSet.new())
-
-          Enum.filter(compatible, fn {assignment, _identity} ->
-            MapSet.member?(quota_available_ids, assignment.id) and
-              CircuitState.eligible?(
-                auth,
-                model,
-                assignment,
-                RequestOptions.route_class(request_options)
-              )
-          end)
-
-        {:error, _reason} ->
-          []
-      end
+    if model_supports_request_shape?(model, request_options, payload) and candidates != [] do
+      filter_fallback_candidates(model, candidates, auth, endpoint, payload, request_options)
     else
       []
+    end
+  end
+
+  defp model_supports_request_shape?(model, request_options, payload) do
+    model.supports_responses and
+      (not RequestOptions.upstream_streaming?(request_options, payload) or model.supports_streaming)
+  end
+
+  defp filter_fallback_candidates(model, candidates, auth, endpoint, payload, request_options) do
+    input =
+      CandidateEligibility.FilterInput.new(%{
+        auth: auth,
+        model: model,
+        endpoint: endpoint,
+        payload: payload,
+        request_options: request_options,
+        candidates: candidates
+      })
+
+    case CandidateEligibility.filter_runtime_compatible_candidates(input) do
+      {:ok, compatible} ->
+        quota_available_ids =
+          [model]
+          |> PartitionRoutability.routable_assignment_ids_by_model_id(%{model.id => compatible}, request_options)
+          |> Map.get(model.id, MapSet.new())
+
+        route_class = RequestOptions.route_class(request_options)
+
+        Enum.filter(compatible, fn {assignment, _identity} ->
+          MapSet.member?(quota_available_ids, assignment.id) and
+            CircuitState.eligible?(auth, model, assignment, route_class)
+        end)
+
+      {:error, _reason} ->
+        []
     end
   end
 
@@ -539,32 +561,10 @@ defmodule CodexPooler.Gateway.Runtime.Service do
        ) do
     case before_dispatch("pre_dispatch", fn -> PreDispatch.prepare(auth, endpoint, payload, request_options, model, visible_model_data, validation) end) do
       {:ok, prepared} ->
-        case claim_prepared_turn(auth, model, payload, endpoint, prepared, validation) do
-          {:ok, turn_claim, authorized_correlation_id} ->
-            execute_session_routable_model(%{
-              auth: auth,
-              endpoint: endpoint,
-              payload: payload,
-              request_options: prepared.request_options,
-              model: model,
-              candidates: prepared.candidates,
-              route_state: prepared.route_state,
-              turn_claim: turn_claim,
-              authorized_correlation_id: authorized_correlation_id
-            })
+        execute_prepared_turn(auth, model, payload, endpoint, prepared, validation)
 
-          {:error, %{code: :duplicate_request} = reason} ->
-            websocket_turn_claim_duplicate(prepared.request_options, reason)
-
-          # The claim rolled back; an admitted compaction must not keep the
-          # owner waiting for a turn that will not run.
-          {:error, %{code: "service_unavailable"} = reason} ->
-            clear_native_compaction_admission(prepared.request_options)
-            {:error, reason}
-
-          {:error, reason} ->
-            {:error, reason}
-        end
+      {:native_websocket_oversized, bytes, prepared_options} ->
+        refuse_oversized_native_websocket(auth, model, endpoint, payload, prepared_options, bytes)
 
       # Not recorded as a denied request: the record needs the database that
       # just failed (findings#206 row 206-368).
@@ -576,6 +576,50 @@ defmodule CodexPooler.Gateway.Runtime.Service do
 
       {:error, %{code: _code} = reason} ->
         log_gateway_denial(denial_context(auth, model, reason, endpoint, payload, request_options))
+    end
+  end
+
+  defp execute_prepared_turn(auth, model, payload, endpoint, prepared, validation) do
+    case claim_prepared_turn(auth, model, payload, endpoint, prepared, validation) do
+      {:ok, turn_claim, authorized_correlation_id} ->
+        execute_session_routable_model(%{
+          auth: auth,
+          endpoint: endpoint,
+          payload: payload,
+          request_options: prepared.request_options,
+          model: model,
+          candidates: prepared.candidates,
+          route_state: prepared.route_state,
+          prepared_native_payloads: Map.get(prepared, :prepared_native_payloads),
+          turn_claim: turn_claim,
+          authorized_correlation_id: authorized_correlation_id
+        })
+
+      {:error, %{code: :duplicate_request} = reason} ->
+        websocket_turn_claim_duplicate(prepared.request_options, reason, payload)
+
+      # The claim rolled back; an admitted compaction must not keep the
+      # owner waiting for a turn that will not run.
+      {:error, %{code: "service_unavailable"} = reason} ->
+        clear_native_compaction_admission(prepared.request_options)
+        {:error, reason}
+
+      {:error, reason} ->
+        {:error, reason}
+    end
+  end
+
+  defp refuse_oversized_native_websocket(auth, model, endpoint, payload, options, bytes) do
+    refusal = error(413, "websocket_message_too_large", "request exceeds the upstream websocket message limit")
+
+    with :ok <- DirectCleanup.ready(options),
+         {:ok, :native_websocket_size_recovery} <-
+           Denials.record_native_websocket_size_recovery(denial_context(auth, model, refusal, endpoint, payload, options), bytes) do
+      {:error, Map.put(error(502, "upstream_request_failed", "request exceeds the upstream websocket message limit"), :native_websocket_disposition, :size_recovery)}
+    else
+      {:error, :missing_window} -> {:error, refusal}
+      {:error, :cancelled} -> {:error, error(499, "client_disconnected", "request cancelled before admission")}
+      {:error, _reason} -> {:error, error(503, "service_unavailable", "request admission is unavailable")}
     end
   end
 
@@ -751,6 +795,7 @@ defmodule CodexPooler.Gateway.Runtime.Service do
       model: model,
       candidates: candidates,
       route_state: route_state,
+      prepared_native_payloads: Map.get(context, :prepared_native_payloads),
       turn_claim: turn_claim
     })
   end
@@ -772,22 +817,13 @@ defmodule CodexPooler.Gateway.Runtime.Service do
            request_options: request_options,
            model: model,
            turn_claim: turn_claim
-         }
+         } = context
        ) do
     case result do
       {:ok, reserved, candidates, request_options, route_state} ->
         case DirectCleanup.ready(request_options) do
           :ok ->
-            dispatch_candidates(
-              auth,
-              endpoint,
-              payload,
-              model,
-              reserved,
-              candidates,
-              request_options,
-              route_state
-            )
+            dispatch_candidates(context, reserved, candidates, request_options, route_state)
 
           {:error, :cancelled} ->
             {:error, error(499, "client_disconnected", "request cancelled before dispatch")}
@@ -1246,13 +1282,17 @@ defmodule CodexPooler.Gateway.Runtime.Service do
         replay_intent_result(:fresh, authorization_binding, nil)
 
       :none ->
-        classify_client_retry_intent(
-          locked_session,
-          authorization.api_key,
-          model,
-          context,
-          authorization_binding
-        )
+        if fresh_postcompaction_user_turn?(context, preflight) do
+          replay_intent_result(:fresh, authorization_binding, nil)
+        else
+          classify_client_retry_intent(
+            locked_session,
+            authorization.api_key,
+            model,
+            context,
+            authorization_binding
+          )
+        end
 
       {:active_generation_zero, lifecycle} ->
         replay_intent_result(:active_reattach, authorization_binding, lifecycle)
@@ -1280,6 +1320,34 @@ defmodule CodexPooler.Gateway.Runtime.Service do
         reject_replay_intent(context, locked_session, reason)
     end
   end
+
+  # The absence of a bare opener is meaningful only inside the authenticated
+  # replay transaction, after its active/armed lifecycle check. Keep the bare
+  # claim: fresh reservation, including concurrent duplicates, remains the
+  # authority that decides whether another generation may start.
+  defp fresh_postcompaction_user_turn?(%{endpoint: "/backend-api/codex/responses", request_options: %RequestOptions{native_compaction_admission: nil, continuity: %{previous_response_id: nil}} = options} = context, scope) do
+    with claim when is_binary(claim) <- options.continuity.request_claim_key,
+         :opening <- NativeTurnContinuation.turn_role(context.payload),
+         "turn" <- NativeTurnContinuation.request_kind(context.payload, options) do
+      scope = %{
+        original_request_claim: claim,
+        codex_session_id: scope.codex_session_id,
+        semantic_turn_digest: scope.semantic_turn_digest,
+        pool_id: scope.pool_id,
+        api_key_id: scope.api_key_id,
+        api_key_runtime_epoch: scope.api_key_runtime_epoch,
+        model_id: scope.model_id,
+        requested_model: context.requested_model,
+        endpoint: context.endpoint
+      }
+
+      Accounting.postcompaction_user_progress?(scope, Map.get(options.extra, :native_turn_position))
+    else
+      _not_user_progress -> false
+    end
+  end
+
+  defp fresh_postcompaction_user_turn?(_context, _scope), do: false
 
   # An unanchored resend may meet a predecessor whose executor is proven dead:
   # the preflight lets the claim recover it and take its place instead of
@@ -1427,7 +1495,30 @@ defmodule CodexPooler.Gateway.Runtime.Service do
 
   # Owner forwarding off: the resend meets the turn claim instead of the owner
   # replay preflight, with the same rule (findings#254 row 254-100).
-  defp websocket_turn_claim_duplicate(%RequestOptions{} = request_options, reason) do
+  defp websocket_turn_claim_duplicate(
+         %RequestOptions{continuity: %{codex_session: %CodexSession{} = session, semantic_turn_key: <<_::256>> = key, request_claim_key: claim}, extra: %{native_turn_progress: <<_::256>> = progress, socket_last_completed_native_response: %{interrupted_request_claim: producer}}} = options,
+         %{resend_disposition: :anchor_unavailable} = reason,
+         payload
+       )
+       when is_binary(producer) do
+    # Full history may select a tool-continuation claim that an older replica
+    # derives from the entire request. Let the client supply that history
+    # before buying work; the user-message position cannot identify new mail.
+    if NativeTurnContinuation.steered_continuation?(payload, options, key) and
+         NativeMailboxContinuation.addressed_increment?(payload, options) and
+         claim == WebsocketTurnIdentity.steered_claim_key(key, progress) and
+         Accounting.older_settled_steer?(session.id, key, claim, producer) do
+      refusal = error(400, "previous_response_not_found", "Send the full input without previous_response_id to continue with the new agent messages.", "previous_response_id")
+      log_replay_rejection_line(options, session, :anchored_mailbox_requires_full_history, "/backend-api/codex/responses", "websocket_turn_claim", public_code: refusal.code)
+      {:error, refusal}
+    else
+      ordinary_websocket_turn_claim_duplicate(options, reason)
+    end
+  end
+
+  defp websocket_turn_claim_duplicate(options, reason, _payload), do: ordinary_websocket_turn_claim_duplicate(options, reason)
+
+  defp ordinary_websocket_turn_claim_duplicate(%RequestOptions{} = request_options, reason) do
     with :terminal_predecessor <- Map.get(reason, :resend_disposition),
          {:ok, session, input} <- turn_claim_refusal_input(request_options),
          {:ok, metadata} <- Accounting.final_refusal_predecessor(session, input),
@@ -1918,49 +2009,13 @@ defmodule CodexPooler.Gateway.Runtime.Service do
     }
   end
 
-  defp dispatch_candidates(
-         auth,
-         endpoint,
-         payload,
-         model,
-         reserved,
-         candidates,
-         request_options,
-         %RouteState{} = route_state
-       ) do
-    dispatch_fresh_candidates(
-      auth,
-      endpoint,
-      payload,
-      model,
-      reserved,
-      candidates,
-      request_options,
-      route_state
-    )
-  end
+  defp dispatch_candidates(prepared, reserved, candidates, request_options, route_state) do
+    attrs =
+      prepared
+      |> Map.take([:auth, :endpoint, :payload, :model, :prepared_native_payloads])
+      |> Map.merge(%{reserved: reserved, candidates: candidates, request_options: request_options, route_state: route_state})
 
-  defp dispatch_fresh_candidates(
-         auth,
-         endpoint,
-         payload,
-         model,
-         reserved,
-         candidates,
-         request_options,
-         route_state
-       ) do
-    with {:ok, context} <-
-           Context.new(%{
-             auth: auth,
-             endpoint: endpoint,
-             payload: payload,
-             model: model,
-             reserved: reserved,
-             candidates: candidates,
-             request_options: request_options,
-             route_state: route_state
-           }) do
+    with {:ok, context} <- Context.new(attrs) do
       CandidateDispatch.dispatch(context, &dispatch_decrypted_candidate/1)
     end
   after
@@ -2364,12 +2419,8 @@ defmodule CodexPooler.Gateway.Runtime.Service do
          %RequestOptions{} = request_options,
          %RouteState{} = route_state,
          turn_claim,
-         authorized_correlation_id
+         %{authorized_correlation_id: authorized_correlation_id, native_http_claim: native_http_claim}
        ) do
-    # Resolved once: the reservation attributes and the final-refusal lookup
-    # both read it, and building it hashes the payload for the resend witness.
-    native_http_claim = NativeHttpTurnIdentity.request_claim(request_options, payload)
-
     attrs =
       auth
       |> AccountingReservation.attrs(
@@ -2486,7 +2537,7 @@ defmodule CodexPooler.Gateway.Runtime.Service do
   # websocket request's (findings#232 row 232-231), so the refused turn is found
   # the way its websocket resend finds it. An HTTP predecessor records no
   # provider status of its own and keeps that step-over. The claim is the one
-  # `reserve/8` resolved for the reservation attributes, not derived again.
+  # `reserve/8` received for the reservation attributes, not derived again.
   defp native_http_final_refusal(%RequestOptions{transport: %{transport: transport}, continuity: %{codex_session: %CodexSession{} = session}} = request_options, native_http_claim)
        when transport in ["http_sse", "http_json"] do
     with true <- NativeHttpTurnIdentity.fenced?(request_options),
@@ -2733,7 +2784,9 @@ defmodule CodexPooler.Gateway.Runtime.Service do
         turn_claim,
         authorized_correlation_id
       )
+      |> tap(fn _result -> maybe_test_runtime_authorization_barrier(:reservation_commit, :after) end)
     end
+    |> DeadExecutionResendRecovery.emit_after_commit(Repo.in_transaction?())
     |> normalize_mailbox_admission_exhaustion(endpoint, request_options)
     |> normalize_native_http_turn_duplicate(endpoint, request_options)
     |> case do
@@ -2826,14 +2879,20 @@ defmodule CodexPooler.Gateway.Runtime.Service do
          turn_claim,
          authorized_correlation_id
        ) do
+    # Mailbox witnesses hash retained input prefixes. Derive this immutable claim
+    # before checkout, then reuse it for discovery, locked revalidation and reserve.
+    # The session lock refreshes ownership, not the id/Pool/key claim scope; current
+    # authorization and predecessor decisions still run inside the transaction.
+    native_http_claim = NativeHttpTurnIdentity.request_claim(request_options, payload)
+
     PersistenceSessionContinuity.mailbox_admission_transaction(
       fn ->
-        attrs = AccountingReservation.attrs(auth, payload, endpoint, request_options, route_state, authorized_correlation_id)
+        attrs = AccountingReservation.attrs(auth, payload, endpoint, request_options, route_state, authorized_correlation_id, native_http_claim)
         attrs = attrs |> Map.put(:original_request_claim, request_options.continuity.request_claim_key) |> Map.put(:turn_claim, turn_claim) |> Map.put(:replay_claim_digest, request_options.continuity.replay_claim_digest)
         RequestReservation.mailbox_admission_session_ids(auth, model, attrs)
       end,
       fn ->
-        attrs = AccountingReservation.attrs(auth, payload, endpoint, request_options, route_state, authorized_correlation_id)
+        attrs = AccountingReservation.attrs(auth, payload, endpoint, request_options, route_state, authorized_correlation_id, native_http_claim)
         attrs = attrs |> Map.put(:original_request_claim, request_options.continuity.request_claim_key) |> Map.put(:turn_claim, turn_claim) |> Map.put(:replay_claim_digest, request_options.continuity.replay_claim_digest)
         :ok = RequestReservation.revalidate_mailbox_admission_sessions!(auth, model, attrs)
         request_options = lock_codex_session_before_reservation(request_options)
@@ -2847,7 +2906,7 @@ defmodule CodexPooler.Gateway.Runtime.Service do
                  request_options,
                  route_state,
                  turn_claim,
-                 authorized_correlation_id
+                 %{authorized_correlation_id: authorized_correlation_id, native_http_claim: native_http_claim}
                ),
              {:ok, reserved} <- maybe_start_reserved_turn(reserved, request_options),
              :ok <-
@@ -3189,6 +3248,7 @@ defmodule CodexPooler.Gateway.Runtime.Service do
 
           receive do
             {:runtime_authorization_release, ^ref} -> :ok
+            {:runtime_authorization_failure, ^ref, exception} -> raise exception
           end
 
         _value ->

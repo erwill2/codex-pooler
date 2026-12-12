@@ -3,17 +3,13 @@ name: pages
 # Publishes docs-site/ to GitHub Pages: the landing page at the site root
 # and the docs under /docs.
 on:
-  pull_request:
-    paths:
-      - 'docs-site/**'
-      - '.release-please-manifest.json'
-      - '.github/workflows/pages.yml'
   push:
+    branches:
+      - 'main'
     paths:
       - 'docs-site/**'
       - '.release-please-manifest.json'
       - '.github/workflows/pages.yml'
-  workflow_dispatch:
 
 concurrency:
   group: pages-${{ github.workflow }}-${{ github.ref }}
@@ -21,7 +17,7 @@ concurrency:
 
 jobs:
   build:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     permissions:
       contents: read
 
@@ -34,7 +30,7 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v7
         with:
-          node-version: '26.10.0'
+          node-version: '26.15.0'
           cache: npm
           cache-dependency-path: docs-site/package-lock.json
 
@@ -50,6 +46,9 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: npm run build --prefix docs-site
 
+      - name: Check crawlability and search metadata
+        run: npm run check:seo --prefix docs-site
+
       # Pagefind can be closed before it finishes writing on a slow disk, leaving empty
       # index files; never publish a site whose search is broken that way.
       - name: Check the search index
@@ -58,16 +57,14 @@ jobs:
           test -z "$(find docs-site/dist/pagefind -maxdepth 1 -type f -empty)"
 
       - name: Upload Pages artifact
-        if: ${{ github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main') }}
         uses: actions/upload-pages-artifact@v5.0.0
         with:
           name: github-pages-${{ github.run_attempt }}
           path: docs-site/dist
 
   deploy:
-    if: ${{ github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main') }}
     needs: build
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     permissions:
       pages: write
       id-token: write

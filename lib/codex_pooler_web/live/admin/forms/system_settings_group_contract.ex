@@ -1,14 +1,11 @@
 defmodule CodexPoolerWeb.Admin.SystemSettingsGroupContract do
   @moduledoc false
 
+  use Gettext, backend: CodexPoolerWeb.Gettext
+
   alias CodexPooler.InstanceSettings.Defaults
 
   @groups ~w(gateway ingress files transcription operator catalog development mcp metrics smtp)
-  @forwarded_client_ip_source_options [
-    {"Peer connection", "peer"},
-    {"X-Forwarded-For", "x_forwarded_for"},
-    {"X-Real-IP", "x_real_ip"}
-  ]
   @group_members %{
     "gateway" => ~w(gateway files transcription)
   }
@@ -18,7 +15,7 @@ defmodule CodexPoolerWeb.Admin.SystemSettingsGroupContract do
     "token_refresh" => {"gateway", ~w(upstream_token_refresh_margin_seconds upstream_token_refresh_proactive_enabled)},
     "continuity" => {"gateway", ~w(expired_alias_ttl_seconds bridge_owner_lease_ttl_seconds bridge_owner_lease_renewal_seconds)},
     "circuit" => {"gateway", ~w(circuit_failure_threshold circuit_open_seconds circuit_half_open_probe_limit circuit_success_threshold)},
-    "files" => {"files", ~w(max_size_bytes upload_ttl_seconds abandoned_upload_cleanup_interval_seconds)},
+    "files" => {"files", ~w(max_size_bytes upload_ttl_seconds)},
     "transcription" => {"transcription", ~w(max_upload_bytes)}
   }
 
@@ -29,7 +26,13 @@ defmodule CodexPoolerWeb.Admin.SystemSettingsGroupContract do
   def known?(group), do: group in @groups
 
   @spec forwarded_client_ip_source_options() :: [{String.t(), String.t()}]
-  def forwarded_client_ip_source_options, do: @forwarded_client_ip_source_options
+  def forwarded_client_ip_source_options do
+    [
+      {gettext("Peer connection"), "peer"},
+      {gettext("X-Forwarded-For"), "x_forwarded_for"},
+      {gettext("X-Real-IP"), "x_real_ip"}
+    ]
+  end
 
   @spec members(String.t()) :: [String.t()]
   def members(group) when group in @groups, do: Map.get(@group_members, group, [group])

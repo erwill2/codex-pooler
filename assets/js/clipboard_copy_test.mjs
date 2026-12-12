@@ -1,80 +1,67 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { ClipboardCopy } from "./clipboard_copy.mjs";
 
-function setup(copyResult = Promise.resolve()) {
-	const elements = new Map();
-	const attributes = new Map([["aria-label", "Copy API key prefix"]]);
-	const classes = new Set();
+import { createClipboardCopyHook } from "./clipboard_copy.mjs";
+
+const build = (dataset = {}, withLabel = true) => {
 	const listeners = new Map();
+	const classes = new Set();
 	const iconClasses = new Set(["hero-clipboard-document"]);
-	const label = { textContent: "Copy" };
-	const button = {
-		dataset: { copyText: "private-value", copyLabel: "Copy" },
-		classList: {
-			add: (name) => classes.add(name),
-			remove: (name) => classes.delete(name),
-		},
-		getAttribute: (name) => attributes.get(name) ?? null,
-		setAttribute: (name, value) => attributes.set(name, value),
-		removeAttribute: (name) => attributes.delete(name),
-		querySelector: (selector) =>
-			selector === ".copy-icon"
-				? {
-					classList: {
-						add: (name) => iconClasses.add(name),
-						remove: (name) => iconClasses.delete(name),
-					},
-				}
-				: label,
-		addEventListener: (name, handler) => listeners.set(name, handler),
-		removeEventListener: (name, handler) => {
-			if (listeners.get(name) === handler) listeners.delete(name);
+	const label = { textContent: "" };
+	const copied = [];
+	const timers = new Map();
+	const classList = (set) => ({ add: (value) => set.add(value), remove: (value) => set.delete(value) });
+	const el = {
+		dataset: { copyText: "synthetic-copy-value", ...dataset },
+		classList: classList(classes),
+		querySelector: (selector) => selector === ".copy-icon"
+			? { classList: classList(iconClasses) }
+			: withLabel ? label : null,
+		addEventListener: (name, listener) => listeners.set(name, listener),
+		removeEventListener: (name, listener) => {
+			if (listeners.get(name) === listener) listeners.delete(name);
 		},
 	};
-	globalThis.document = {
-		getElementById: (id) => elements.get(id) ?? null,
-		createElement: () => ({
-			setAttribute(name, value) {
-				this[name] = value;
-			},
-		}),
-		body: { appendChild: (element) => elements.set(element.id, element) },
-	};
-	globalThis.window = globalThis;
-	Object.defineProperty(globalThis, "navigator", {
-		configurable: true,
-		value: { clipboard: { writeText: () => copyResult } },
+	const hook = createClipboardCopyHook({
+		clipboard: () => ({ writeText: async (text) => copied.push(text) }),
+		timers: {
+			setTimeout: (callback, delay) => { timers.set(1, { callback, delay }); return 1; },
+			clearTimeout: (id) => timers.delete(id),
+		},
 	});
-	return { button, attributes, classes, elements, label, listeners };
+	const context = { el };
+	hook.mounted.call(context);
+	return { classes, context, copied, hook, iconClasses, label, listeners, timers };
+};
+
+for (const [description, dataset, copiedLabel, copyLabel] of [
+	["English fallback", {}, "Copied", "Copy"],
+	["translated labels", { copiedLabel: "已复制", copyLabel: "复制密钥" }, "已复制", "复制密钥"],
+]) {
+	test(`clipboard confirmation and reset use ${description}`, async () => {
+		const f = build(dataset);
+		await f.listeners.get("click")();
+		assert.deepEqual(f.copied, ["synthetic-copy-value"]);
+		assert.equal(f.label.textContent, copiedLabel);
+		assert.equal(f.classes.has("btn-success"), true);
+		assert.equal(f.iconClasses.has("hero-check"), true);
+		assert.equal(f.timers.get(1).delay, 1400);
+		f.timers.get(1).callback();
+		assert.equal(f.label.textContent, copyLabel);
+		assert.equal(f.classes.has("btn-success"), false);
+		assert.equal(f.iconClasses.has("hero-clipboard-document"), true);
+		f.hook.destroyed.call(f.context);
+		assert.equal(f.listeners.size, 0);
+		assert.equal(f.timers.size, 0);
+	});
 }
 
-test("copy announces a safe description and restores its original label", async () => {
-	const { button, attributes, classes, elements, label, listeners } = setup();
-	const hook = { el: button };
-	ClipboardCopy.mounted.call(hook);
-	await listeners.get("click")();
-	assert.equal(label.textContent, "Copied");
-	assert.equal(attributes.get("aria-label"), "Copy API key prefix (Copied)");
-	assert.equal(classes.has("btn-success"), true);
-	await new Promise((resolve) => setTimeout(resolve, 80));
-	assert.equal(
-		elements.get("clipboard-live-announcer").textContent,
-		"Copy API key prefix copied to clipboard",
-	);
-	ClipboardCopy.destroyed.call(hook);
-	assert.equal(attributes.get("aria-label"), "Copy API key prefix");
-	assert.equal(listeners.has("click"), false);
-});
-
-test("failed copy does not show success", async () => {
-	const { button, classes, label, listeners } = setup(
-		Promise.reject(new Error("denied")),
-	);
-	const hook = { el: button };
-	ClipboardCopy.mounted.call(hook);
-	await listeners.get("click")();
-	assert.equal(label.textContent, "Copy");
-	assert.equal(classes.has("btn-success"), false);
-	ClipboardCopy.destroyed.call(hook);
+test("icon-only copy retains its server-owned accessible name and creates no text", async () => {
+	const f = build({ copyLabel: "复制", copiedLabel: "已复制" }, false);
+	f.context.el.ariaLabel = "复制设备代码";
+	await f.listeners.get("click")();
+	f.timers.get(1).callback();
+	assert.equal(f.label.textContent, "");
+	assert.equal(f.context.el.ariaLabel, "复制设备代码");
+	f.hook.destroyed.call(f.context);
 });

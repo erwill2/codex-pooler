@@ -55,7 +55,7 @@ Primary filters are:
     </tr>
     <tr>
       <td>Status</td>
-      <td>Limits rows by the status each row shows: in progress, succeeded, failed, client cancelled, or rejected. <code>Failed</code> leaves out the requests the client cancelled, and the menu says so; choose <code>Client cancelled</code> to list those, or <code>Any status</code> to see both.</td>
+      <td>Limits rows by the status each row shows: accepted, in progress, succeeded, failed, client cancelled, or rejected. <code>Failed</code> leaves out the requests the client cancelled, and the menu says so; choose <code>Client cancelled</code> to list those, or <code>Any status</code> to see both.</td>
     </tr>
     <tr>
       <td>Upstream account</td>
@@ -94,7 +94,7 @@ The table shows the latest matching rows, with a hard page size limit.
     </tr>
     <tr>
       <td>Model · Effort · Speed</td>
-      <td>Requested or enforced model and effective reasoning effort on the first line, with three bolts for the request's speed below: one filled bolt is normal speed, two are fast (the <code>priority</code> tier) and three are <code>ultrafast</code>. A priority request the upstream did not apply keeps one bolt, and the tooltip says so. A successful Responses request without a recorded effort shows <code>model default</code>; the gateway does not observe the backend's chosen effort. Endpoints without reasoning, such as transcription, show only the model and the bolts. A missing model appears as a muted <code>— no model</code>.</td>
+      <td>Requested or enforced model and effective reasoning effort on the first line, with three bolts for the request's speed below: one filled bolt is normal speed, two are fast (the <code>priority</code> tier) and three are <code>ultrafast</code>. A priority request the upstream did not apply keeps one bolt, and the tooltip says so. A successful Responses request without a recorded effort shows <code>default</code>; the gateway does not observe the backend's chosen effort. Endpoints without reasoning, such as transcription, show only the model and the bolts. A missing model appears as a muted <code>— no model</code>.</td>
     </tr>
     <tr>
       <td>Upstream · Pool · Key</td>
@@ -121,15 +121,30 @@ The table shows the latest matching rows, with a hard page size limit.
 
 The table keeps endpoint details to two lines and uses an ellipsis when text exceeds the available width. On narrow screens, the same record reflows into grouped fields; token values remain visible while the composition bar and legend step aside. The footer shows the operator timezone, result range and paging controls.
 
+## Live updates and the detail drawer
+
+Opening a request holds the table in place while its detail drawer continues to refresh from committed changes. A pinned page also keeps its rows in place and counts newer arrivals. The global pause control stops automatic changes to both the table and the open detail:
+
+| Page | Drawer | Live updates running | Live updates paused |
+| --- | --- | --- | --- |
+| Latest | Closed | Table refreshes. | Table stays unchanged. |
+| Latest | Open | Table stays unchanged; detail refreshes. | Table and detail stay unchanged. |
+| Pinned | Closed | Rows stay unchanged; newer-arrival count refreshes. | Rows and newer-arrival count stay unchanged. |
+| Pinned | Open | Rows stay unchanged; detail and newer-arrival count refresh. | Rows, detail, and newer-arrival count stay unchanged. |
+
+Closing the drawer catches up the latest table when live updates are running; a pinned page stays pinned. Resuming applies pending committed changes while preserving those page and drawer rules. An older background query cannot overwrite a newer selection or apply an automatic update after pause.
+
+Pause applies to automatic refresh. Explicit navigation, filter changes, and opening a detail still work. Permission changes take effect while paused and remove rows or detail the operator can no longer access.
+
 ## Status and errors
 
-Use status and errors together. A completed row with token usage usually means the request reached an upstream and settled successfully. A failed row may still show route, latency, or partial attempt metadata. A rejected row usually means admission or policy failed before upstream work.
+Use status and errors together. `Accepted` has a clock icon and means the request was admitted while its execution reservation is pending; it is distinct from `In progress`. A succeeded row describes delivery, while token and cost fields describe accounting. A failed or client-cancelled row can still carry measured usage. A rejected row usually means admission or policy failed before upstream work.
 
 OpenAI Responses `response.incomplete` can be a successful delivered terminal response. For example, an upstream may stop at `max_output_tokens` or a content filter and still return safe usage metadata. Those rows stay `succeeded` and should not be treated as upstream health failures. Error-coded incomplete terminals, stale continuation anchors, and stream truncation still appear as failures with sanitized error codes.
 
 ### Client cancelled
 
-A request whose client closed the connection before the response finished is recorded as failed with the error code `client_disconnected` and shown as `Client cancelled`. It is a display class, not a recorded status: the request keeps its recorded status `failed`. Clients do this on purpose: Codex interrupts a stream to send the next request when new input is waiting, and agents cancel parallel calls they no longer need. A proxy or network path that closes the connection between the client and Codex Pooler looks the same. None of it says anything about the upstream account, so the class is kept apart everywhere failures are counted:
+A failed request with `client_disconnected` is shown as `Client cancelled`, unless its interruption metadata identifies a server idle timeout. This display class keeps the recorded status `failed`. It can reflect an explicit stop, automatic client interruption, or connection loss through a proxy or network path. The label alone does not identify the cause, prove user intent, establish an upstream fault, or imply zero usage. The class is kept apart wherever failures are counted:
 
 1. the upstream cockpit counts it on its own, outside the failed requests, the failure rate and the degraded state
 2. the Stats page shows it next to the succeeded and failed counts and leaves it out of the success rate
@@ -256,7 +271,45 @@ A turn the idle window closed while it was still running is recorded as `client_
 
 Usage lines summarize request accounting, including request count context, token totals, cached input tokens, and estimated cost when pricing is available. Treat these as operational attribution and capacity evidence. They are not a replacement for provider billing records or the key-local Observatory projection.
 
-If usage is blank, check the request status first. A request can be admitted without final usage if it failed before settlement, if pricing was not matched, or if accounting metadata was not available for that route. A delivered incomplete response with missing upstream usage remains `usage_unknown` and does not get an invented settled cost from the reservation estimate. A request the Pooler refused before anything reached the upstream, such as a `previous_response_id` the current upstream connection cannot resolve, settles with usage `not_applicable`: no tokens, no estimated cost and no provisional token-budget pressure.
+Read usage independently of delivery status. When Codex Pooler has received measured usage for the same request before an interruption, it can retain and settle those counters while the delivery outcome remains failed or client cancelled. A committed accounting correction updates that request; it does not turn the interrupted response into a delivered success or charge the same receipt twice.
+
+| Usage state | What it means |
+| --- | --- |
+| `usage_known` | Measured counters are available, including a measured zero. A missing price can still leave cost unavailable. |
+| `usage_unknown` | Measured usage evidence is unavailable. A dash is not a measured zero, including on failed, cancelled, or delivered incomplete requests. An omitted counter alone does not establish this state. |
+| Provisional estimate | A reservation or pending-accounting estimate, not measured token usage or settled cost. |
+| `not_applicable` | The request was refused before upstream work; there are no tokens, estimated cost, or provisional token-budget pressure. |
+
+Usage that the upstream never delivered to Codex Pooler cannot be recovered from a cancellation label or a reservation estimate. Retaining a receipt already received does not guarantee recovery after a hard process or node loss before persistence.
+
+Image-bearing reservations use a versioned local allowance of 1,600 input tokens per image occurrence, added to the ordinary text and JSON-structure estimate. Reservation metadata records the version, `fixed_per_image_allowance` basis, image count, aggregate image tokens and per-image allowance, without retaining image content or source references. This approximation can under- or over-estimate usage; it is not measured usage or calibrated Codex billing. Measured usage replaces the reservation estimate when available, `usage_unknown` retains provisional pressure, and `not_applicable` adds none. Historical estimates without image provenance are not relabelled. See [token estimates and budget pressure](/operators/api-keys/#token-estimates-and-budget-pressure).
+
+### API pricing rules and recorded costs
+
+Cost is a USD reporting estimate from published API prices, not a subscription charge, provider invoice, or measurement of subscription quota debit. A subscription announcement about long-context fees does not set an API pricing cutoff or make imported API rates zero.
+
+For records with stored pricing facts, the drawer shows:
+
+| Row | Meaning |
+| --- | --- |
+| API pricing cutoff | The selected model and tier's recorded input-token cutoff. Input at or below it uses the lower band; input strictly above it uses long-context pricing. Uniform pricing shows no cutoff. |
+| Pricing rule | `Catalog` with `known` or `uniform`, `Legacy assumption` with `legacy`, or `Unavailable` with an unknown/invalid rule and its recorded reason. |
+| Pricing version | The recorded generation's price version, model identifier, service tier, and importer revision, where available. |
+| Reporting basis | “Reporting estimate from published API prices; not a subscription charge.” |
+
+The cutoff compares total input, including cached reads and cache writes exactly once, before decomposing input for each component's rate. Output tokens are excluded. Cached-token counters must not be added again to an input total that already includes them. This rule applies to both Full and Lite requests and is independent of the model's advertised context window or compaction limit.
+
+If the provider reports cache writes only as 30-minute and 12-hour token counts, Pooler adds those counts to obtain the cache-write total. An explicit `cache_write_tokens` takes precedence, including zero. The write count is already part of total input. A positive write count with no duration-neutral write rate in the selected pricing snapshot makes the reporting cost unavailable.
+
+An unusually high rate can also leave a cost unavailable. Pooler checks the reservation estimate and the final cost separately, so a request can have a recorded estimate and a blank final cost, or the reverse. The pricing status for the affected phase is `unpriced_cost_out_of_range`. The request still follows its normal admission rules, and Pooler records any token usage the provider reports.
+
+The [pricing catalog](https://github.com/icoretech/openai-json-pricing) uses schema 2 with version-1 rules per model and tier. Pooler selects rules and rates from the same catalog generation. The reservation uses estimated input and the generation applicable then; completion uses normalized actual input and the generation applicable at completion. An intervening catalog import can therefore change both the cutoff and rates used for the final estimate without changing the original reservation.
+
+`unknown` rules retain a reason such as `missing_source`, `unsupported_source`, or `conflicting_source`; invalid stored rules are also unavailable. Neither is a zero-dollar price or a reason to borrow an older generation's rule. Pricing availability does not control runtime admission or subscription quota. Legacy pricing retains a labelled 272000-token assumption only for the old contract.
+
+For GPT-6.3 Astra, the audio input and cached audio input prices are separate from the generic token rates. Video understanding has no additional per-call fee, but frames and audio incur input charges. The generic estimate excludes separate modality prices and conditional background discounts. See the [catalog conditions](https://github.com/icoretech/openai-json-pricing#conditional-token-rates).
+
+The drawer reads persisted completion facts. Later imports do not reprice recorded costs, and historical records without those facts omit these rows or show `Not recorded`; their rule is not reconstructed from today's catalog. See [API key accounting](/operators/api-keys/) for the token-budget and reporting-cost distinction.
 
 ### Service tiers
 

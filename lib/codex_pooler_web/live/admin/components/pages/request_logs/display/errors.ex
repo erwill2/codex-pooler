@@ -1,8 +1,11 @@
 defmodule CodexPoolerWeb.Admin.RequestLogsDisplay.Errors do
   @moduledoc false
 
+  use Gettext, backend: CodexPoolerWeb.Gettext
+
   alias CodexPoolerWeb.DateTimeDisplay
 
+  @spec format_errors(map(), map()) :: [String.t()]
   def format_errors(%{errors: errors}, datetime_preferences) do
     if is_nil(errors) or errors == [] do
       ["—"]
@@ -17,9 +20,9 @@ defmodule CodexPoolerWeb.Admin.RequestLogsDisplay.Errors do
     labels =
       Enum.map(errors, fn error ->
         cond do
-          quota_exhaustion_error?(error) -> "quota exhausted"
-          quota_evidence_unavailable?(error) -> "quota evidence unavailable"
-          true -> format_single_error(error)
+          quota_exhaustion_error?(error) -> gettext("quota exhausted")
+          quota_evidence_unavailable?(error) -> gettext("quota evidence unavailable")
+          true -> retained_refusal_label(error, datetime_preferences) || format_single_error(error)
         end
       end)
 
@@ -48,7 +51,7 @@ defmodule CodexPoolerWeb.Admin.RequestLogsDisplay.Errors do
   @spec format_advised_reset([map()] | nil, map()) :: String.t() | nil
   def format_advised_reset(errors, datetime_preferences) do
     case advised_reset(errors) do
-      {reset_at, seconds} -> "#{format_reset_at(reset_at, datetime_preferences)} (Retry-After #{seconds} s)"
+      {reset_at, seconds} -> gettext("%{time} (Retry-After %{seconds} s)", time: format_reset_at(reset_at, datetime_preferences), seconds: seconds)
       nil -> nil
     end
   end
@@ -66,7 +69,7 @@ defmodule CodexPoolerWeb.Admin.RequestLogsDisplay.Errors do
   defp reset_display_items(nil, _datetime_preferences), do: []
 
   defp reset_display_items(reset_at, datetime_preferences),
-    do: ["resets #{format_reset_at(reset_at, datetime_preferences)}"]
+    do: [gettext("resets %{time}", time: format_reset_at(reset_at, datetime_preferences))]
 
   defp exhausted_reset_at(errors) do
     Enum.find_value(errors, fn error ->
@@ -110,6 +113,26 @@ defmodule CodexPoolerWeb.Admin.RequestLogsDisplay.Errors do
 
   defp format_reset_at(reset_at, _datetime_preferences), do: to_string(reset_at)
 
+  defp retained_refusal_label(error, preferences) do
+    with code when code in ["usage_limit_reached", "usage_limit_exceeded"] <- error_field(error, :retained_refusal_code),
+         {:ok, observed} <- diagnostic_datetime(error_field(error, :retained_refusal_observed_at)),
+         {:ok, reset} <- diagnostic_datetime(error_field(error, :retained_refusal_reset_at)),
+         :lt <- DateTime.compare(observed, reset) do
+      gettext("feature refusal retained (%{code}); observed %{observed}; resets %{reset}", code: code, observed: format_reset_at(observed, preferences), reset: format_reset_at(reset, preferences))
+    else
+      _invalid -> nil
+    end
+  end
+
+  defp diagnostic_datetime(value) when is_binary(value) and byte_size(value) <= 32 do
+    case DateTime.from_iso8601(value) do
+      {:ok, datetime, 0} -> {:ok, datetime}
+      _invalid -> :error
+    end
+  end
+
+  defp diagnostic_datetime(_value), do: :error
+
   defp format_single_error(%{code: code}) when is_binary(code) and code != "",
     do: code
 
@@ -124,6 +147,6 @@ defmodule CodexPoolerWeb.Admin.RequestLogsDisplay.Errors do
        when is_binary(source) and is_binary(kind),
        do: "#{source}:#{kind}"
 
-  defp format_single_error(%{}), do: "error"
-  defp format_single_error(_other), do: "error"
+  defp format_single_error(%{}), do: gettext("error")
+  defp format_single_error(_other), do: gettext("error")
 end

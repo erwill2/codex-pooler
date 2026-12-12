@@ -95,63 +95,65 @@ defmodule CodexPoolerWeb.V1.ResponsesWebsocketProgrammaticTest do
              public_websocket_receive_text!(nil, decoded_websocket, ref)
   end
 
-  @tag :prompt_cache_adaptation
-  test "GET /v1/responses websocket adapts prompt cache controls in response.create" do
-    upstream = start_upstream(completed_websocket_response("resp_v1_websocket_prompt_cache"))
-    setup = gateway_setup(upstream)
-    assert :ok = Events.subscribe_pool(setup.pool)
-    port = start_public_endpoint!()
+  for {request_ttl, breakpoint, breakpoint_label} <- [{"30m", %{"mode" => "explicit", "ttl" => "12h"}, "12h"}, {"12h", %{"mode" => "explicit"}, "inherited"}] do
+    @tag :prompt_cache_adaptation
+    test "GET /v1/responses websocket adapts request cache TTL #{request_ttl} with #{breakpoint_label} breakpoint" do
+      upstream = start_upstream(completed_websocket_response("resp_v1_websocket_prompt_cache"))
+      setup = gateway_setup(upstream)
+      assert :ok = Events.subscribe_pool(setup.pool)
+      port = start_public_endpoint!()
 
-    {conn, websocket, ref} =
-      public_v1_websocket_connect!(
-        port,
-        setup,
-        "prompt-cache-v1-websocket-#{System.unique_integer([:positive])}"
-      )
+      {conn, websocket, ref} =
+        public_v1_websocket_connect!(
+          port,
+          setup,
+          "prompt-cache-v1-websocket-#{System.unique_integer([:positive])}"
+        )
 
-    try do
-      {conn, websocket} =
-        send_response_create!(conn, websocket, ref, setup, %{
-          "prompt_cache_key" => "v1-websocket-cache-key",
-          "prompt_cache_options" => %{"mode" => "explicit", "ttl" => "30m"},
-          "input" => [
-            %{
-              "type" => "message",
-              "role" => "user",
-              "content" => [
-                %{
-                  "type" => "input_text",
-                  "text" => "v1 websocket prompt cache content",
-                  "prompt_cache_breakpoint" => %{"mode" => "explicit"}
-                }
-              ]
-            }
-          ]
-        })
+      try do
+        {conn, websocket} =
+          send_response_create!(conn, websocket, ref, setup, %{
+            "prompt_cache_key" => "v1-websocket-cache-key",
+            "prompt_cache_options" => %{"mode" => "explicit", "ttl" => unquote(request_ttl)},
+            "input" => [
+              %{
+                "type" => "message",
+                "role" => "user",
+                "content" => [
+                  %{
+                    "type" => "input_text",
+                    "text" => "v1 websocket prompt cache content",
+                    "prompt_cache_breakpoint" => unquote(Macro.escape(breakpoint))
+                  }
+                ]
+              }
+            ]
+          })
 
-      {conn, _websocket, frames} = receive_websocket_until_terminal!(conn, websocket, ref, [])
-      assert Enum.map(frames, & &1["type"]) == ["response.completed"]
+        {conn, _websocket, frames} = receive_websocket_until_terminal!(conn, websocket, ref, [])
+        assert Enum.map(frames, & &1["type"]) == ["response.completed"]
 
-      assert [captured] = FakeUpstream.requests(upstream)
-      assert captured.method == "WEBSOCKET"
-      assert captured.path == "/backend-api/codex/responses"
-      assert captured.json["prompt_cache_key"] == "v1-websocket-cache-key"
-      refute Map.has_key?(captured.json, "prompt_cache_options")
-      refute inspect(captured.json) =~ "prompt_cache_breakpoint"
+        assert [captured] = FakeUpstream.requests(upstream)
+        assert captured.method == "WEBSOCKET"
+        assert captured.path == "/backend-api/codex/responses"
+        assert captured.json["prompt_cache_key"] == "v1-websocket-cache-key"
+        refute Map.has_key?(captured.json, "prompt_cache_options")
+        refute inspect(captured.json) =~ "prompt_cache_breakpoint"
 
-      assert_successful_websocket_lifecycle!(setup)
+        assert_successful_websocket_lifecycle!(setup)
 
-      assert [request] =
-               Repo.all(from(request in Request, where: request.pool_id == ^setup.pool.id))
+        assert [request] =
+                 Repo.all(from(request in Request, where: request.pool_id == ^setup.pool.id))
 
-      assert [attempt] =
-               Repo.all(from(attempt in Attempt, where: attempt.request_id == ^request.id))
+        assert [attempt] =
+                 Repo.all(from(attempt in Attempt, where: attempt.request_id == ^request.id))
 
-      assert attempt.response_metadata["prompt_cache_controls_downgraded"] == true
-      refute Map.has_key?(request.request_metadata, "prompt_cache_controls_downgraded")
-      conn
-    after
-      Mint.HTTP.close(conn)
+        assert attempt.response_metadata["prompt_cache_controls_downgraded"] == true
+        refute Map.has_key?(request.request_metadata, "prompt_cache_controls_downgraded")
+        conn
+      after
+        Mint.HTTP.close(conn)
+      end
     end
   end
 
@@ -1913,7 +1915,7 @@ defmodule CodexPoolerWeb.V1.ResponsesWebsocketProgrammaticTest do
     end
   end
 
-  test "GET /v1/responses websocket strips reserved metadata before dispatch" do
+  test "GET /v1/responses websocket rejects reserved metadata before dispatch" do
     upstream =
       start_upstream(FakeUpstream.sse_stream(programmatic_response_events(), done: false))
 
@@ -1929,6 +1931,8 @@ defmodule CodexPoolerWeb.V1.ResponsesWebsocketProgrammaticTest do
       )
 
     try do
+      post_upgrade_baseline = settled_post_upgrade_counts!(upstream)
+
       {conn, websocket} =
         public_websocket_send_text!(
           conn,
@@ -1951,17 +1955,21 @@ defmodule CodexPoolerWeb.V1.ResponsesWebsocketProgrammaticTest do
           })
         )
 
-      {_conn, _websocket, frames} =
-        receive_websocket_until_terminal_or_error!(conn, websocket, ref, [])
+      {conn, websocket, error_frame} = public_websocket_receive_text!(conn, websocket, ref)
 
-      assert List.last(frames)["type"] == "response.completed"
-      assert FakeUpstream.count(upstream) == 1
-      assert [captured] = FakeUpstream.requests(upstream)
-      refute inspect(captured.json) =~ "RESERVED_TOOL_METADATA_SENTINEL"
+      assert %{
+               "type" => "error",
+               "status" => 400,
+               "error" => %{"code" => "invalid_request", "param" => "input"}
+             } = CodexPooler.JSON.decode!(error_frame)
+
+      assert lifecycle_counts(upstream) == post_upgrade_baseline
+      refute_received {Events, %{reason: "request_finalized"}}
 
       persistence_text = inspect(RequestLogs.list(setup.pool))
 
-      refute inspect(frames) =~ "RESERVED_TOOL_METADATA_SENTINEL"
+      refute error_frame =~ "internal_chat_message_metadata_passthrough"
+      refute error_frame =~ "RESERVED_TOOL_METADATA_SENTINEL"
       refute persistence_text =~ "internal_chat_message_metadata_passthrough"
       refute persistence_text =~ "RESERVED_TOOL_METADATA_SENTINEL"
 
@@ -2366,14 +2374,7 @@ defmodule CodexPoolerWeb.V1.ResponsesWebsocketProgrammaticTest do
             "previous_response_id" => previous_response_id,
             "input" => input,
             "stream" => false,
-            "stream_id" => stream_id,
-            "client_metadata" => %{
-              "x-codex-turn-metadata" =>
-                Jason.encode!(%{
-                  "request_kind" => "compaction",
-                  "compaction" => %{"implementation" => "responses_compaction_v2"}
-                })
-            }
+            "stream_id" => stream_id
           })
 
         {_conn, _websocket, frames} =
@@ -2486,23 +2487,8 @@ defmodule CodexPoolerWeb.V1.ResponsesWebsocketProgrammaticTest do
     end
   end
 
-  test "GET /v1/responses websocket refuses a compaction anchor missing on the upstream connection" do
-    upstream =
-      start_upstream(
-        FakeUpstream.json_response(%{
-          "id" => "resp_v1_websocket_compaction_unanchored",
-          "object" => "response.compaction",
-          "output" => [
-            %{
-              "type" => "compaction",
-              "encrypted_content" => "synthetic-websocket-unanchored-encrypted",
-              "id" => nil
-            }
-          ],
-          "usage" => %{"input_tokens" => 4, "output_tokens" => 1, "total_tokens" => 5}
-        })
-      )
-
+  test "GET /v1/responses websocket rejects a compaction anchor without tool output before dispatch" do
+    upstream = start_upstream(completed_websocket_response("should_not_dispatch_anchor"))
     setup = gateway_setup(upstream, compact?: true)
     port = start_public_endpoint!()
 
@@ -2510,23 +2496,35 @@ defmodule CodexPoolerWeb.V1.ResponsesWebsocketProgrammaticTest do
       public_v1_websocket_connect!(
         port,
         setup,
-        "unanchored-compaction-#{System.unique_integer([:positive])}"
+        "invalid-compaction-anchor-#{System.unique_integer([:positive])}"
       )
 
     try do
+      post_upgrade_baseline = settled_post_upgrade_counts!(upstream)
+
       {conn, websocket} =
         send_response_create!(conn, websocket, ref, setup, %{
           "previous_response_id" => "resp_v1_websocket_compaction_without_tool_output",
-          "input" => websocket_compaction_trigger_input("synthetic unanchored compact"),
+          "input" => websocket_compaction_trigger_input("synthetic invalid anchored compact"),
           "stream" => false
         })
 
-      {_conn, _websocket, frames} =
-        receive_websocket_until_terminal_or_error!(conn, websocket, ref, [])
+      {conn, websocket, frame} = public_websocket_receive_text!(conn, websocket, ref)
 
-      assert [%{"type" => "error", "status" => 400, "error" => %{"code" => "previous_response_not_found"}}] = frames
+      assert CodexPooler.JSON.decode!(frame) == %{
+               "type" => "error",
+               "status" => 400,
+               "error" => %{
+                 "type" => "invalid_request_error",
+                 "code" => "invalid_request",
+                 "message" => "previous_response_id requires a tool-output continuation",
+                 "param" => "previous_response_id"
+               }
+             }
 
-      assert [] = FakeUpstream.requests(upstream)
+      assert lifecycle_counts(upstream) == post_upgrade_baseline
+      assert FakeUpstream.count(upstream) == 0
+      {conn, websocket}
     after
       Mint.HTTP.close(conn)
     end

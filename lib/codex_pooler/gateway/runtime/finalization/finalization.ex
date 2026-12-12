@@ -4,6 +4,7 @@ defmodule CodexPooler.Gateway.Runtime.Finalization do
   """
 
   alias CodexPooler.Gateway.Contracts
+  alias CodexPooler.Gateway.OpenAICompatibility.DeploymentPolicyDenial
   alias CodexPooler.Gateway.OpenAICompatibility.NativeImageResult
   alias CodexPooler.Gateway.Payloads.{CompactionTrigger, RequestOptions}
   alias CodexPooler.Gateway.Payloads.RequestOptions.{OpenAICompatibility, ResetProbe}
@@ -168,7 +169,7 @@ defmodule CodexPooler.Gateway.Runtime.Finalization do
       public_ineligible_misalignment_policy_violation?(status, body, context) ->
         finalize_upstream_status_failure(response, context, body, failure_projection: :canonical_full)
 
-      assignment_model_unavailable?(status, body, context) ->
+      assignment_model_unavailable?(status, body, context) and Metadata.http_auth_failure_kind(response) != :runtime_denial ->
         finalize_assignment_model_unavailable(response, context, body)
 
       true ->
@@ -251,6 +252,14 @@ defmodule CodexPooler.Gateway.Runtime.Finalization do
     metadata =
       Metadata.route_attempt_metadata(context.request_options)
       |> Map.put("provider_credits_admission", %{"version" => 1, "capacity_basis" => Atom.to_string(denial.capacity_basis), "reason_codes" => denial.reason_codes, "sent" => false})
+      |> Map.put(
+        "candidate_exclusions",
+        Enum.map(Enum.take(denial.candidate_exclusions, 1), fn exclusion ->
+          exclusion
+          |> Map.take([:pool_upstream_assignment_id, :upstream_identity_id])
+          |> Map.put(:reasons, Enum.map(Enum.take(exclusion.reasons, 20), &Quota.sanitize_quota_exclusion/1))
+        end)
+      )
 
     attrs = %{response_status_code: public_error.status, last_error_code: code, error_message: public_error.message, latency_ms: latency, usage: ResponseUsage.undispatched(), usage_status: "not_applicable", attempt_metadata: metadata, before_finalize: fn -> DispatchLifecycle.neutral_completion(context) end}
 
@@ -306,7 +315,7 @@ defmodule CodexPooler.Gateway.Runtime.Finalization do
       })
       |> maybe_put_transport_failure_metadata(reason)
 
-    finalize_dispatch_error_after_route_failure(
+    finalize_dispatch_error(
       reason,
       context,
       latency,
@@ -512,7 +521,7 @@ defmodule CodexPooler.Gateway.Runtime.Finalization do
       )
   end
 
-  defp finalize_dispatch_error_after_route_failure(
+  defp finalize_dispatch_error(
          reason,
          %SelectedCandidateContext{} = context,
          latency,
@@ -526,13 +535,15 @@ defmodule CodexPooler.Gateway.Runtime.Finalization do
       endpoint: endpoint
     } = context
 
+    before_finalize = fn -> record_dispatch_error_route_health(reason, code, context) end
+
     if retry_dispatch_error?(allow_retry?, endpoint, reason) do
       case AttemptSettlement.record_retryable_failure(reserved.request, attempt, %{
              last_error_code: code,
              error_message: Metadata.safe_reason(reason),
              latency_ms: latency,
              attempt_metadata: attempt_metadata,
-             before_finalize: fn -> record_dispatch_route_failure(code, context) end
+             before_finalize: before_finalize
            }) do
         {:stale_generation, finalized} -> {:ok, finalized}
         {:ok, _attempt} -> {:retry, code}
@@ -549,7 +560,7 @@ defmodule CodexPooler.Gateway.Runtime.Finalization do
                Metadata.safe_reason(reason),
                attempt_metadata,
                latency_ms: latency,
-               before_finalize: fn -> record_dispatch_route_failure(code, context) end
+               before_finalize: before_finalize
              ),
              context.request_options.runtime.session_owner_witness
            ) do
@@ -607,6 +618,12 @@ defmodule CodexPooler.Gateway.Runtime.Finalization do
       {:error, gateway_error} -> {:error, gateway_error}
     end
   end
+
+  defp record_dispatch_error_route_health(%{failure_origin: :local_http_pool}, _code, context),
+    do: DispatchLifecycle.neutral_completion(context)
+
+  defp record_dispatch_error_route_health(_reason, code, context),
+    do: record_dispatch_route_failure(code, context)
 
   defp record_client_error_route_health(401, %SelectedCandidateContext{} = context) do
     record_dispatch_route_failure("upstream_unauthorized", context)
@@ -687,13 +704,29 @@ defmodule CodexPooler.Gateway.Runtime.Finalization do
             {:error, usage_limit_error}
 
           :unknown ->
-            unanswered_failure_result(response, context, body, error_code, validation_rejection, opts)
+            public_upstream_status_failure(response, context, body, error_code, validation_rejection, opts)
         end
 
       {:error, gateway_error} ->
         {:error, gateway_error}
     end
   end
+
+  defp public_upstream_status_failure(response, context, body, error_code, validation_rejection, opts) do
+    case public_deployment_policy_denial(response, context.request_options) do
+      nil -> unanswered_failure_result(response, context, body, error_code, validation_rejection, opts)
+      public_error -> {:ok, %{status: 403, headers: [{"content-type", "application/json"}], body: %{"error" => public_error}}}
+    end
+  end
+
+  # Classify only after ordinary settlement. Drained rejection bytes stay
+  # private; this Responses-only answer contains no provider fields or prose.
+  defp public_deployment_policy_denial(response, %RequestOptions{openai_compatibility: %{source_endpoint: "/v1/responses"}, transport: %{upstream_endpoint: "/backend-api/codex/responses"}}) do
+    if DeploymentPolicyDenial.bridge_rejection?(response) or DeploymentPolicyDenial.matches?(response.status, Metadata.rejection_body(response)),
+      do: DeploymentPolicyDenial.error()
+  end
+
+  defp public_deployment_policy_denial(_response, _request_options), do: nil
 
   # A bridged `/v1` anchor refused by the connection-bound guard reaches here
   # as the provider's refusal of the same request, but nothing reached the

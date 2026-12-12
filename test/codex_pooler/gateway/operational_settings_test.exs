@@ -47,7 +47,7 @@ defmodule CodexPooler.Gateway.OperationalSettingsTest do
     refute OperationalSettings.settings_unavailable?(settings)
     assert settings.file_max_size_bytes == 25 * 1024 * 1024
     assert settings.upload_ttl_seconds == 24 * 60 * 60
-    assert settings.abandoned_upload_cleanup_interval_seconds == 15 * 60
+    refute Map.has_key?(settings, :abandoned_upload_cleanup_interval_seconds)
     assert settings.bridge_owner_lease_ttl_seconds == 45
     assert settings.bridge_owner_lease_renewal_seconds == 15
     assert settings.expired_alias_ttl_seconds == 24 * 60 * 60
@@ -60,6 +60,7 @@ defmodule CodexPooler.Gateway.OperationalSettingsTest do
     assert settings.max_compressed_body_bytes == 128 * 1024 * 1024
     assert settings.max_decompressed_body_bytes == 256 * 1024 * 1024
     assert settings.max_decompression_ratio == 200
+    assert settings.body_read_timeout_ms == 15_000
     assert settings.decompression_timeout_ms == 10_000
     refute settings.gateway_debug?
     assert settings.bulkheads["file_upload"].max_concurrency > 0
@@ -123,8 +124,7 @@ defmodule CodexPooler.Gateway.OperationalSettingsTest do
              InstanceSettings.update_system_settings(instance_settings, %{
                "files" => %{
                  "max_size_bytes" => 1024,
-                 "upload_ttl_seconds" => 60,
-                 "abandoned_upload_cleanup_interval_seconds" => 15
+                 "upload_ttl_seconds" => 60
                },
                "ingress" => %{
                  "firewall_allowlist" => ["203.0.113.10", "203.0.113.11"],
@@ -133,6 +133,7 @@ defmodule CodexPooler.Gateway.OperationalSettingsTest do
                  "max_compressed_body_bytes" => 2048,
                  "max_decompressed_body_bytes" => 4096,
                  "max_decompression_ratio" => 12,
+                 "body_read_timeout_ms" => 1_250,
                  "decompression_timeout_ms" => 250
                },
                "gateway" => %{
@@ -165,7 +166,7 @@ defmodule CodexPooler.Gateway.OperationalSettingsTest do
     assert initial_snapshot.file_max_size_bytes == 25 * 1024 * 1024
     assert settings.file_max_size_bytes == 1024
     assert settings.upload_ttl_seconds == 60
-    assert settings.abandoned_upload_cleanup_interval_seconds == 15
+    refute Map.has_key?(settings, :abandoned_upload_cleanup_interval_seconds)
     assert settings.firewall_allowlist == ["203.0.113.10", "203.0.113.11"]
     assert {:ok, [_first, _second]} = settings.firewall_allowlist_compiled
     assert OperationalSettings.firewall_enabled?(settings)
@@ -174,6 +175,7 @@ defmodule CodexPooler.Gateway.OperationalSettingsTest do
     assert settings.max_compressed_body_bytes == 2048
     assert settings.max_decompressed_body_bytes == 4096
     assert settings.max_decompression_ratio == 12
+    assert settings.body_read_timeout_ms == 1_250
     assert settings.decompression_timeout_ms == 250
     assert settings.gateway_debug?
     assert settings.sse_keepalive_interval_ms == 0
@@ -503,6 +505,7 @@ defmodule CodexPooler.Gateway.OperationalSettingsTest do
     assert settings.decompression_algorithms == ["gzip", "deflate", "zstd"]
     assert settings.max_compressed_body_bytes == 128 * 1024 * 1024
     assert settings.max_decompressed_body_bytes == 256 * 1024 * 1024
+    assert settings.body_read_timeout_ms == 15_000
     assert settings.decompression_timeout_ms == 10_000
     assert settings.bulkheads["proxy_control"].max_concurrency == 8
   end

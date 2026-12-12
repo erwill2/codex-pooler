@@ -396,6 +396,17 @@ defmodule CodexPoolerWeb.Admin.StatsLiveTest do
   describe "authenticated stats dashboard" do
     setup :register_and_log_in_user
 
+    test "Chinese stats dashboard translates headings, filters, and empty state", %{conn: conn} do
+      {:ok, view, _html} = live_stats(put_locale(conn, "zh-CN"), ~p"/admin/stats")
+
+      assert page_title(view) == "统计 - Codex Pooler"
+      assert has_element?(view, "#stats-page-header", "用量")
+      assert has_element?(view, "#stats-kpi-requests", "请求")
+      assert has_element?(view, "#stats-kpi-cache-rate", "没有输入 Token")
+      assert has_element?(view, "#stats-time-filter-control [data-role='window-filter-trigger']", "过去 24 小时")
+      assert has_element?(view, "#stats-upstream-empty-state", "没有上游身份")
+    end
+
     setup do
       test_pid = self()
       handler_id = {__MODULE__, test_pid, make_ref()}
@@ -818,7 +829,7 @@ defmodule CodexPoolerWeb.Admin.StatsLiveTest do
       assert has_element?(view, "#stats-kpi-avg-latency", "1000 ms")
       assert has_element?(view, "#stats-kpi-avg-latency", "Mean response time")
       assert has_element?(view, "#stats-kpi-active-sessions", "1")
-      assert has_element?(view, "#stats-kpi-active-sessions", "1 turns")
+      assert has_element?(view, "#stats-kpi-active-sessions", "1 turn")
       assert has_element?(view, "#stats-kpi-cache-rate", "Cache rate")
       assert has_element?(view, "#stats-kpi-cache-rate", "16.7%")
       assert has_element?(view, "#stats-kpi-cache-rate", "10 of 60 input cached")
@@ -1011,6 +1022,7 @@ defmodule CodexPoolerWeb.Admin.StatsLiveTest do
       refute html =~ "raw prompt #{sensitive_marker}"
     end
 
+    @tag :stats_five_minutes
     test "merges model usage into traffic with independent accessible chart controls", %{
       conn: conn,
       scope: scope
@@ -1051,6 +1063,16 @@ defmodule CodexPoolerWeb.Admin.StatsLiveTest do
         |> render()
         |> chart_json_attribute("data-chart-series")
 
+      expected_categories = Enum.map(~w(11:00 11:05 11:10 11:15 11:20 11:25 11:30 11:35 11:40 11:45 11:50 11:55 12:00), &("01-10 " <> &1))
+
+      for selector <- ["#stats-traffic-chart-plot", "#stats-token-cost-chart-plot"] do
+        chart_html = view |> element(selector) |> render()
+        assert chart_json_attribute(chart_html, "data-chart-categories") == expected_categories
+        assert Enum.all?(chart_json_attribute(chart_html, "data-chart-series"), &(length(&1["data"]) == 13))
+      end
+
+      assert Enum.map(traffic_series, & &1["data"]) == [List.duplicate(0, 12) ++ [13], List.duplicate(0, 12) ++ [1]]
+
       assert Enum.map(traffic_series, & &1["name"]) == ["gpt-chart-baseline", "Requests"]
       assert Enum.map(traffic_series, & &1["type"]) == ["column", "line"]
       assert traffic_series |> hd() |> Map.fetch!("data") |> Enum.sum() == 13
@@ -1069,7 +1091,7 @@ defmodule CodexPoolerWeb.Admin.StatsLiveTest do
       assert has_element?(
                view,
                "#stats-traffic-chart [data-role='chart-heading-group'] > #stats-traffic-chart-heading + #stats-traffic-chart-total",
-               "13 tokens / 1 requests"
+               "13 tokens / 1 request"
              )
 
       assert has_element?(
@@ -1144,7 +1166,7 @@ defmodule CodexPoolerWeb.Admin.StatsLiveTest do
 
       safe_model =
         model_fixture(pool, %{
-          exposed_model_id: "gpt-6-sol",
+          exposed_model_id: "gpt-6.1-sol",
           display_name: "Model Usage Display Name #{sensitive_marker}"
         })
 
@@ -1195,18 +1217,17 @@ defmodule CodexPoolerWeb.Admin.StatsLiveTest do
             display_name: "Ranked Model Display Name #{sensitive_marker}"
           })
 
-        insert_hourly_model_usage_rollup!(
-          pool,
-          model,
-          as_of |> truncate_to_hour() |> DateTime.add(-1, :hour),
-          %{
-            total_tokens: total_tokens,
-            input_tokens: total_tokens,
-            cached_input_tokens: 0,
-            output_tokens: 0,
-            reasoning_tokens: 0
-          }
-        )
+        stats_model_usage_fixture(pool, model, %{
+          sensitive_marker: sensitive_marker,
+          as_of: as_of,
+          occurred_at: DateTime.add(as_of, -35, :minute),
+          correlation_id: "stats-model-usage-#{model_code}",
+          total_tokens: total_tokens,
+          input_tokens: total_tokens,
+          cached_input_tokens: 0,
+          output_tokens: 0,
+          reasoning_tokens: 0
+        })
       end
 
       {:ok, view, _html} =
@@ -1217,7 +1238,7 @@ defmodule CodexPoolerWeb.Admin.StatsLiveTest do
                "#stats-traffic-chart-plot[data-chart-legend='always'][data-chart-safe-tooltip='true'][data-chart-stacked='true'][data-chart-bar-radius='0']"
              )
 
-      assert has_element?(view, "#stats-traffic-chart", "633 tokens / 2 requests")
+      assert has_element?(view, "#stats-traffic-chart", "633 tokens / 7 requests")
       refute has_element?(view, "[id^='stats-model-usage-chart']")
 
       chart_html = view |> element("#stats-traffic-chart-plot") |> render()
@@ -1229,7 +1250,7 @@ defmodule CodexPoolerWeb.Admin.StatsLiveTest do
       model_series_names = Enum.drop(series_names, -1)
 
       assert series_names == [
-               "gpt-6-sol",
+               "gpt-6.1-sol",
                escaped_unsafe_model_code,
                "gpt-ranked-3",
                "gpt-ranked-4",
@@ -1244,7 +1265,7 @@ defmodule CodexPoolerWeb.Admin.StatsLiveTest do
       assert units == List.duplicate("tokens", 6) ++ ["requests"]
       assert value_kinds == List.duplicate("tokens", 6) ++ ["integer"]
       assert series |> Enum.at(5) |> Map.fetch!("data") |> Enum.sum() == 130
-      assert series |> List.last() |> Map.fetch!("data") |> Enum.sum() == 2
+      assert series |> List.last() |> Map.fetch!("data") |> Enum.sum() == 7
 
       assert [
                %{
@@ -1261,7 +1282,7 @@ defmodule CodexPoolerWeb.Admin.StatsLiveTest do
              ] = yaxis
 
       refute unsafe_model_code in series_names
-      assert chart_html =~ "gpt-6-sol"
+      assert chart_html =~ "gpt-6.1-sol"
       assert chart_html =~ "&amp;lt;img src=x onerror=alert(1)&amp;gt;"
       refute chart_html =~ "<img src=x onerror=alert(1)>"
       refute chart_html =~ "Model Usage Display Name"
@@ -2415,7 +2436,7 @@ defmodule CodexPoolerWeb.Admin.StatsLiveTest do
 
     %{identity: identity, assignment: assignment} = upstream_assignment_fixture(pool)
 
-    bucket = attrs |> Map.fetch!(:as_of) |> truncate_to_hour()
+    bucket = Map.get_lazy(attrs, :occurred_at, fn -> attrs |> Map.fetch!(:as_of) |> truncate_to_hour() end)
 
     request =
       request_fixture(%{pool: pool, api_key: api_key}, %{

@@ -20,10 +20,11 @@ defmodule CodexPooler.Accounting.Usage.Observatory.Queries do
     |> then(fn facts ->
       Repo.all(
         from(fact in subquery(facts),
-          group_by: [fact.bucket_index, fact.model_label],
+          group_by: [fact.bucket_index, fact.model_label, fact.model_name],
           select: %{
             bucket_index: fact.bucket_index,
             model_label: fact.model_label,
+            model_name: fact.model_name,
             request_count: count(fact.request_id),
             succeeded: sum(fact.succeeded),
             failed: sum(fact.failed),
@@ -48,10 +49,17 @@ defmodule CodexPooler.Accounting.Usage.Observatory.Queries do
     end)
   end
 
-  def outcomes(identity, window) do
-    Repo.all(
-      QueryScope.recent_outcomes(identity, window),
-      telemetry_options: [reporting_projection: :observatory_outcomes]
-    )
+  def outcomes(identity, window, cursor \\ nil) do
+    rows =
+      Repo.all(
+        QueryScope.recent_outcomes(identity, window, cursor),
+        telemetry_options: [reporting_projection: :observatory_outcomes]
+      )
+
+    {outcomes, extra} = Enum.split(rows, 200)
+    has_more = extra != []
+    next_cursor = if has_more, do: Map.take(List.last(outcomes), [:timestamp, :id])
+
+    %{outcomes: outcomes, outcomes_page: %{as_of: window.ended_at, next_cursor: next_cursor, has_more: has_more}}
   end
 end

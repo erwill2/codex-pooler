@@ -225,6 +225,36 @@ defmodule CodexPooler.InstanceSettingsTest do
     assert Repo.aggregate(Settings, :count) == 1
   end
 
+  test "legacy file cleanup interval loads and active file settings still persist" do
+    InstanceSettings.ensure_singleton!()
+
+    for interval <- [60, 86_400] do
+      assert %{num_rows: 1} =
+               Repo.query!(
+                 "UPDATE instance_settings SET files = jsonb_set(files, '{abandoned_upload_cleanup_interval_seconds}', $1::jsonb)",
+                 [interval]
+               )
+
+      loaded = InstanceSettings.get!()
+      original_size = loaded.files.max_size_bytes
+
+      refute Map.has_key?(loaded.files, :abandoned_upload_cleanup_interval_seconds)
+      refute Map.has_key?(OperationalSettings.from_instance_settings(loaded), :abandoned_upload_cleanup_interval_seconds)
+
+      assert {:ok, updated} =
+               InstanceSettings.update_system_settings(loaded, %{
+                 "files" => %{"upload_ttl_seconds" => interval + 1}
+               })
+
+      reloaded = InstanceSettings.get!()
+      assert reloaded.lock_version == updated.lock_version
+      assert reloaded.lock_version == loaded.lock_version + 1
+      assert reloaded.files.upload_ttl_seconds == interval + 1
+      assert reloaded.files.max_size_bytes == original_size
+      assert %{rows: [[false]]} = Repo.query!("SELECT files ? 'abandoned_upload_cleanup_interval_seconds' FROM instance_settings")
+    end
+  end
+
   test "baseline characterization preserves downstream websocket idle timeout and persistence round-trip" do
     settings = InstanceSettings.ensure_singleton!()
 
@@ -303,7 +333,7 @@ defmodule CodexPooler.InstanceSettingsTest do
   # PubSub message, and the scripted repo proves the cache reloaded from it.
   test "a committed postgres notification reloads the cache without a PubSub broadcast" do
     settings = InstanceSettings.current()
-    newer = %{settings | lock_version: settings.lock_version + 7}
+    newer = %{settings | lock_version: settings.lock_version + 7, ingress: %{settings.ingress | body_read_timeout_ms: 27_000}}
     assert %{postgres_listen: %{ref: listen_ref}} = :sys.get_state(Cache)
     assert is_reference(listen_ref)
 
@@ -319,6 +349,7 @@ defmodule CodexPooler.InstanceSettingsTest do
     assert_receive {Cache, {:applied, ^expected_lock_version}}, 5_000
     assert_received {ScriptedRepo, :get}
     assert InstanceSettings.current().lock_version == expected_lock_version
+    assert InstanceSettings.current().ingress.body_read_timeout_ms == 27_000
   end
 
   test "the cache listens again on the next reconciliation after its notification listener goes down" do
@@ -1446,6 +1477,28 @@ defmodule CodexPooler.InstanceSettingsTest do
   end
 
   @tag :sensitive
+  test "SMTP password keeps outer spaces and retries may be zero" do
+    %{user: user} =
+      AccountsFixtures.bootstrap_owner_fixture(%{"email" => AccountsFixtures.unique_user_email()})
+
+    scope = Scope.for_user(user, ["instance_owner"])
+    settings = InstanceSettings.ensure_singleton!()
+    password = " smtp-spaced-#{System.unique_integer([:positive])} "
+
+    attrs =
+      %{
+        "smtp" => %{"enabled" => true, "host" => "smtp.example.com", "username" => "mailer", "from" => "no-reply@example.com", "retries" => 0},
+        :current_scope => scope
+      }
+      |> InstanceSettings.put_smtp_password(password)
+
+    assert {:ok, updated} = InstanceSettings.update_system_settings(settings, attrs)
+    assert updated.smtp.retries == 0
+    assert {:ok, ^password} = InstanceSettings.decrypt_smtp_password(updated)
+    assert {:error, %Ecto.Changeset{}} = InstanceSettings.update_system_settings(updated, %{"smtp" => %{"retries" => -1}, :current_scope => scope})
+  end
+
+  @tag :sensitive
   test "blank SMTP password preserves the stored secret and explicit clear removes it" do
     %{user: user} =
       AccountsFixtures.bootstrap_owner_fixture(%{"email" => AccountsFixtures.unique_user_email()})
@@ -1528,7 +1581,7 @@ defmodule CodexPooler.InstanceSettingsTest do
     assert "must be present when SMTP username is set" in errors_on(changeset).smtp.password
   end
 
-  test "send_smtp_test_email/3 uses unsaved values, preserves stored password, passes runtime config, and leaves the row unchanged" do
+  test "send_smtp_test_email/4 uses unsaved values, preserves stored password, passes runtime config, and leaves the row unchanged" do
     %{user: user} =
       AccountsFixtures.bootstrap_owner_fixture(%{"email" => AccountsFixtures.unique_user_email()})
 
@@ -1599,7 +1652,7 @@ defmodule CodexPooler.InstanceSettingsTest do
     end)
 
     assert {:ok, %{code: :smtp_test_email_sent}} =
-             InstanceSettings.send_smtp_test_email(configured, success_attrs, scope)
+             InstanceSettings.send_smtp_test_email(configured, success_attrs, scope, "en")
 
     assert_received {^telemetry_ref, delivery_config}
     assert delivery_config[:relay] == "localhost"
@@ -1618,7 +1671,7 @@ defmodule CodexPooler.InstanceSettingsTest do
     assert current.lock_version == before.lock_version
   end
 
-  test "send_smtp_test_email/3 returns validation errors when auth requires a usable password and clear is explicit" do
+  test "send_smtp_test_email/4 returns validation errors when auth requires a usable password and clear is explicit" do
     %{user: user} =
       AccountsFixtures.bootstrap_owner_fixture(%{"email" => AccountsFixtures.unique_user_email()})
 
@@ -1640,12 +1693,12 @@ defmodule CodexPooler.InstanceSettingsTest do
       }
       |> InstanceSettings.clear_smtp_password()
 
-    assert {:error, changeset} = InstanceSettings.send_smtp_test_email(settings, attrs, scope)
+    assert {:error, changeset} = InstanceSettings.send_smtp_test_email(settings, attrs, scope, "en")
     assert "must be present when SMTP username is set" in errors_on(changeset).smtp.password
     assert_no_email_sent()
   end
 
-  test "send_smtp_test_email/3 returns a sanitized error when the signed-in operator email is missing" do
+  test "send_smtp_test_email/4 returns a sanitized error when the signed-in operator email is missing" do
     %{user: user} =
       AccountsFixtures.bootstrap_owner_fixture(%{"email" => AccountsFixtures.unique_user_email()})
 
@@ -1670,7 +1723,7 @@ defmodule CodexPooler.InstanceSettingsTest do
       }
 
     assert {:error, %{code: :smtp_test_email_recipient_missing, message: message} = error} =
-             InstanceSettings.send_smtp_test_email(settings, attrs, scope)
+             InstanceSettings.send_smtp_test_email(settings, attrs, scope, "en")
 
     assert message == "Signed-in operator email is required for SMTP test email"
     refute inspect(error) =~ user.email

@@ -201,9 +201,26 @@ that request.
 
 Compressed JSON ingress is enabled for `gzip`, `deflate`, and `zstd` when runtime
 support is available. New installations default to 128 MiB compressed, 256 MiB decompressed, a
-200:1 expansion ratio, and a 10-second decode timeout. Tune these four values and
+200:1 expansion ratio, and a 10-second decompression timeout. Tune these limits and
 the algorithm list together. Multipart uploads are not decompressed here; file,
 audio, and image routes keep their own route-specific limits.
+
+**Body read timeout (ms)** (`ingress.body_read_timeout_ms`) separately controls
+HTTP JSON body reception, including compressed bodies and MCP requests. It defaults
+to `15000` on new installations. Each socket read collects at most 64 KiB within
+that budget; it is not a deadline for the entire upload. **Decompression timeout
+(ms)** (`ingress.decompression_timeout_ms`) controls decoding after the compressed
+body has arrived. Existing installations without a saved body-read setting inherit
+their saved decompression timeout as the initial body-read value, preserving the
+operator's upload allowance.
+
+Runtime API body-read timeouts return HTTP `408` with `request_body_read_timeout`;
+MCP uses HTTP `408` with its JSON-RPC invalid-request envelope. The incomplete HTTP
+connection closes before upstream dispatch. To allow more time for body
+reception, change **Body read timeout (ms)** on **System > Firewall** while retaining
+the byte, expansion-ratio, and decompression limits. New requests use the saved
+value across replicas without restarting. These settings do not control upstream
+generation time, multipart uploads, or websocket frame reception.
 
 An image-heavy Codex history can exceed the byte limit before token-based
 compaction starts. Retrying the same body, or compacting with that same history,
@@ -212,19 +229,38 @@ cannot resolve a Pooler `413 compressed_request_too_large` or
 bytes** (`ingress.max_compressed_body_bytes`) and **Max decompressed bytes**
 (`ingress.max_decompressed_body_bytes`) on **System > Firewall**, then retry the
 blocked request. The current defaults in bytes are `134217728` and `268435456`.
-Existing installations retain their saved limits after an upgrade, including
-the former 32 MiB / 64 MiB defaults. An owner must save the larger values to
-adopt them. New HTTP requests use saved limits without a restart; websocket
+An upgrade raises an installation that still holds the earlier default pair of
+32 MiB / 64 MiB (`33554432` / `67108864`) to the current defaults; any other
+saved limit, including a pair where only one value equals the earlier default,
+stays as saved. New HTTP requests use saved limits without a restart; websocket
 connections capture their limits on upgrade and must reconnect to pick up a change.
+
+**Max decompressed bytes** also caps every websocket frame and message, and the
+native Codex websocket routes advertise it to clients in the
+`x-codex-websocket-max-message-bytes` upgrade response header when it is
+smaller than the provider's 128 MiB websocket message limit. A Codex client that
+reads the header sends a larger request over HTTP, where the same limit applies,
+so with a saved limit of 64 MiB a Codex request above 64 MiB ends in a `413`
+until an owner raises the limit.
 
 Choose limits for the memory available at the expected concurrent request count:
 compressed bodies, decompressed JSON, and parsed input coexist during decoding.
-Decoding occurs before gateway admission, so gateway concurrency limits do not
-cap simultaneous body decoding. The decompressed budget also bounds plain JSON,
-MCP request bodies and incoming websocket frames. Keep the ratio and timeout
+Runtime generation decoding occurs before gateway admission, so those concurrency
+limits do not cap simultaneous body decoding. The decompressed budget bounds plain
+JSON on runtime routes, MCP request bodies and incoming websocket frames; MCP
+authenticates and enters its dedicated admission lane before decoding. Keep the ratio and timeout
 budgets enabled, and check any reverse proxy body limit too. These are Pooler
 ingress budgets chosen to accommodate large histories, not a claim about the
 upstream's maximum body size. File and multipart upload budgets remain separate.
+
+Browser, admin and unrouted requests retain the ordinary 8,000,000-byte parsed-body
+limit, independently of runtime ingress settings. A small valid body can be parsed
+before an unrouted request returns `404`. Only authenticated `POST` requests to the
+exact `/backend-api/transcribe`, `/v1/files`, `/v1/audio/transcriptions` and
+`/v1/images/edits` routes use the 2,147,483,647-byte multipart parser envelope.
+Multipart accounting includes parsed headers and field bytes, not total HTTP wire
+size. File, audio and image validation still applies its own limits afterward;
+the parser envelope does not increase an upload's accepted domain limit.
 
 Pool image permission is checked after Pool API-key authentication and before
 body parsing for exactly these four actions: `POST /backend-api/codex/images/generations`,

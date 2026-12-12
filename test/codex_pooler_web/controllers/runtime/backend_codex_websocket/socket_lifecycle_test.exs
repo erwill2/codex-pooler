@@ -12,7 +12,9 @@ defmodule CodexPoolerWeb.Runtime.BackendCodexWebsocket.SocketLifecycleTest do
   alias CodexPooler.Accounting.{Attempt, LedgerEntry, Request}
   alias CodexPooler.FakeUpstream
   alias CodexPooler.Gateway.Payloads.RequestOptions
+  alias CodexPoolerWeb.Runtime.SettlementTransactionHold
   alias CodexPoolerWeb.Runtime.WebsocketCleanupFence
+  alias Ecto.Adapters.SQL.Sandbox
 
   alias CodexPooler.Gateway.Persistence.{
     BridgeDemotion,
@@ -334,7 +336,13 @@ defmodule CodexPoolerWeb.Runtime.BackendCodexWebsocket.SocketLifecycleTest do
           assert {:ok, state} = CodexResponsesSocket.handle_in({payload, [opcode: :text]}, state)
           assert {:push, {:text, ^delta_frame}, state} = receive_socket_push(state)
           assert {:push, {:text, ^terminal_frame}, state} = receive_socket_push(state)
-          settle_direct_socket_turn(state)
+          state = settle_direct_socket_turn(state)
+          # The receipt producer logs before its DB merge, but both run after
+          # the socket receives its delivery acknowledgement. Keep CaptureLog
+          # open through that producer event, then flush the Logger queue.
+          await_delivered_receipt!(setup.pool.id)
+          Logger.flush()
+          state
         end)
 
       assert MapSet.size(state.tasks) == 0
@@ -958,7 +966,7 @@ defmodule CodexPoolerWeb.Runtime.BackendCodexWebsocket.SocketLifecycleTest do
     end
   end
 
-  test "late websocket success after disconnect promotes an interrupted turn" do
+  test "late websocket usage after disconnect preserves the interrupted delivery outcome" do
     setup = gateway_setup(start_upstream(FakeUpstream.json_response(%{"data" => []})))
     {:ok, auth} = Access.authenticate_authorization_header(setup.authorization)
 
@@ -993,7 +1001,11 @@ defmodule CodexPoolerWeb.Runtime.BackendCodexWebsocket.SocketLifecycleTest do
     assert Repo.get!(CodexTurn, turn.id).status == "interrupted"
     assert Repo.get!(Request, reserved.request.id).status == "failed"
 
-    assert {:ok, _result} =
+    interrupted_request = Repo.get!(Request, reserved.request.id)
+    interrupted_attempt = Repo.get!(Attempt, attempt.id)
+    interrupted_turn = Repo.get!(CodexTurn, turn.id)
+
+    assert {:ok, result} =
              AttemptSettlement.finalize_success(
                reserved.request,
                attempt,
@@ -1001,25 +1013,39 @@ defmodule CodexPoolerWeb.Runtime.BackendCodexWebsocket.SocketLifecycleTest do
                %{response_status_code: 200}
              )
 
-    assert Repo.get!(CodexTurn, turn.id).status == "succeeded"
-    assert Repo.get!(CodexTurn, turn.id).error_code == nil
-    assert Repo.get!(Request, reserved.request.id).status == "succeeded"
-    assert Repo.get!(Request, reserved.request.id).last_error_code == nil
+    assert Repo.get!(CodexTurn, turn.id).status == "interrupted"
+    assert Repo.get!(CodexTurn, turn.id).error_code == "client_disconnected"
+    assert Repo.get!(Request, reserved.request.id).status == "failed"
+    assert Repo.get!(Request, reserved.request.id).last_error_code == "client_disconnected"
 
     reloaded_attempt = Repo.get!(Attempt, attempt.id)
-    assert reloaded_attempt.status == "succeeded"
-    assert reloaded_attempt.network_error_code == nil
-    assert reloaded_attempt.error_message == nil
+    assert reloaded_attempt.status == "failed"
+    assert reloaded_attempt.network_error_code == "client_disconnected"
+    assert reloaded_attempt.error_message == interrupted_attempt.error_message
+    assert reloaded_attempt.completed_at == interrupted_attempt.completed_at
+    assert Repo.get!(Request, reserved.request.id).completed_at == interrupted_request.completed_at
+    assert Repo.get!(CodexTurn, turn.id) == interrupted_turn
+    assert result.settlement.total_tokens == 2
+    assert result.settlement.usage_status == "usage_known"
+    assert Repo.get!(Request, reserved.request.id).usage_status == "usage_known"
+    assert reloaded_attempt.usage_status == "usage_known"
+    assert is_nil(reloaded_attempt.response_metadata["downstream_delivery"])
 
     assert %{items: [log]} =
              Accounting.list_request_logs(setup.pool, filters: %{request_id: reserved.request.id})
 
-    assert log.status == "succeeded"
-    assert log.errors == []
+    assert log.status == "failed"
+    assert Enum.any?(log.errors, &(&1.source == "request" and &1.code == "client_disconnected"))
+    assert Enum.any?(log.errors, &(&1.source == "attempt" and &1.code == "client_disconnected"))
+    CodexPooler.TestDiagnostics.puts(Jason.encode!(%{scenario: "socket_disconnect_late_usage", status: Repo.get!(Request, reserved.request.id).status, attempt: reloaded_attempt.status, turn: Repo.get!(CodexTurn, turn.id).status, tokens: result.settlement.total_tokens, log_status: log.status, errors: Enum.map(log.errors, &Map.take(&1, [:source, :code]))}))
   end
 
-  test "websocket terminate lets a response task released during grace finish before interrupting" do
+  test "websocket terminate preserves a response task settling across its grace period" do
+    on_exit(fn -> Sandbox.mode(Repo, :manual) end)
+    Sandbox.mode(Repo, :auto)
+
     setup = gateway_setup(start_upstream(FakeUpstream.json_response(%{"data" => []})))
+    register_unboxed_pool_cleanup!(setup)
     {:ok, auth} = Access.authenticate_authorization_header(setup.authorization)
 
     {:ok, session} = Gateway.start_codex_session(auth, %{accepted_turn_state: "task-drain"})
@@ -1043,50 +1069,99 @@ defmodule CodexPoolerWeb.Runtime.BackendCodexWebsocket.SocketLifecycleTest do
     assert {:ok, attempt} = Accounting.create_attempt(reserved.request, setup.assignment)
     assert {:ok, turn} = Gateway.start_codex_turn(session, reserved.request)
 
-    parent = self()
-    release_ref = make_ref()
+    registry = start_supervised!({ActivityRegistry, name: nil})
+    hold = SettlementTransactionHold.inside_transaction!()
+    test = self()
+    terminate_ref = make_ref()
 
-    {:ok, pid} =
+    # The same actor owns the task's result/ack mailbox and runs terminate/2,
+    # as a WebSock process does. Independent connections keep the real
+    # settlement transaction and concurrent disconnect cleanup separate.
+    {:ok, socket} =
       Task.start(fn ->
-        send(parent, {:task_drain_ready, self()})
+        {:ok, task} =
+          ResponseTask.start(
+            self(),
+            :proxy,
+            fn task ->
+              send(test, {:task_drain_ready, task})
+
+              receive do
+                {:settle, ^terminate_ref} -> :ok
+              end
+
+              result =
+                AttemptSettlement.finalize_success(
+                  reserved.request,
+                  attempt,
+                  %{status: "usage_known", input_tokens: 1, output_tokens: 1, total_tokens: 2},
+                  %{response_status_code: 200}
+                )
+
+              send(test, {:task_drain_finalized, task, result})
+              :ok
+            end,
+            fn _task, _reason -> :ok end,
+            activity_registry: registry
+          )
+
+        send(test, {:task_drain_socket, self(), task})
 
         receive do
-          {:finish_during_task_drain, ^release_ref} -> :ok
+          {:terminate, ^terminate_ref} -> :ok
         end
 
-        AttemptSettlement.finalize_success(
-          reserved.request,
-          attempt,
-          %{status: "usage_known", input_tokens: 1, output_tokens: 1, total_tokens: 2},
-          %{response_status_code: 200}
-        )
+        result =
+          CodexResponsesSocket.terminate(:closed, %{
+            tasks: MapSet.new([task]),
+            codex_session: session,
+            response_task_activity_registry: registry,
+            opts: %{
+              reason: "client_disconnected",
+              request_id: reserved.request.correlation_id,
+              reconnect_window_seconds: 300
+            }
+          })
 
-        send(parent, {:task_drain_finalized, self()})
-        send(parent, {:codex_response_done, self(), :ok})
+        send(test, {:task_drain_socket_stopped, self(), result})
       end)
 
+    on_exit(fn -> stop_task_drain_socket!(socket, terminate_ref) end)
+    assert_receive {:task_drain_socket, ^socket, pid}, @detection_timeout_ms
+    task_monitor = Process.monitor(pid)
+    socket_monitor = Process.monitor(socket)
+    on_exit(fn -> SettlementTransactionHold.release(hold, pid) end)
     assert_receive {:task_drain_ready, ^pid}, @detection_timeout_ms
 
-    terminator =
-      Task.async(fn ->
-        CodexResponsesSocket.terminate(:closed, %{
-          tasks: MapSet.new([pid]),
-          codex_session: session,
-          opts: %{
-            reason: "client_disconnected",
-            request_id: reserved.request.correlation_id,
-            reconnect_window_seconds: 300
-          }
-        })
-      end)
+    send(pid, {:settle, terminate_ref})
+    assert {^pid, %{backend: backend}} = SettlementTransactionHold.await_held!(hold)
+    assert is_integer(backend)
 
-    assert Task.yield(terminator, 25) == nil
+    # Observe the actual cancellation boundary, rather than assume a 25 ms
+    # yield put terminate/2 inside its 250 ms grace. SQL remains uncommitted
+    # until the socket has passed cancellation of abandoned tasks.
+    watch_task_drain_cleanup!(socket)
+    Code.ensure_loaded!(CodexResponsesSocket)
+    trace = {CodexResponsesSocket, :cancel_abandoned_response_tasks, 2}
+    on_exit(fn -> :erlang.trace_pattern(trace, false, [:local]) end)
+    assert :erlang.trace_pattern(trace, [{:_, [], [{:return_trace}]}], [:local]) == 1
+    assert :erlang.trace(socket, true, [:call, {:tracer, self()}]) == 1
+    send(socket, {:terminate, terminate_ref})
+
+    assert_receive {:trace, ^socket, :return_from, ^trace, :ok}, @detection_timeout_ms
+    :erlang.trace(socket, false, [:call])
+    :erlang.trace_pattern(trace, false, [:local])
     assert Process.alive?(pid)
+    assert {:settling, deadline} = ActivityRegistry.cancel_unless_settling(pid, :websocket_terminated, name: registry)
+    assert deadline > System.monotonic_time(:millisecond)
 
-    send(pid, {:finish_during_task_drain, release_ref})
-
-    assert_receive {:task_drain_finalized, ^pid}, @detection_timeout_ms
-    assert :ok = Task.await(terminator, @connection_shutdown_timeout_ms)
+    SettlementTransactionHold.release(hold, pid)
+    assert_receive {:task_drain_finalized, ^pid, {:ok, _result}}, @detection_timeout_ms
+    assert_receive {:task_drain_socket_stopped, ^socket, :ok}, @connection_shutdown_timeout_ms
+    assert_receive {:DOWN, ^task_monitor, :process, ^pid, :normal}, @detection_timeout_ms
+    assert_receive {:DOWN, ^socket_monitor, :process, ^socket, :normal}, @detection_timeout_ms
+    assert ActivityRegistry.activities(name: registry) == []
+    assert_receive {:task_drain_cleanup_finished, ^socket}, @detection_timeout_ms
 
     assert Repo.get!(CodexTurn, turn.id).status == "succeeded"
     assert Repo.get!(CodexTurn, turn.id).error_code == nil
@@ -1259,6 +1334,35 @@ defmodule CodexPoolerWeb.Runtime.BackendCodexWebsocket.SocketLifecycleTest do
     assert_receive ^unrelated
   end
 
+  defp watch_task_drain_cleanup!(socket) do
+    handler_id = {__MODULE__, make_ref()}
+    test = self()
+    on_exit(fn -> :telemetry.detach(handler_id) end)
+
+    :ok =
+      :telemetry.attach(
+        handler_id,
+        [:codex_pooler, :gateway, :websocket_control, :cleanup_finished],
+        fn _event, _measurements, metadata, _config ->
+          if metadata.caller == socket, do: send(test, {:task_drain_cleanup_finished, socket})
+        end,
+        nil
+      )
+  end
+
+  defp stop_task_drain_socket!(socket, terminate_ref) do
+    monitor = Process.monitor(socket)
+    send(socket, {:terminate, terminate_ref})
+
+    receive do
+      {:DOWN, ^monitor, :process, ^socket, _reason} -> :ok
+    after
+      @connection_shutdown_timeout_ms ->
+        Process.exit(socket, :kill)
+        assert_receive {:DOWN, ^monitor, :process, ^socket, _reason}, @detection_timeout_ms
+    end
+  end
+
   # Drives the socket-side bookkeeping a live WebSock process would receive
   # after the provider frames: activity token, cleanup receipts, gateway
   # result, and the post-push delivery acknowledgement, until no task remains.
@@ -1380,6 +1484,34 @@ defmodule CodexPoolerWeb.Runtime.BackendCodexWebsocket.SocketLifecycleTest do
       queued_response_payloads: :queue.new(),
       native_turn_output_task_pids: MapSet.new()
     }
+  end
+
+  defp await_delivered_receipt!(pool_id, deadline \\ nil) do
+    deadline = deadline || System.monotonic_time(:millisecond) + @detection_timeout_ms
+
+    attempt =
+      Repo.one(
+        from(a in Attempt,
+          join: r in Request,
+          on: r.id == a.request_id,
+          where: r.pool_id == ^pool_id,
+          order_by: [desc: a.started_at],
+          limit: 1
+        )
+      )
+
+    if is_map(attempt) and is_map(get_in(attempt.response_metadata || %{}, ["downstream_delivery"])) do
+      attempt
+    else
+      if System.monotonic_time(:millisecond) >= deadline do
+        flunk("expected the websocket delivery receipt to settle")
+      else
+        receive do
+        after
+          5 -> await_delivered_receipt!(pool_id, deadline)
+        end
+      end
+    end
   end
 
   defp socket_test_task do

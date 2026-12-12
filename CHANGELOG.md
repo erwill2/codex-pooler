@@ -7,6 +7,1411 @@
 * **upstreams:** allow account deletion in every status without removing Pool assignments first.
 * **gateway:** honor upstream routing priorities ahead of soft session affinity while preserving hard continuity and quota safeguards.
 
+## [0.17.12](https://github.com/icoretech/codex-pooler/compare/codex-pooler-v0.17.11...codex-pooler-v0.17.12) (2026-12-11)
+
+
+### Features
+
+* **models:** use GPT-6.3 Astra in client examples and development fixtures ([add8972](https://github.com/icoretech/codex-pooler/commit/add8972558ebb87ed70be501ce0c721ec5b2f2f9))
+
+
+### Bug Fixes
+
+* **dashboard:** lay out classic Grafana panels within the 24-column grid ([982de7b](https://github.com/icoretech/codex-pooler/commit/982de7bbd6cb106a785d42459374e2022082928b))
+* **pricing:** import GPT-6.3 Astra rates and validate media descriptors ([7ff6f39](https://github.com/icoretech/codex-pooler/commit/7ff6f3929aea6a0850055a4c21803e6ad4f9172b))
+
+## [0.17.11](https://github.com/icoretech/codex-pooler/compare/codex-pooler-v0.17.10...codex-pooler-v0.17.11) (2026-12-11)
+
+
+### Dependencies
+
+* qualify the Codex 0.177.0 catalog decoder and client identity ([30d5e6c](https://github.com/icoretech/codex-pooler/commit/30d5e6c063ef9ded3359a4f91ff2ad858203c21e))
+* qualify the Codex 0.177.1 catalog and buffering release event ([20b7ed4](https://github.com/icoretech/codex-pooler/commit/20b7ed439a18b3f8c2e80651d5b262979aabe713))
+
+## [0.17.10](https://github.com/icoretech/codex-pooler/compare/codex-pooler-v0.17.9...codex-pooler-v0.17.10) (2026-12-11)
+
+
+### Bug Fixes
+
+* **websocket:** distinguish combined and per-recording audio limits during compaction ([32c6ab5](https://github.com/icoretech/codex-pooler/commit/32c6ab58ba8926f97bb9e8a150209ed73e8da202))
+
+
+### Dependencies
+
+* align release and CI builds on Erlang/OTP 29.2 and Node 26.15.0 ([36a0fd7](https://github.com/icoretech/codex-pooler/commit/36a0fd7a0b7ee2b8cbdb661d0710c12a6f9b8663))
+* qualify the Codex 0.176.0 catalog decoder and client identity ([8696c1a](https://github.com/icoretech/codex-pooler/commit/8696c1afec312feba6b9ef27322f5f0c58a31b42))
+* update dependency phoenix_ecto to v4.7.1 ([#697](https://github.com/icoretech/codex-pooler/issues/697)) ([961fba9](https://github.com/icoretech/codex-pooler/commit/961fba96fcb90113236c6f5f6725c12755edf2fe))
+* update helm release codex-pooler to v0.18.7 ([#696](https://github.com/icoretech/codex-pooler/issues/696)) ([494e05f](https://github.com/icoretech/codex-pooler/commit/494e05fd5b883fe7256eb2d289113fb51affe62a))
+* update Phoenix, LiveView, Plug and Ranch ([6f03b84](https://github.com/icoretech/codex-pooler/commit/6f03b84bf0440d36cf5da3a5e9a854f947ba5935))
+* update the AI SDK contract probe to 7.1.4 ([3b2de22](https://github.com/icoretech/codex-pooler/commit/3b2de2251205c6ab3517d2557500af9c1ca3e6f7))
+* update the documentation site to Astro 7.5.0 ([431564c](https://github.com/icoretech/codex-pooler/commit/431564c55110435886d1a05207fb4bedd730a04f))
+
+
+### Tests
+
+* **ingress:** count JSON decoder calls in parser workers ([bbf1789](https://github.com/icoretech/codex-pooler/commit/bbf1789840c30f2ed81da7a9e03bd764a0be3f8e))
+
+## [0.17.9](https://github.com/icoretech/codex-pooler/compare/codex-pooler-v0.17.8...codex-pooler-v0.17.9) (2026-12-09)
+
+
+### Features
+
+* **admin:** open account relinking from reauthentication warnings and alerts ([b04a81d](https://github.com/icoretech/codex-pooler/commit/b04a81d3d4216767afb51be379e560cfef9e0741))
+
+
+### Bug Fixes
+
+* **quotas:** match pinned account resets to their provider credit receipt ([267b208](https://github.com/icoretech/codex-pooler/commit/267b20877d75948a5b3cf7fd136b6b227cbbad9d))
+
+## [0.17.8](https://github.com/icoretech/codex-pooler/compare/codex-pooler-v0.17.7...codex-pooler-v0.17.8) (2026-12-09)
+
+
+### Features
+
+* **auth:** remember the operator session on a private device ([cf861e7](https://github.com/icoretech/codex-pooler/commit/cf861e7a9403db09685a6fe4597db4dd0deb4009))
+
+
+### Bug Fixes
+
+* **responses:** preserve completed status on replayed tool calls ([37f4a91](https://github.com/icoretech/codex-pooler/commit/37f4a91e6a2da2f05a574b6f14aabec843b6470e))
+
+
+### Dependencies
+
+* qualify the Codex 0.175.0 client identity and catalog decoder ([895b86e](https://github.com/icoretech/codex-pooler/commit/895b86eee532691e8006f2c4d77e65e16bd61289))
+* update helm release codex-pooler to v0.18.6 ([#690](https://github.com/icoretech/codex-pooler/issues/690)) ([df8d0d1](https://github.com/icoretech/codex-pooler/commit/df8d0d1e64c6748ee0ecd491f87a854e4113bdda))
+
+
+### Tests
+
+* **accounting:** exercise scoped recovery lookup against recent sibling-key traffic ([e8d6544](https://github.com/icoretech/codex-pooler/commit/e8d6544973acb37ba2668512d4f2c99ebe90b778))
+* **accounting:** verify recovery index predicates across equivalent plans ([b828561](https://github.com/icoretech/codex-pooler/commit/b828561873a58ecf7a880f16af9e559ec3c8a39c))
+
+## [0.17.7](https://github.com/icoretech/codex-pooler/compare/codex-pooler-v0.17.6...codex-pooler-v0.17.7) (2026-12-07)
+
+
+### Bug Fixes
+
+* preserve request accounting when reported costs exceed storage limits ([ebcaf8d](https://github.com/icoretech/codex-pooler/commit/ebcaf8d44a4974ecec68dfefee3a183514da3712))
+* prevent websocket quota retries after generated output ([ed80906](https://github.com/icoretech/codex-pooler/commit/ed80906dbeb689aeee4893375aac43efdfc1f5d2))
+* **pricing:** bundle the December 2 OpenAI pricing catalog ([7cad8f7](https://github.com/icoretech/codex-pooler/commit/7cad8f73aacafd7691980cbb811ae8934bc1e7fb))
+
+
+### Dependencies
+
+* update dependency @fontsource-variable/roboto-condensed to v5.3.1 ([#688](https://github.com/icoretech/codex-pooler/issues/688)) ([8b19b72](https://github.com/icoretech/codex-pooler/commit/8b19b7265f94f9fcb08201e8366baaa6bf08a103))
+* update dependency swoosh to v1.31.0 ([#686](https://github.com/icoretech/codex-pooler/issues/686)) ([8678978](https://github.com/icoretech/codex-pooler/commit/8678978aea2219eeb41e179359c591a4def971b9))
+
+## [0.17.6](https://github.com/icoretech/codex-pooler/compare/codex-pooler-v0.17.5...codex-pooler-v0.17.6) (2026-12-07)
+
+
+### Features
+
+* identify Freehand requests and document desktop and CLI setup ([ad2b49d](https://github.com/icoretech/codex-pooler/commit/ad2b49dc56650d2f1b882d1c2897912c9db17ec2))
+
+
+### Dependencies
+
+* update dependency volar-service-yaml to v0.0.72 ([#683](https://github.com/icoretech/codex-pooler/issues/683)) ([172bd24](https://github.com/icoretech/codex-pooler/commit/172bd248ba8b388e69a20c861373407d3310e0dd))
+
+## [0.17.5](https://github.com/icoretech/codex-pooler/compare/codex-pooler-v0.17.4...codex-pooler-v0.17.5) (2026-12-04)
+
+
+### Performance Improvements
+
+* enable concurrent writes to relay callback shards ([9738266](https://github.com/icoretech/codex-pooler/commit/9738266b62a2162929cff68e9311dc5ec6c35a29))
+
+
+### Dependencies
+
+* qualify the Codex 0.174.0 client identity and catalog decoder ([64393b4](https://github.com/icoretech/codex-pooler/commit/64393b4ad27cd1c8986f19ea1487adbb4129e859))
+* update Gettext to 1.1.0 and regenerate catalog references ([1c744ea](https://github.com/icoretech/codex-pooler/commit/1c744eab4332eee13037b96532720aa3f08f516c))
+* update the AI SDK contract probe to 7.1.0 and refresh the docs lockfile ([428c703](https://github.com/icoretech/codex-pooler/commit/428c703b3be07bb5aa0a8c5128f39a1925ad5488))
+
+
+### Tests
+
+* **dev:** compare screenshot traffic slots across reseeds ([caa53cd](https://github.com/icoretech/codex-pooler/commit/caa53cd2ab3a71b2dc8ab8ed98e1cbfd79317e10))
+* **dev:** seed each inventory once in the profile transition test ([748722f](https://github.com/icoretech/codex-pooler/commit/748722fae953a5afcc0ba8eb42cfc66b14d828a4))
+* **websocket:** drain buffered frames when a peer closes before Pong ([efc93d7](https://github.com/icoretech/codex-pooler/commit/efc93d79a31ca95859d7312ab779a0903266a7c3))
+
+## [0.17.4](https://github.com/icoretech/codex-pooler/compare/codex-pooler-v0.17.3...codex-pooler-v0.17.4) (2026-12-03)
+
+
+### Bug Fixes
+
+* **accounting:** settle cache writes reported only by retention period ([755031a](https://github.com/icoretech/codex-pooler/commit/755031a103b68ef4592a815e9a0b7bf90e6bc0e1))
+
+## [0.17.3](https://github.com/icoretech/codex-pooler/compare/codex-pooler-v0.17.2...codex-pooler-v0.17.3) (2026-12-02)
+
+
+### Dependencies
+
+* qualify the Codex 0.173.0 catalog decoder and client identity ([b6e4c43](https://github.com/icoretech/codex-pooler/commit/b6e4c4353624b71601f0483d3d2efe4a31132da1))
+* update Astro, sitemap and the AI SDK contract probe ([30ade34](https://github.com/icoretech/codex-pooler/commit/30ade34757498ae36adfdc1e795b66ade86f51a5))
+* update dependency apexcharts to v8.10.0 ([#675](https://github.com/icoretech/codex-pooler/issues/675)) ([6927260](https://github.com/icoretech/codex-pooler/commit/692726011e45ac7d66ee1bad0a49c63993b819af))
+* update dependency cally to v0.10.1 ([#669](https://github.com/icoretech/codex-pooler/issues/669)) ([3e4fc27](https://github.com/icoretech/codex-pooler/commit/3e4fc27ec890981a1648254bdd746ee0aba490d3))
+* update dependency node to v26.14.0 ([#677](https://github.com/icoretech/codex-pooler/issues/677)) ([6eb7710](https://github.com/icoretech/codex-pooler/commit/6eb77105e8a8ed14a4f7aea475e46a125ff8ff22))
+* update dependency sharp to v0.35.6 ([#671](https://github.com/icoretech/codex-pooler/issues/671)) ([a31647b](https://github.com/icoretech/codex-pooler/commit/a31647b935f81eee4b8885e9e91f52918d952c00))
+* update Ecto and Ecto SQL to 3.15.0 ([3e7e091](https://github.com/icoretech/codex-pooler/commit/3e7e091d2b78a2f625b1c3b1d5a29d7c36864e7b))
+* update ghcr.io/icoretech/codex-docker docker tag to v0.173.0 ([#679](https://github.com/icoretech/codex-pooler/issues/679)) ([098d1b3](https://github.com/icoretech/codex-pooler/commit/098d1b374d9e4613faafd02aaf9aa46c86f5c444))
+
+
+### Tests
+
+* await prior websocket continuity before holding its window alias ([b80152e](https://github.com/icoretech/codex-pooler/commit/b80152ee00a6e2c09a366afb5723604565eeefcf))
+* observe committed sequence counts and completed pool traffic loads ([95201e6](https://github.com/icoretech/codex-pooler/commit/95201e6dd9cd532ba9ce827f05bb1c7c682bc017))
+* start only the event listener on PostgreSQL bridge peers ([9d40921](https://github.com/icoretech/codex-pooler/commit/9d40921839b0c58d10833976a799e495338eeda6))
+
+## [0.17.2](https://github.com/icoretech/codex-pooler/compare/codex-pooler-v0.17.1...codex-pooler-v0.17.2) (2026-11-29)
+
+
+### Bug Fixes
+
+* **admin:** keep keyboard focus inside the saved reset bank ([b3ce55b](https://github.com/icoretech/codex-pooler/commit/b3ce55bcaa1c6b6ca3e926e2739f47c6b64f48a3))
+* adopt corroborated weekly and monthly quota after saved resets ([9fb48a8](https://github.com/icoretech/codex-pooler/commit/9fb48a8703e3494c50687ea643525a9916d9bbb7))
+* **gateway:** recover from upstream websocket expiry ([c83fa29](https://github.com/icoretech/codex-pooler/commit/c83fa29c2edbd063b663f9a0e4774aeb81a5d258))
+* **quotas:** honor provider credit overage limits ([e7d34d9](https://github.com/icoretech/codex-pooler/commit/e7d34d98f6032673bf8cfbd58e7b42bb20fc869e))
+* show pending weekly and monthly readings in quota details ([f6ec2d7](https://github.com/icoretech/codex-pooler/commit/f6ec2d79d84461062713d4449eadad52e9274285))
+
+
+### Dependencies
+
+* update dependency apexcharts to v8.9.2 ([#667](https://github.com/icoretech/codex-pooler/issues/667)) ([0ce0717](https://github.com/icoretech/codex-pooler/commit/0ce071766a09b2e32dfec663be4c35b4a99b2db2))
+* update helm release codex-pooler to v0.18.1 ([#668](https://github.com/icoretech/codex-pooler/issues/668)) ([c98e508](https://github.com/icoretech/codex-pooler/commit/c98e5082bf65a4fab7f2924fb29d7329cd604e2a))
+
+
+### Tests
+
+* keep bridge timeout metadata available to finalization ([63da125](https://github.com/icoretech/codex-pooler/commit/63da12585616bdba19b19f552ca9c9f4c262c3db))
+* keep the compaction websocket client reading during barrier waits ([9e785ea](https://github.com/icoretech/codex-pooler/commit/9e785ea973cec6fdc053cdb9c53cb5d74455900a))
+* limit the shortened owner drain deadline to suspended settlement ([39754a5](https://github.com/icoretech/codex-pooler/commit/39754a5a55da512cf552ea03445bb3cae69edfea))
+* verify native websocket completions preserve input transformations ([b45f9a2](https://github.com/icoretech/codex-pooler/commit/b45f9a25ccc7ada820ba20bdb21b9253d21a7172))
+
+## [0.17.1](https://github.com/icoretech/codex-pooler/compare/codex-pooler-v0.17.0...codex-pooler-v0.17.1) (2026-11-27)
+
+
+### Bug Fixes
+
+* normalize websocket upgrade headers before recording first-event errors ([094b728](https://github.com/icoretech/codex-pooler/commit/094b7284d3d89730a55ba1386428bb4253a237ff))
+* **pricing:** import source-qualified Healthcare Standard rates ([3419177](https://github.com/icoretech/codex-pooler/commit/3419177780395b3898124e099f009b86402aba9e))
+* request full history for interrupted mailbox continuations ([1eb68d5](https://github.com/icoretech/codex-pooler/commit/1eb68d5cd9f8a0fa8b4727089f34561d4911178b))
+
+
+### Dependencies
+
+* pin Erlang/OTP 29.1.3 for local, CI and release builds ([7b71e53](https://github.com/icoretech/codex-pooler/commit/7b71e53cffc52b37bec308acf43c33823e58bc2b))
+* update Cally, daisyUI and Starlight and refresh frontend locks ([eb81fce](https://github.com/icoretech/codex-pooler/commit/eb81fce292a4629f46cc232a84fdd8e58084074e))
+* update DBConnection to 2.10.3 ([0ed0895](https://github.com/icoretech/codex-pooler/commit/0ed089522185d0057a5db056bdb9dfc6d77ba5c7))
+* update dependency lazy_html to v0.1.15 ([#661](https://github.com/icoretech/codex-pooler/issues/661)) ([c88a029](https://github.com/icoretech/codex-pooler/commit/c88a0297a0fa6f10d2a2e39c0bd6074fc95584bd))
+* update dependency lazy_html to v0.1.16 ([#665](https://github.com/icoretech/codex-pooler/issues/665)) ([b40d5c4](https://github.com/icoretech/codex-pooler/commit/b40d5c4eb99e6dc359f8b75bf8859d33f39adb97))
+* update helm release codex-pooler to v0.17.6 ([#662](https://github.com/icoretech/codex-pooler/issues/662)) ([d8090a8](https://github.com/icoretech/codex-pooler/commit/d8090a8f75792b638913bf89f0db65f7d6c9e272))
+* update helm release codex-pooler to v0.18.0 ([#664](https://github.com/icoretech/codex-pooler/issues/664)) ([114bd85](https://github.com/icoretech/codex-pooler/commit/114bd85efec80fda1e4788b438b640f2af3d81c7))
+* update the AI SDK OpenAI contract probe to AI SDK 7.0.183 ([15d2484](https://github.com/icoretech/codex-pooler/commit/15d2484b8dc88b8530349b8e1448bf35570eca91))
+
+
+### Tests
+
+* reuse a peer node across remote websocket auth failover cases ([01695a1](https://github.com/icoretech/codex-pooler/commit/01695a1a76e4da8ea78eccf28ac13e34e8d19211))
+* scope the recovery deadline to the held-lock phase ([3ba1f0b](https://github.com/icoretech/codex-pooler/commit/3ba1f0b15bf064989debb6859ccb5bb3f7fe474f))
+* verify rollback and notification order after transaction owner exit ([9a0bcd8](https://github.com/icoretech/codex-pooler/commit/9a0bcd86d25e6528a3fc6be1ba81d925b1e9d724))
+
+## [0.17.0](https://github.com/icoretech/codex-pooler/compare/codex-pooler-v0.16.7...codex-pooler-v0.17.0) (2026-11-24)
+
+
+### Bug Fixes
+
+* **gateway:** carry retry delays into native capacity failure events ([9e2272f](https://github.com/icoretech/codex-pooler/commit/9e2272fd32a65fab80e93958e134152a6fe743a8))
+* **gateway:** preserve terminal API-key spend limits for Codex ([a071a8f](https://github.com/icoretech/codex-pooler/commit/a071a8f35299a348ef071c694ad6cdf28febdbcf))
+
+
+### Dependencies
+
+* qualify the Codex 0.172.0 catalog decoder and client identity ([61cdfa6](https://github.com/icoretech/codex-pooler/commit/61cdfa6527dec44c7172bf2637844aab6471fc83))
+
+
+### Miscellaneous Chores
+
+* target Codex Pooler 0.17.0 for release ([2c525a3](https://github.com/icoretech/codex-pooler/commit/2c525a34c7b91ff6c06c809457da38f3a7f5c6bd))
+
+## [0.16.7](https://github.com/icoretech/codex-pooler/compare/codex-pooler-v0.16.6...codex-pooler-v0.16.7) (2026-11-23)
+
+
+### Features
+
+* **compose:** support PostgreSQL 19 as an opt-in database image ([ebba13c](https://github.com/icoretech/codex-pooler/commit/ebba13c8ee6251ff54647392956fe52029397bdb))
+
+
+### Bug Fixes
+
+* **admin:** focus the OAuth callback field after opening or copying the link ([f10e420](https://github.com/icoretech/codex-pooler/commit/f10e420d2cf623daca0f82b241db05b6eb15e9e0))
+
+
+### Dependencies
+
+* refresh Rollup, Undici and other documentation build dependencies ([acfd523](https://github.com/icoretech/codex-pooler/commit/acfd5238c38949cf7c704dd89b034f8cc4b0ecfd))
+* update Argon2 to 5.0.0 and Phoenix LiveView to 1.2.15 ([4b6a63d](https://github.com/icoretech/codex-pooler/commit/4b6a63df9864f67f56d31377f94920112da9a2a8))
+* update dependency daisyui to v5.8.2 ([#632](https://github.com/icoretech/codex-pooler/issues/632)) ([cb3d9d7](https://github.com/icoretech/codex-pooler/commit/cb3d9d77cb798bee0e9d87459d032e82843a55b1))
+* update dependency postgrex to v0.23.0 ([#658](https://github.com/icoretech/codex-pooler/issues/658)) ([dde15ec](https://github.com/icoretech/codex-pooler/commit/dde15ecab95b9fa2bacbcd41eb0efab7ed4c561c))
+* update helm release codex-pooler to v0.17.4 ([#653](https://github.com/icoretech/codex-pooler/issues/653)) ([07763d9](https://github.com/icoretech/codex-pooler/commit/07763d9769c7eabf0cffef4d86efb43ccc312428))
+* update helm release codex-pooler to v0.17.5 ([#656](https://github.com/icoretech/codex-pooler/issues/656)) ([d79264f](https://github.com/icoretech/codex-pooler/commit/d79264f1bc771826d553cb5350f2225fe871d8cf))
+* update the AI SDK OpenAI contract probe to AI SDK 7.0.181 ([7d806d2](https://github.com/icoretech/codex-pooler/commit/7d806d2545b9680599e6bcd233e368e3e7d60d05))
+
+
+### Tests
+
+* verify native trace ordering by execution timestamp ([a674da3](https://github.com/icoretech/codex-pooler/commit/a674da3060560626cc0e56206f7eeaebbb078cb5))
+
+
+### Miscellaneous Chores
+
+* **i18n:** refresh OAuth dialog and clipboard button source references ([2273507](https://github.com/icoretech/codex-pooler/commit/22735071ad4790e8c5a3550f66ef8a4b759e5008))
+
+## [0.16.6](https://github.com/icoretech/codex-pooler/compare/codex-pooler-v0.16.5...codex-pooler-v0.16.6) (2026-11-21)
+
+
+### Bug Fixes
+
+* **chat:** build assistant content from message output text only ([11529cb](https://github.com/icoretech/codex-pooler/commit/11529cb4e43fd258110a93f81d1ad0a02e5cf62f))
+
+
+### Dependencies
+
+* update dependency phoenix to v1.8.17 ([#651](https://github.com/icoretech/codex-pooler/issues/651)) ([bbe0599](https://github.com/icoretech/codex-pooler/commit/bbe0599687b7d2a402e1b5584cf97382963555fe))
+* update dependency phoenix_live_view to v1.2.14 ([#652](https://github.com/icoretech/codex-pooler/issues/652)) ([6d821eb](https://github.com/icoretech/codex-pooler/commit/6d821eb857383d4238515774834ac708efa7fb2b))
+* update helm release codex-pooler to v0.17.3 ([#649](https://github.com/icoretech/codex-pooler/issues/649)) ([0aab4b8](https://github.com/icoretech/codex-pooler/commit/0aab4b8425d3d8548644687b1b70896541c0c594))
+
+
+### Tests
+
+* **websocket:** wait for the owner deadline before sending a late final ([c41a6bf](https://github.com/icoretech/codex-pooler/commit/c41a6bf418da7ef314dd2ead9b1d1e1671224622))
+
+## [0.16.5](https://github.com/icoretech/codex-pooler/compare/codex-pooler-v0.16.4...codex-pooler-v0.16.5) (2026-11-20)
+
+
+### Bug Fixes
+
+* **admin:** tighten quota meter spacing and remove the duplicate cap badge ([d921df0](https://github.com/icoretech/codex-pooler/commit/d921df057baa21f87d316799d752d59541f6f5ed))
+
+
+### Dependencies
+
+* qualify the Codex 0.171.0 catalog decoder and client identity ([adbe6cd](https://github.com/icoretech/codex-pooler/commit/adbe6cd57254013fd035b7f8b439bb3c329c76d2))
+* update ghcr.io/icoretech/codex-docker docker tag to v0.171.0 ([#647](https://github.com/icoretech/codex-pooler/issues/647)) ([a3309e0](https://github.com/icoretech/codex-pooler/commit/a3309e0d820c55386d54ee1860146033e25bad7a))
+
+
+### Miscellaneous Chores
+
+* sync published quota meter fix with local main ([329d53c](https://github.com/icoretech/codex-pooler/commit/329d53ceb378e019b00bdde84631b64b6be9d219))
+
+## [0.16.4](https://github.com/icoretech/codex-pooler/compare/codex-pooler-v0.16.3...codex-pooler-v0.16.4) (2026-11-19)
+
+
+### Bug Fixes
+
+* **gateway:** settle HTTP pool checkout timeouts before upstream dispatch ([627c9fd](https://github.com/icoretech/codex-pooler/commit/627c9fd3ea550a035c0bb9b8756137e791496ecb))
+* **pricing:** validate GPT-Live session rates during catalog refresh ([01be430](https://github.com/icoretech/codex-pooler/commit/01be430c8924275c9481d61c3c48dded83f306bd))
+* **site:** center the header button labels on their capitals ([d609921](https://github.com/icoretech/codex-pooler/commit/d60992193979094f3239bae88eeeb1e1a66b5e73))
+
+
+### Dependencies
+
+* update astro monorepo ([#645](https://github.com/icoretech/codex-pooler/issues/645)) ([d83a984](https://github.com/icoretech/codex-pooler/commit/d83a98498386975d1fb4ef6f0be462dd56495124))
+* update dependency apexcharts to v8.9.1 ([#646](https://github.com/icoretech/codex-pooler/issues/646)) ([24e0a2a](https://github.com/icoretech/codex-pooler/commit/24e0a2a500c825d7849a5b3c836f6edc6c387e49))
+* update dependency finch to v0.25.0 ([#643](https://github.com/icoretech/codex-pooler/issues/643)) ([f4976fd](https://github.com/icoretech/codex-pooler/commit/f4976fd363af7892a98b3c616d7a0c776e7534bf))
+* update helm release codex-pooler to v0.17.2 ([#642](https://github.com/icoretech/codex-pooler/issues/642)) ([dd8a8c0](https://github.com/icoretech/codex-pooler/commit/dd8a8c098909e697f2b05a7c6f6dc5ab7ca5a9c2))
+* update Swoosh to 1.30.0 and idna to 8.0.0 ([9813a15](https://github.com/icoretech/codex-pooler/commit/9813a151b531ad0f4e9478c74df8dd9820546172))
+
+
+### Miscellaneous Chores
+
+* **pricing:** refresh bundled GPT-Live duration descriptors ([ef963c9](https://github.com/icoretech/codex-pooler/commit/ef963c941ee2bb113d05b3e0fd78f9b5f6b93edb))
+
+## [0.16.3](https://github.com/icoretech/codex-pooler/compare/codex-pooler-v0.16.2...codex-pooler-v0.16.3) (2026-11-18)
+
+
+### Bug Fixes
+
+* **ingress:** raise installations still on the former default body limits ([a2e8bd9](https://github.com/icoretech/codex-pooler/commit/a2e8bd92bd9ef4bd30b88945b30df07ed0bb964b))
+
+## [0.16.2](https://github.com/icoretech/codex-pooler/compare/codex-pooler-v0.16.1...codex-pooler-v0.16.2) (2026-11-18)
+
+
+### Bug Fixes
+
+* **accounting:** reserve a replayed generated image as one image, not its base64 text ([495af89](https://github.com/icoretech/codex-pooler/commit/495af896165fb95caaee5601b895491aecbdfe64))
+* **gateway:** follow the provider's 128 MiB websocket message limit ([72e11e4](https://github.com/icoretech/codex-pooler/commit/72e11e4634acf53746de3f3c703ebbedc54838a1))
+* **quota:** record reconciliation priming state on every assignment of the identity ([38e7e3d](https://github.com/icoretech/codex-pooler/commit/38e7e3d180d6a61a08e8569bfa77fe217bca14e8))
+* **repo:** check text files out with LF line endings on Windows ([3e4531e](https://github.com/icoretech/codex-pooler/commit/3e4531ec1f73c0109bd73c51c16f519ee711feb0))
+* **search:** match LIKE metacharacters in operator search literally ([2e5298e](https://github.com/icoretech/codex-pooler/commit/2e5298e1819ecebedab85d91a63c59634f37aa3e))
+* **v1:** accept replayed image_generation_call items ([29396fd](https://github.com/icoretech/codex-pooler/commit/29396fd9258dfd0a42de2d41c8467a8b107b14a3))
+* **v1:** refuse Responses background_options and image explicitly ([44d4481](https://github.com/icoretech/codex-pooler/commit/44d44814af01cb7c84bee3a01f0990672b4e49e6))
+
+
+### Dependencies
+
+* qualify the Codex 0.170.0 catalog decoder ([c177d7c](https://github.com/icoretech/codex-pooler/commit/c177d7caac0eee2cef3454b4825f2a70c7fdd09a))
+* update the Codex smoke image to 0.170.0 ([9a27d85](https://github.com/icoretech/codex-pooler/commit/9a27d8535aa8f443a14ae1bf1e46eeb8aa88e828))
+
+
+### Tests
+
+* **browser:** pin Phoenix's default secure headers beside the custom CSP ([ba19f42](https://github.com/icoretech/codex-pooler/commit/ba19f42d48f93b309e10e76395f63cc6464e8e1d))
+
+## [0.16.1](https://github.com/icoretech/codex-pooler/compare/codex-pooler-v0.16.0...codex-pooler-v0.16.1) (2026-11-18)
+
+
+### Features
+
+* **pricing:** apply effective ultrafast windows ([4e20b4f](https://github.com/icoretech/codex-pooler/commit/4e20b4f392d5a37f2f8a07e1808c36758211327b))
+
+
+### Bug Fixes
+
+* **pricing:** fail closed on source-conditioned rates ([5fe608a](https://github.com/icoretech/codex-pooler/commit/5fe608ad618d2cd6fcaf8893fc33d81ff64308b6))
+
+
+### Dependencies
+
+* qualify the Codex 0.169.1 catalog decoder ([38c663f](https://github.com/icoretech/codex-pooler/commit/38c663f2e54675a8d6df017ef47c49f3fecf8039))
+* refresh the docs lockfile and Helm chart examples ([6dba398](https://github.com/icoretech/codex-pooler/commit/6dba398db4ae30817ee19c225769f983b81e3717))
+* update ApexCharts to 8.9.0 and daisyUI to 5.8.1 ([fca4706](https://github.com/icoretech/codex-pooler/commit/fca4706186b7fbc8a2203c1e7d67851b7536428a))
+* update Bandit, Plug, NimblePool and Telemetry ([2d4c906](https://github.com/icoretech/codex-pooler/commit/2d4c9067c4f330ce38b603f31ad76a5852435a2d))
+* update the AI SDK and OpenAI adapter used by contract probes ([8daa4dc](https://github.com/icoretech/codex-pooler/commit/8daa4dc5e1e2629598ae4a0d8e1ba8d579577436))
+* update the Codex smoke image to 0.169.1 ([05499bb](https://github.com/icoretech/codex-pooler/commit/05499bb5601b21363c95be932e21aaf75c610f80))
+
+
+### Tests
+
+* **pricing:** cover the exact ultrafast cutover boundary ([3f81350](https://github.com/icoretech/codex-pooler/commit/3f813505a8babff1bda7c2f81d4b4ec000cc299e))
+
+
+### Miscellaneous Chores
+
+* **pricing:** refresh bundled openai pricing catalog ([6d554ac](https://github.com/icoretech/codex-pooler/commit/6d554accf6de1463c80ccfc70f0d758f0087f493))
+* **renovate:** migrate the dependency dashboard setting ([9123eb6](https://github.com/icoretech/codex-pooler/commit/9123eb6f1b812ac82386188577fb66afc771dea7))
+
+## [0.16.0](https://github.com/icoretech/codex-pooler/compare/codex-pooler-v0.15.1...codex-pooler-v0.16.0) (2026-11-17)
+
+
+### Features
+
+* **upstreams:** add a per-account usage cap ([31f561a](https://github.com/icoretech/codex-pooler/commit/31f561a75e5f65b7fa40ac341907db1ced6723ee))
+
+
+### Bug Fixes
+
+* **upstreams:** keep route filtering side-effect free without a usage cap ([1a08e98](https://github.com/icoretech/codex-pooler/commit/1a08e98cf144c783adab1597a7df8df300becb38))
+
+
+### Dependencies
+
+* refresh frontend, documentation and SDK dependencies ([4d61fe2](https://github.com/icoretech/codex-pooler/commit/4d61fe2b994f06ae01ec75dc6abcac059e786748))
+* update dependency @astrojs/starlight to v0.42.11 ([#630](https://github.com/icoretech/codex-pooler/issues/630)) ([3736f62](https://github.com/icoretech/codex-pooler/commit/3736f62c42fb49257d31373dfe1636e8d45ae48d))
+* update dependency sobelow to v0.19.0 ([#633](https://github.com/icoretech/codex-pooler/issues/633)) ([bf93f4f](https://github.com/icoretech/codex-pooler/commit/bf93f4fdd137c9535ebf1115f012f4471899e6af))
+* update helm release codex-pooler to v0.16.0 ([#634](https://github.com/icoretech/codex-pooler/issues/634)) ([e40161e](https://github.com/icoretech/codex-pooler/commit/e40161e352e5170358789bb768330cf24b9ddd51))
+
+
+### Tests
+
+* **v1:** cover translated Chat tool choices ([2966663](https://github.com/icoretech/codex-pooler/commit/29666633334a14d0270c57921f0409233632056c))
+
+
+### Miscellaneous Chores
+
+* release 0.16.0 ([f6c235f](https://github.com/icoretech/codex-pooler/commit/f6c235f8fd9044ff42d084f7cb546fc09d354785))
+
+## [0.15.1](https://github.com/icoretech/codex-pooler/compare/codex-pooler-v0.15.0...codex-pooler-v0.15.1) (2026-11-13)
+
+
+### Bug Fixes
+
+* **images:** accept explicit PNG output format ([64dcaa4](https://github.com/icoretech/codex-pooler/commit/64dcaa430d51fb7963fa38bf2e2ec50eceddb70c))
+* preserve Codex 0.169 request-policy terminal authority ([3c9bd8a](https://github.com/icoretech/codex-pooler/commit/3c9bd8a4fde71486b6007a2f8c6b051bc5c58ac2))
+* qualify Codex 0.168 session-budget terminal handling ([7accce8](https://github.com/icoretech/codex-pooler/commit/7accce87262b916b97fe09ddc707257df4ebc74d))
+* **responses:** preserve explicit deployment policy denials ([f3b3d57](https://github.com/icoretech/codex-pooler/commit/f3b3d57fb42bf14dd11f09152f7de39f0449fb50))
+
+
+### Dependencies
+
+* update ghcr.io/icoretech/codex-docker docker tag to v0.169.0 ([#609](https://github.com/icoretech/codex-pooler/issues/609)) ([c55a3ef](https://github.com/icoretech/codex-pooler/commit/c55a3ef909e1ad383547627cb3987ed13b7f0ace))
+* update helm release codex-pooler to v0.15.9 ([#629](https://github.com/icoretech/codex-pooler/issues/629)) ([74a7e37](https://github.com/icoretech/codex-pooler/commit/74a7e3746d7ea8f45aa7fe59e94e1c5691df9cac))
+
+## [0.15.0](https://github.com/icoretech/codex-pooler/compare/codex-pooler-v0.14.9...codex-pooler-v0.15.0) (2026-11-12)
+
+
+### Bug Fixes
+
+* **accounts:** apply an edited operator Pool list as a delta on current assignments ([04ce547](https://github.com/icoretech/codex-pooler/commit/04ce5479a7c5ba565eb254f35e56b942b710c7aa))
+* **admin:** apply only the Pool editor's own account and API key changes on save ([823f07c](https://github.com/icoretech/codex-pooler/commit/823f07c7dc8d0c21a0e833e2c0baff19bdd893c1))
+* **admin:** drop a revoked Pool's request data from the upstream cockpit at once ([8d56628](https://github.com/icoretech/codex-pooler/commit/8d5662823614994f70c82353c96a5dab0b4407b1))
+* **admin:** keep a Lens filter load when an automatic refresh queues behind it ([1510f55](https://github.com/icoretech/codex-pooler/commit/1510f553ced4309675088b53e119c066001cbd5e))
+* **admin:** keep a newer role or Pool revocation when a stale operator editor saves ([a89e4c0](https://github.com/icoretech/codex-pooler/commit/a89e4c09d1cd8df503cf06e4763568bcb86270e1))
+* **admin:** keep newer routing permissions when a stale Pool editor saves ([cbdeea1](https://github.com/icoretech/codex-pooler/commit/cbdeea1d6011bfe5081d1f8d77fb18524ae5417a))
+* **alerts:** scope an evaluator clear to the evaluating rule's incident targets ([629ac30](https://github.com/icoretech/codex-pooler/commit/629ac305f20e67d9c52cf604133aebc12ba7102d))
+* **auth:** end a pending second-factor login when the operator password changes ([9c9c6e3](https://github.com/icoretech/codex-pooler/commit/9c9c6e3972b3f151d2eab2419c373648eaac67bc))
+* **gateway:** advertise renewed source deadlines to a peer owner before they lapse ([1e16c95](https://github.com/icoretech/codex-pooler/commit/1e16c95133d31efeab43f1eb393173108a579bc7))
+* **gateway:** keep tool and output schemas opaque to the media input guard ([d5d24fa](https://github.com/icoretech/codex-pooler/commit/d5d24fa51b85935794b1cb8a7a2737ac48c1f446))
+* **gateway:** leave structured tool results and schemas out of the prompt-cache downgrade ([7ee602a](https://github.com/icoretech/codex-pooler/commit/7ee602a6d3682778e1b49abbcf78f8c402691b5f))
+* **mcp:** mask email-valued upstream labels in request-log output ([df88a3a](https://github.com/icoretech/codex-pooler/commit/df88a3a2dfd904a8f42cc1e9d4e7a1cbcf7c7711))
+* **self-host:** fail generate-env on secret errors and never overwrite a concurrent target ([bbf9ff0](https://github.com/icoretech/codex-pooler/commit/bbf9ff0a0b09996677aa73921ef83ff0895ec67e))
+* **settings:** keep SMTP password bytes exactly and allow zero SMTP retries ([4d854fc](https://github.com/icoretech/codex-pooler/commit/4d854fc77c58a81628eb239111ee655916c5d92e))
+* **status:** reset accrued omissions when a named unreadable incident reappears ([beedfdc](https://github.com/icoretech/codex-pooler/commit/beedfdc3a294c319a1998f0bb65a954846edb9fe))
+* **upstreams:** re-authorize pause and reactivate under the identity lock ([9b737ad](https://github.com/icoretech/codex-pooler/commit/9b737add563aa74bffee1f4dd263aebc32c26335))
+
+
+### Miscellaneous Chores
+
+* **i18n:** refresh gettext source references ([25e0d58](https://github.com/icoretech/codex-pooler/commit/25e0d58f690fb70bb611be746b8a5a35e25d35c9))
+* release 0.15.0 ([512f706](https://github.com/icoretech/codex-pooler/commit/512f7062fd17f5a09eb582c0d0186a9289b3f887))
+
+## [0.14.9](https://github.com/icoretech/codex-pooler/compare/codex-pooler-v0.14.8...codex-pooler-v0.14.9) (2026-11-12)
+
+
+### Dependencies
+
+* refresh dependencies and qualify Codex 0.167.2 ([91a9abf](https://github.com/icoretech/codex-pooler/commit/91a9abf61ec4fe646e1224cc628ae82fa637a779))
+* update helm release codex-pooler to v0.15.8 ([18293e1](https://github.com/icoretech/codex-pooler/commit/18293e1aea4f45d0471fb5798c0e88d01935dc20))
+
+## [0.14.8](https://github.com/icoretech/codex-pooler/compare/codex-pooler-v0.14.7...codex-pooler-v0.14.8) (2026-11-11)
+
+
+### Dependencies
+
+* refresh dependencies and qualify Codex 0.167.1 ([5c546a3](https://github.com/icoretech/codex-pooler/commit/5c546a3c1d519d367b638c6f15af065d7439f911))
+* update dependency astro to v7.4.8 ([#620](https://github.com/icoretech/codex-pooler/issues/620)) ([10eebe4](https://github.com/icoretech/codex-pooler/commit/10eebe4815d3575a4908422bcf21c48b26fc08ef))
+* update helm release codex-pooler to v0.15.6 ([#618](https://github.com/icoretech/codex-pooler/issues/618)) ([bf77101](https://github.com/icoretech/codex-pooler/commit/bf771018723d115c8167b5f01bc2405458da6702))
+* update helm release codex-pooler to v0.15.7 ([#623](https://github.com/icoretech/codex-pooler/issues/623)) ([d21137d](https://github.com/icoretech/codex-pooler/commit/d21137d4855206452dc48ba8b502c8b6c9a7edbc))
+
+
+### Tests
+
+* synchronize upstream snapshot refresh assertions ([8ac7dc7](https://github.com/icoretech/codex-pooler/commit/8ac7dc7cc4942029270fed914475566922c2656c))
+
+## [0.14.7](https://github.com/icoretech/codex-pooler/compare/codex-pooler-v0.14.6...codex-pooler-v0.14.7) (2026-11-09)
+
+
+### Bug Fixes
+
+* **responses:** restore unambiguous function call namespaces ([73bb7e8](https://github.com/icoretech/codex-pooler/commit/73bb7e8a4d7a4c74877b6d794e5967cbd0dea29e))
+
+## [0.14.6](https://github.com/icoretech/codex-pooler/compare/codex-pooler-v0.14.5...codex-pooler-v0.14.6) (2026-11-08)
+
+
+### Bug Fixes
+
+* fence native retries and settle deleted-channel deliveries ([f63ec65](https://github.com/icoretech/codex-pooler/commit/f63ec6502008afc62c360dbe72196221473bf7cf))
+* **gateway:** skip HTTP refresh for terminal runtime auth denials ([eac7908](https://github.com/icoretech/codex-pooler/commit/eac7908546d10d1148e05118e11900f90f3fe04a))
+
+
+### Dependencies
+
+* refresh frontend and SDK contract dependencies ([2e478c1](https://github.com/icoretech/codex-pooler/commit/2e478c1127b1a228b138a13e43346390654858fc))
+* update dependency @astrojs/starlight to v0.42.10 ([#614](https://github.com/icoretech/codex-pooler/issues/614)) ([e7f73b2](https://github.com/icoretech/codex-pooler/commit/e7f73b205ebfd86d698f3aa5ebea3fb82c908cac))
+* update dependency tailwindlabs/tailwindcss to v4.3.5 ([#613](https://github.com/icoretech/codex-pooler/issues/613)) ([ff7042b](https://github.com/icoretech/codex-pooler/commit/ff7042bc056a9f01baf0ebba0f6511e4c34fa757))
+* update helm release codex-pooler to v0.15.4 ([#615](https://github.com/icoretech/codex-pooler/issues/615)) ([6310947](https://github.com/icoretech/codex-pooler/commit/6310947c3c63365855c151a4474a7f14821fe5c8))
+* update helm release codex-pooler to v0.15.5 ([9183bea](https://github.com/icoretech/codex-pooler/commit/9183bea77b7490f044e9de694515c9683d405a13))
+
+## [0.14.5](https://github.com/icoretech/codex-pooler/compare/codex-pooler-v0.14.4...codex-pooler-v0.14.5) (2026-11-07)
+
+
+### Bug Fixes
+
+* preserve weekly reset evidence during active traffic ([9be441f](https://github.com/icoretech/codex-pooler/commit/9be441f70e6c9b922f1680e6d05c093c6d570f91))
+
+
+### Dependencies
+
+* update helm release codex-pooler to v0.15.3 ([#610](https://github.com/icoretech/codex-pooler/issues/610)) ([3c1bca4](https://github.com/icoretech/codex-pooler/commit/3c1bca4dcc378c863202f0230c41ed67dd5af5f3))
+
+## [0.14.4](https://github.com/icoretech/codex-pooler/compare/codex-pooler-v0.14.3...codex-pooler-v0.14.4) (2026-11-06)
+
+
+### Dependencies
+
+* support Codex 0.167.0 catalog and client identity ([f119bbe](https://github.com/icoretech/codex-pooler/commit/f119bbed444f6b081256546637b9740a3425ae72))
+* update AI SDK contract probe packages ([48fc610](https://github.com/icoretech/codex-pooler/commit/48fc61004cb23a8b9d355af6288a01bcb97e8038))
+* update Astro to 7.4.7 and refresh docs packages ([261736e](https://github.com/icoretech/codex-pooler/commit/261736e101ab5bd8f086dbcf89169ae124550ea0))
+* update dependency @astrojs/starlight to v0.42.9 ([#605](https://github.com/icoretech/codex-pooler/issues/605)) ([076ad7a](https://github.com/icoretech/codex-pooler/commit/076ad7ac688fb5df9961e182dfd3d682676ed4e4))
+* update dependency websock_adapter to v0.7.1 ([#606](https://github.com/icoretech/codex-pooler/issues/606)) ([9cdfc05](https://github.com/icoretech/codex-pooler/commit/9cdfc0523f9f57fcaa9e50fdb34c8df2c6fd82af))
+* update Ecto to 3.14.3 and NimbleOptions to 1.2.0 ([0ba0fcb](https://github.com/icoretech/codex-pooler/commit/0ba0fcbb06fd4a6172a1b546457a19e86bb38dae))
+
+
+### Tests
+
+* allow per-lane auto-compaction limits in the Codex fixture ([19b7f9c](https://github.com/icoretech/codex-pooler/commit/19b7f9cd2e26471b0b877407952d6989a6697ae9))
+
+## [0.14.3](https://github.com/icoretech/codex-pooler/compare/codex-pooler-v0.14.2...codex-pooler-v0.14.3) (2026-11-05)
+
+
+### ⚠ BREAKING CHANGES
+
+* public Images requests using GPT Image 2.5 aliases or dated snapshots must switch to gpt-image-2.6-flare or gpt-image-2.6-sunburst.
+
+### Features
+
+* use GPT Image 2.6 for generation and edits ([5a2380d](https://github.com/icoretech/codex-pooler/commit/5a2380d857bf71d83a0feebf953c44d6ce12ae8e))
+
+
+### Bug Fixes
+
+* forward provider headers to file storage uploads ([3c42b35](https://github.com/icoretech/codex-pooler/commit/3c42b35dafe4a7890b3c0f74d17c2c7364d684ed))
+
+
+### Dependencies
+
+* refresh OpenAI pricing catalog for GPT Image 2.6 ([791a96e](https://github.com/icoretech/codex-pooler/commit/791a96e675b06543d44aa9f4568ae4e19d8fffbe))
+* update dependency astro to v7.4.5 ([#600](https://github.com/icoretech/codex-pooler/issues/600)) ([f5fb787](https://github.com/icoretech/codex-pooler/commit/f5fb78707cafe0b271ba6d693544d5255a4e8e9a))
+* update dependency lazy_html to v0.1.14 ([#603](https://github.com/icoretech/codex-pooler/issues/603)) ([4633a39](https://github.com/icoretech/codex-pooler/commit/4633a39711de424b939dce0520b2489c90fcbc43))
+* update dependency tailwindlabs/tailwindcss to v4.3.4 ([#601](https://github.com/icoretech/codex-pooler/issues/601)) ([0b4afb2](https://github.com/icoretech/codex-pooler/commit/0b4afb2380d817cda88c207dbd119836c9f3b73d))
+* update helm release codex-pooler to v0.15.2 ([#604](https://github.com/icoretech/codex-pooler/issues/604)) ([45dfc9e](https://github.com/icoretech/codex-pooler/commit/45dfc9e126982df453cacf64911d1e9f94758f69))
+
+## [0.14.2](https://github.com/icoretech/codex-pooler/compare/codex-pooler-v0.14.1...codex-pooler-v0.14.2) (2026-11-03)
+
+
+### Bug Fixes
+
+* allow manual resets after historical verification timeouts ([98fadd1](https://github.com/icoretech/codex-pooler/commit/98fadd1db5be9a6e5b35b370acfd65a9f1df37f7))
+* describe pending resets as waiting for quota evidence ([33c6550](https://github.com/icoretech/codex-pooler/commit/33c655021b3a198a83e4ef9b484f99e1f317a653))
+* distinguish recovered circuits from active recovery ([5f678f2](https://github.com/icoretech/codex-pooler/commit/5f678f2e40e74a00971b7d68487a7a9c4cedacd3))
+* separate request-body reads from decompression timeouts ([a4f31c1](https://github.com/icoretech/codex-pooler/commit/a4f31c1b84826978953bfea4f9cbbd6e5be2a5af))
+
+
+### Dependencies
+
+* lock file maintenance ([61dcd2a](https://github.com/icoretech/codex-pooler/commit/61dcd2aaf73fc21ee41afaf5c8e7a24fdcb2a402))
+* update helm release codex-pooler to v0.15.1 ([4c734db](https://github.com/icoretech/codex-pooler/commit/4c734db2d6f8ecf3b922d5bb6f8e041e83fb087d))
+
+
+### Tests
+
+* cover native GIF image requests and animated results ([7388a99](https://github.com/icoretech/codex-pooler/commit/7388a99ee87c05d45c9c1c0341270ff258c12394))
+
+## [0.14.1](https://github.com/icoretech/codex-pooler/compare/codex-pooler-v0.14.0...codex-pooler-v0.14.1) (2026-10-31)
+
+
+### Bug Fixes
+
+* allow account changes for completed collaboration history ([a78808a](https://github.com/icoretech/codex-pooler/commit/a78808a5b926484bdddc78cba9b000b9754d39e6))
+* bind reset verification and retire prior quota cycles ([fb5a882](https://github.com/icoretech/codex-pooler/commit/fb5a8820064967336b707a224667d5b4158358f3))
+
+
+### Dependencies
+
+* update ApexCharts to 8.7 ([ea77b65](https://github.com/icoretech/codex-pooler/commit/ea77b652df3effed30967ba81dd3c3b5d58cbc57))
+* update coding SDK contract dependencies ([0e38bc5](https://github.com/icoretech/codex-pooler/commit/0e38bc5fba8c5303439c6ee039a283f3bb019ce8))
+* update dependency @astrojs/starlight to v0.42.8 ([#593](https://github.com/icoretech/codex-pooler/issues/593)) ([dd6a1dd](https://github.com/icoretech/codex-pooler/commit/dd6a1dd0821b87e71d4b0fdee29f1cc3386779cd))
+* update documented Helm chart to 0.15.0 ([bc211fc](https://github.com/icoretech/codex-pooler/commit/bc211fca43abe16525cc0cdbdfcfa7c7e2f454e3))
+* update Elixir and active CI dependency tracking ([98183e0](https://github.com/icoretech/codex-pooler/commit/98183e0dfa607f196229b55a0fa9c63bfb73608f))
+* update Grafana SDK while preserving stat reductions ([783fb43](https://github.com/icoretech/codex-pooler/commit/783fb43a621483674b0929891a5841d48dbf8d05))
+* update Phoenix HTML and Sobelow ([42c8dc4](https://github.com/icoretech/codex-pooler/commit/42c8dc48bbd831552dabcbe831f8c6d90bb1dffd))
+
+
+### Tests
+
+* protect real settling tasks in socket termination fixtures ([00b75ce](https://github.com/icoretech/codex-pooler/commit/00b75cefcc1cc299745b86efa6772f0c8016c2d6))
+* retain normal owner deadlines in active drain recovery fixtures ([be55cfc](https://github.com/icoretech/codex-pooler/commit/be55cfc6eaf9177a8b682a4cf117a3f86d17264b))
+
+## [0.14.0](https://github.com/icoretech/codex-pooler/compare/codex-pooler-v0.13.24...codex-pooler-v0.14.0) (2026-10-31)
+
+
+### Features
+
+* **i18n:** add English and Simplified Chinese localization ([8acbfc3](https://github.com/icoretech/codex-pooler/commit/8acbfc386b0e25b5fee2c607b1b8c4faa1895232))
+* **i18n:** sync Tolgee catalogs through reviewed pull requests ([df84678](https://github.com/icoretech/codex-pooler/commit/df8467800e6d822cac2aa629a4774bd8437152bc))
+
+
+### Bug Fixes
+
+* **i18n:** keep request cache summaries on one line ([9d86370](https://github.com/icoretech/codex-pooler/commit/9d8637057f9117ef8670e40a277548ec5cefc657))
+* **i18n:** resolve browser locale through runtime router plugs ([86deaec](https://github.com/icoretech/codex-pooler/commit/86deaec64dc5013cca6ac4cb418c79c78f28c8fb))
+* preserve provider retry advice on native websocket 429s ([8482ee6](https://github.com/icoretech/codex-pooler/commit/8482ee6fbad633f04843df33a9c80a85e4c31283))
+
+
+### Dependencies
+
+* update dependency apexcharts to v8.6.0 ([#592](https://github.com/icoretech/codex-pooler/issues/592)) ([5fa13cd](https://github.com/icoretech/codex-pooler/commit/5fa13cd37b947d1e8e82d95034d93ae0e349f80d))
+
+
+### Tests
+
+* **i18n:** require catalog validation in the static CI sequence ([32166fa](https://github.com/icoretech/codex-pooler/commit/32166faeb2cda71cf4892c82491de2326a851ecb))
+
+
+### Miscellaneous Chores
+
+* **pricing:** refresh bundled openai pricing catalog ([45e820b](https://github.com/icoretech/codex-pooler/commit/45e820b8ba0d83e49faf9ed9b0012010f8405853))
+* release 0.14.0 ([b710314](https://github.com/icoretech/codex-pooler/commit/b7103146c79f393ce305747dfa8f20b4cf72ebfa))
+
+## [0.13.24](https://github.com/icoretech/codex-pooler/compare/codex-pooler-v0.13.23...codex-pooler-v0.13.24) (2026-10-30)
+
+
+### Bug Fixes
+
+* **deps:** update Codex identity and catalog support to 0.166.0 ([13ad857](https://github.com/icoretech/codex-pooler/commit/13ad8579445d8635b003aa3b7c1b10d12e4466e2))
+* recover oversized native startups with encrypted tool replay ([fb89b09](https://github.com/icoretech/codex-pooler/commit/fb89b099cd5176f957af74ef0dd0d51e25dc7b67))
+
+
+### Dependencies
+
+* update dependency astro to v7.4.4 ([#516](https://github.com/icoretech/codex-pooler/issues/516)) ([c7e8f69](https://github.com/icoretech/codex-pooler/commit/c7e8f69c74dd9374e5091c3871dafbf043856460))
+* update dependency node to v26.13.0 ([#589](https://github.com/icoretech/codex-pooler/issues/589)) ([613301e](https://github.com/icoretech/codex-pooler/commit/613301ea0d38b15a0441ebda63365e3b4b5e3e5c))
+
+## [0.13.23](https://github.com/icoretech/codex-pooler/compare/codex-pooler-v0.13.22...codex-pooler-v0.13.23) (2026-10-29)
+
+
+### Bug Fixes
+
+* send bounded pending controls during native websocket compaction ([1054683](https://github.com/icoretech/codex-pooler/commit/105468335720742ae571e8f8bbc284c39e01df5f))
+
+
+### Dependencies
+
+* update helm release codex-pooler to v0.14.14 ([#582](https://github.com/icoretech/codex-pooler/issues/582)) ([d05c191](https://github.com/icoretech/codex-pooler/commit/d05c1914ec65e2517e5f4912284320d882659c25))
+* update helm release codex-pooler to v0.14.15 ([#586](https://github.com/icoretech/codex-pooler/issues/586)) ([a0ebb49](https://github.com/icoretech/codex-pooler/commit/a0ebb49ea3cfa8fd3b515e2e72987f591371cc6f))
+* update Sobelow, Swoosh and Bandit security patch ([8e0bfc5](https://github.com/icoretech/codex-pooler/commit/8e0bfc56114a143ae1ba3b8201c03cd26834f9d5))
+* update websock_adapter to 0.7.0 ([1995af9](https://github.com/icoretech/codex-pooler/commit/1995af97cd6b908e49200525293a6a570ced9bd4))
+
+
+### Tests
+
+* fix CI diagnostic and peer teardown races ([0012be0](https://github.com/icoretech/codex-pooler/commit/0012be022861dd4c4d1632771c3ee78ada1914dd))
+* separate websocket fixture setup from idle and drain deadlines ([9e86e04](https://github.com/icoretech/codex-pooler/commit/9e86e042a30982579b0e1ad744f56c0db237cc79))
+
+## [0.13.22](https://github.com/icoretech/codex-pooler/compare/codex-pooler-v0.13.21...codex-pooler-v0.13.22) (2026-10-28)
+
+
+### Bug Fixes
+
+* recover mailbox continuations after interrupted executions ([ae375f3](https://github.com/icoretech/codex-pooler/commit/ae375f3be9edd8c758ff1b0d8e3008121779f488))
+
+
+### Tests
+
+* establish waiter enqueue order before checking release semantics ([5da30a4](https://github.com/icoretech/codex-pooler/commit/5da30a4c217ea867127b075e072caf57a6bd1fa3))
+
+## [0.13.21](https://github.com/icoretech/codex-pooler/compare/codex-pooler-v0.13.20...codex-pooler-v0.13.21) (2026-10-28)
+
+
+### Bug Fixes
+
+* **auth:** fit TOTP controls within narrow login cards ([fd20d2e](https://github.com/icoretech/codex-pooler/commit/fd20d2e581f57dd08eea15c8a5f505e8f2f511e1))
+* **auth:** focus the first TOTP field on login ([a40377b](https://github.com/icoretech/codex-pooler/commit/a40377bc1e4de428617d970557ae82aa02a0c3f5))
+
+## [0.13.20](https://github.com/icoretech/codex-pooler/compare/codex-pooler-v0.13.19...codex-pooler-v0.13.20) (2026-10-28)
+
+
+### Bug Fixes
+
+* **accounting:** fence live native http predecessors ([e679121](https://github.com/icoretech/codex-pooler/commit/e67912195bd5cb44a61c1032a485da2d1eef820d))
+* **admin:** hold queued stats refreshes while paused ([6b44d60](https://github.com/icoretech/codex-pooler/commit/6b44d606e366f385ea47815a148d88bdc3385d18))
+* **admin:** omit absent delivery attention labels ([8196713](https://github.com/icoretech/codex-pooler/commit/819671383567f3cb9fe8871944d9fbc980c3b136))
+* **alerts:** check editor revisions before disabling ([70538cd](https://github.com/icoretech/codex-pooler/commit/70538cd0f4963b890321aed3d72378866558ee08))
+* **alerts:** fence stale writes and retain delivery history ([c1a1ac3](https://github.com/icoretech/codex-pooler/commit/c1a1ac3d36cd480b2ab42471c029e2a5b88ca70e))
+* **alerts:** recover detached deliveries without job records ([c496950](https://github.com/icoretech/codex-pooler/commit/c4969506961a1bb200516a13a1d9aa596320f6e5))
+* **gateway:** honor live admission capacity during dequeue ([41cbc5b](https://github.com/icoretech/codex-pooler/commit/41cbc5b695075b8e6c712e119ebdc7b7d5953cf7))
+* **upstreams:** fence rejection during account deletion ([514194a](https://github.com/icoretech/codex-pooler/commit/514194ab3edfe80a292aba0617d3560cff4eac81))
+
+
+### Dependencies
+
+* update Codex client to 0.165.0 ([9c4a746](https://github.com/icoretech/codex-pooler/commit/9c4a7469450661854de14176536c8c04b8e36619))
+* update Codex smoke image to 0.165.0 ([268f6cc](https://github.com/icoretech/codex-pooler/commit/268f6cc119c02b32bdb9f760d506bdbe45e7f688))
+
+## [0.13.19](https://github.com/icoretech/codex-pooler/compare/codex-pooler-v0.13.18...codex-pooler-v0.13.19) (2026-10-27)
+
+
+### Tests
+
+* **websocket:** assert dropped frames after server close ([6661130](https://github.com/icoretech/codex-pooler/commit/6661130555f2fd4d47fda16bafaf65a145f73c5c))
+
+## [0.13.18](https://github.com/icoretech/codex-pooler/compare/codex-pooler-v0.13.17...codex-pooler-v0.13.18) (2026-10-27)
+
+
+### Dependencies
+
+* refresh documentation and native build dependency locks ([28c3748](https://github.com/icoretech/codex-pooler/commit/28c374818a973c39eaa8ca1d6320f2d1519ee904))
+* update Bandit to 1.14.0 ([de41568](https://github.com/icoretech/codex-pooler/commit/de41568d452a80c269844032f1d80227a7e10ed1))
+
+
+### Tests
+
+* **gateway:** bind healthy listeners before selecting refused ports ([89814cf](https://github.com/icoretech/codex-pooler/commit/89814cf39acf99f9f9def67fe9e9863541356dbb))
+
+## [0.13.17](https://github.com/icoretech/codex-pooler/compare/codex-pooler-v0.13.16...codex-pooler-v0.13.17) (2026-10-27)
+
+
+### Bug Fixes
+
+* **compat:** accept request-level twelve-hour cache TTLs ([95936af](https://github.com/icoretech/codex-pooler/commit/95936afbd6b542096ead78a2108677841ab93de6))
+
+
+### Dependencies
+
+* update dependency apexcharts to v8.5.0 ([#540](https://github.com/icoretech/codex-pooler/issues/540)) ([a35c617](https://github.com/icoretech/codex-pooler/commit/a35c617ace59a6a413b5db5ba37e428cccd1a84b))
+* update helm release codex-pooler to v0.14.11 ([#570](https://github.com/icoretech/codex-pooler/issues/570)) ([ed20941](https://github.com/icoretech/codex-pooler/commit/ed209417a20f1e67e949f71a979f04c9d1e6b91d))
+* update helm release codex-pooler to v0.14.13 ([#573](https://github.com/icoretech/codex-pooler/issues/573)) ([d3440fa](https://github.com/icoretech/codex-pooler/commit/d3440faa78705418c819badd117ca09c15d21638))
+
+
+### Tests
+
+* **gateway:** cover hosted search options with image inputs ([2b58ec0](https://github.com/icoretech/codex-pooler/commit/2b58ec0fa348b235576aba224770b2307007b6ea))
+
+## [0.13.16](https://github.com/icoretech/codex-pooler/compare/codex-pooler-v0.13.15...codex-pooler-v0.13.16) (2026-10-25)
+
+
+### Features
+
+* **gateway:** persist scoped websocket size recovery denials ([7652f56](https://github.com/icoretech/codex-pooler/commit/7652f5699799eadf84be2bbab05d21b174811447))
+
+
+### Bug Fixes
+
+* **accounting:** recover native admissions after uncertain commits ([5a4ec35](https://github.com/icoretech/codex-pooler/commit/5a4ec3548be0a3461724e4d8c1681e12f4d24d05))
+* **gateway:** direct scoped oversized reconnects to HTTP ([a500407](https://github.com/icoretech/codex-pooler/commit/a500407efcd8923e34d75f48b307926733bfc727))
+* **gateway:** prepare native mailbox claims before database checkout ([3300d50](https://github.com/icoretech/codex-pooler/commit/3300d509b52d79109dc00ac44a64eb7a515e90b9))
+* **gateway:** reject oversized native histories before reservation ([125f3d3](https://github.com/icoretech/codex-pooler/commit/125f3d3c08db1102358fd88db3f22a6dcc751846))
+* **websocket:** keep upstream message-size closes health-neutral ([ec87bff](https://github.com/icoretech/codex-pooler/commit/ec87bff56ae3447b8e5295210df97546a96988fa))
+
+
+### Tests
+
+* **gateway:** align websocket contract with client fallback ([93034b8](https://github.com/icoretech/codex-pooler/commit/93034b887b51b12bacd0885b5c8ddfa2f1a2b937))
+* **gateway:** load mailbox coordinator before installing traces ([d4f39ea](https://github.com/icoretech/codex-pooler/commit/d4f39ea2910a6738621015f2eec82b5b875184a7))
+* **gateway:** require successful oversized preflight exclusions ([4278a4d](https://github.com/icoretech/codex-pooler/commit/4278a4de638aca02b325cbaa467574c0b3528d5c))
+
+## [0.13.15](https://github.com/icoretech/codex-pooler/compare/codex-pooler-v0.13.14...codex-pooler-v0.13.15) (2026-10-25)
+
+
+### Bug Fixes
+
+* **alerts:** detach incident targets when rule conditions change ([8448a46](https://github.com/icoretech/codex-pooler/commit/8448a467e0574d2477ba1db0b636326992f3a685))
+* **compat:** accept nested prompt-cache breakpoint TTLs ([89f5f5b](https://github.com/icoretech/codex-pooler/commit/89f5f5bb4260e32f14323295fe3e64a450dd17c0))
+* **compat:** preserve late chat stream errors ([1707a9c](https://github.com/icoretech/codex-pooler/commit/1707a9cc0a0b2701cd897d284239d857b5da7255))
+* **files:** mark complete file lists as terminal pages ([834ccb0](https://github.com/icoretech/codex-pooler/commit/834ccb08e6ae15ce6550790ecde38009695265f4))
+* **mcp:** disambiguate quota selectors across workspaces ([a97796a](https://github.com/icoretech/codex-pooler/commit/a97796a7fc45523907041693979aafe495df786a))
+
+
+### Dependencies
+
+* update dependency @astrojs/starlight to v0.42.7 ([#566](https://github.com/icoretech/codex-pooler/issues/566)) ([5abee76](https://github.com/icoretech/codex-pooler/commit/5abee761f9e738ab30b41486fc1c1575b049b0e2))
+* update helm release codex-pooler to v0.14.10 ([#568](https://github.com/icoretech/codex-pooler/issues/568)) ([ab74213](https://github.com/icoretech/codex-pooler/commit/ab74213fbe3c82deb501e1d83b77347949eb4867))
+
+
+### Tests
+
+* **alerts:** preload peer recovery callbacks ([9a3171f](https://github.com/icoretech/codex-pooler/commit/9a3171f23977a0c49dbbf5d87810a92ba6443745))
+* **ci:** format Pages trigger admission assertions ([8e4cb18](https://github.com/icoretech/codex-pooler/commit/8e4cb1855b85d5862a05305f8720c162a809ae12))
+* **gateway:** replan reads after installing lifecycle error views ([49b3ce1](https://github.com/icoretech/codex-pooler/commit/49b3ce1c8b2bda6d7d9e76abdd01e5c97697ab2e))
+
+## [0.13.14](https://github.com/icoretech/codex-pooler/compare/codex-pooler-v0.13.13...codex-pooler-v0.13.14) (2026-10-24)
+
+
+### Dependencies
+
+* update Tailwind installer to 0.5.2 for larger headers ([9b36730](https://github.com/icoretech/codex-pooler/commit/9b36730ad2673ac0498b359e538322ddc0a5b5e4))
+
+## [0.13.13](https://github.com/icoretech/codex-pooler/compare/codex-pooler-v0.13.12...codex-pooler-v0.13.13) (2026-10-24)
+
+
+### Bug Fixes
+
+* **websocket:** renew local leases and fence stale cleanup ([7fd3ac2](https://github.com/icoretech/codex-pooler/commit/7fd3ac258f536fc387b6063fdfe7c5966adf9605))
+
+## [0.13.12](https://github.com/icoretech/codex-pooler/compare/codex-pooler-v0.13.11...codex-pooler-v0.13.12) (2026-10-23)
+
+
+### Bug Fixes
+
+* **pricing:** import duration-specific cache write rates ([f52dda7](https://github.com/icoretech/codex-pooler/commit/f52dda7982e69e4c589e07792a42f9fa0a81fef7))
+* **v1:** reject unsupported function tool names before dispatch ([1b1e55f](https://github.com/icoretech/codex-pooler/commit/1b1e55f6a71ac7cd617295d807a261b50acceeb9))
+* **v1:** scope Responses function names by namespace ([0793ba1](https://github.com/icoretech/codex-pooler/commit/0793ba134482ae91061e9e235d9803f75ee2e3ab))
+
+
+### Dependencies
+
+* update plug_crypto to 2.2.1 ([4f738e7](https://github.com/icoretech/codex-pooler/commit/4f738e789cf1e7d6578b8f8ca9066c4e08496ec6))
+
+
+### Tests
+
+* measure ExUnit module durations at event producers ([017f4a2](https://github.com/icoretech/codex-pooler/commit/017f4a2d5c189de30b8a6f0c65d5690527344248))
+
+## [0.13.11](https://github.com/icoretech/codex-pooler/compare/codex-pooler-v0.13.10...codex-pooler-v0.13.11) (2026-10-23)
+
+
+### Bug Fixes
+
+* **websocket:** settle completed turns after downstream detach ([b239bb4](https://github.com/icoretech/codex-pooler/commit/b239bb47edecf9dd3409ac51745e8b563cb908f2))
+
+
+### Dependencies
+
+* qualify Codex 0.164 catalog decoding ([19d17fe](https://github.com/icoretech/codex-pooler/commit/19d17fe74630b8a6646b57d7ae9a4565a618312e))
+* update ghcr.io/icoretech/codex-docker docker tag to v0.164.0 ([#560](https://github.com/icoretech/codex-pooler/issues/560)) ([f35eeb4](https://github.com/icoretech/codex-pooler/commit/f35eeb425430a22d0238e6c83ba8a6705de4e090))
+* update helm release codex-pooler to v0.14.8 ([#557](https://github.com/icoretech/codex-pooler/issues/557)) ([3c12611](https://github.com/icoretech/codex-pooler/commit/3c1261173aa209319976f28a1d7bb0b538a57c32))
+
+
+### Tests
+
+* **accounting:** inspect structured query plan nodes ([42feda0](https://github.com/icoretech/codex-pooler/commit/42feda03fb5b9ab01392f704abcd6969d16fb8b2))
+* **websocket:** await submitter exit after result delivery ([c90949a](https://github.com/icoretech/codex-pooler/commit/c90949ad8757599dca71a6bc6040b833d967944f))
+
+## [0.13.10](https://github.com/icoretech/codex-pooler/compare/codex-pooler-v0.13.9...codex-pooler-v0.13.10) (2026-10-22)
+
+
+### Bug Fixes
+
+* **accounting:** isolate notification commits from settlement locks ([e91da70](https://github.com/icoretech/codex-pooler/commit/e91da701b45920fb9808c4cc4390aecf2c7bbe4a))
+
+
+### Dependencies
+
+* align and group Node build runtime updates ([310fbe2](https://github.com/icoretech/codex-pooler/commit/310fbe2dfb65404ce212e9922f35957f26dbdb0c))
+* refresh frontend and SDK probe packages ([4033fe8](https://github.com/icoretech/codex-pooler/commit/4033fe8d9f70f7b535d95150c2fd3979e55d2e85))
+* update helm release codex-pooler to v0.14.7 ([#554](https://github.com/icoretech/codex-pooler/issues/554)) ([8185431](https://github.com/icoretech/codex-pooler/commit/8185431fe55eb2fefa2e835801cfd3dfe124c319))
+
+
+### Tests
+
+* **responses:** verify citation annotations across public streams ([f25334c](https://github.com/icoretech/codex-pooler/commit/f25334c008fb255745a68ebb178480314d31f3c9))
+* **rollout:** await receipt completion before advancing virtual time ([12a4435](https://github.com/icoretech/codex-pooler/commit/12a4435287f1a758276fb34b45ea7fe89acc6731))
+* **websocket:** await receipt writers before fixture deletion ([77e906a](https://github.com/icoretech/codex-pooler/commit/77e906ab5be73e420bf8bcdc0fed4a60d0d01dca))
+* **websocket:** await retained owner completion before reconnect ([70929bc](https://github.com/icoretech/codex-pooler/commit/70929bcb8e0cfa0fba9dbf94c90c6b646a9df935))
+
+## [0.13.9](https://github.com/icoretech/codex-pooler/compare/codex-pooler-v0.13.8...codex-pooler-v0.13.9) (2026-10-22)
+
+
+### Bug Fixes
+
+* **admin:** hold automatic async updates while paused ([1d83228](https://github.com/icoretech/codex-pooler/commit/1d832280e3ae8bc6681e2ff93a8c5773a3ea0c18))
+* **admin:** refresh pool chart accessible descriptions ([c92aedf](https://github.com/icoretech/codex-pooler/commit/c92aedfe410906d03787c8d4feb14be2bbea780c))
+* **alerts:** guard incident transitions with persisted state ([7303d3b](https://github.com/icoretech/codex-pooler/commit/7303d3b77ef5d6de9558c1a802f7f8266ca38a7a))
+* **files:** classify unavailable upstream credentials as service errors ([0c2bbc6](https://github.com/icoretech/codex-pooler/commit/0c2bbc64b054b3020a60828a4113a1c6973d9ec1))
+* **files:** retain sanitized routing on failed file requests ([a85ee60](https://github.com/icoretech/codex-pooler/commit/a85ee6021f518f8aec739e781f08092490b525be))
+* **images:** bound aggregate edit uploads before encoding ([d803484](https://github.com/icoretech/codex-pooler/commit/d8034843d8773cbfa4706960c62a581695eb576b))
+* **metrics:** accept Prometheus text scrape requests ([1fea123](https://github.com/icoretech/codex-pooler/commit/1fea1232960dfb2d00f5266d08b474b797bc42e4))
+* **pricing:** preserve unavailable cached input rates ([93d0b83](https://github.com/icoretech/codex-pooler/commit/93d0b8336bbaa8f06df6890cb49451fdd0bfd9df))
+* **replay:** permit reservation foreign-key locks during consumption ([1ac941b](https://github.com/icoretech/codex-pooler/commit/1ac941b65338168a8457229626b70b58eb6d26e9))
+* **settings:** remove the inactive file cleanup interval ([fe575c4](https://github.com/icoretech/codex-pooler/commit/fe575c472e4833ea6262bd53c063f0d72ce59b93))
+* **stats:** bucket one-hour pool traffic every five minutes ([7aa891b](https://github.com/icoretech/codex-pooler/commit/7aa891b414015e07495a9b9c2405c435eb884b8d))
+* **stats:** group one-hour dashboards into five-minute buckets ([d40b534](https://github.com/icoretech/codex-pooler/commit/d40b5340703dc6c16958c9c9e96035d1a93df7b1))
+* **stats:** retain partial-hour buckets in pool traffic charts ([ad62676](https://github.com/icoretech/codex-pooler/commit/ad6267650b8e900d6db485d5f07a428a4312e87b))
+* **upstreams:** bound usage recovery to issued probe cohorts ([c7a93a2](https://github.com/icoretech/codex-pooler/commit/c7a93a28b42385d5a0fcd60468155555810b8ce3))
+* **upstreams:** fence usage updates after terminal token rejection ([26af216](https://github.com/icoretech/codex-pooler/commit/26af2167e6da69cd193dd9afd19d6878de939821))
+* **websocket:** retire aborted public turns after owner cleanup ([4f03ae9](https://github.com/icoretech/codex-pooler/commit/4f03ae9673eff080e896b0f449698a54293d7b90))
+* **websocket:** scope drain observations to owner generations ([0ac1920](https://github.com/icoretech/codex-pooler/commit/0ac19209ba2c21ac3ec4a961c0cbfacf133c62b0))
+
+
+### Tests
+
+* **stats:** verify five-minute bounded usage projections ([c1fcac9](https://github.com/icoretech/codex-pooler/commit/c1fcac98bfb1017af6d8526d93eb0cd5aaa4cb0c))
+
+## [0.13.8](https://github.com/icoretech/codex-pooler/compare/codex-pooler-v0.13.7...codex-pooler-v0.13.8) (2026-10-21)
+
+
+### Tests
+
+* **websocket:** keep terminal close barriers reading pong frames ([f44e293](https://github.com/icoretech/codex-pooler/commit/f44e293eaaec0d685d3303dbcbcab5e216d009de))
+* **websocket:** match receipt classes to confirmed frames ([0904eb1](https://github.com/icoretech/codex-pooler/commit/0904eb116eac47973616348e6ed4f07234a6d333))
+
+## [0.13.7](https://github.com/icoretech/codex-pooler/compare/codex-pooler-v0.13.6...codex-pooler-v0.13.7) (2026-10-21)
+
+
+### Bug Fixes
+
+* **compose:** enable init for postgres containers ([562f7df](https://github.com/icoretech/codex-pooler/commit/562f7df53be346f353be2d717b91a9c6b66f5915))
+* **site:** keep content visible and pause active dashboard tours ([5b591a9](https://github.com/icoretech/codex-pooler/commit/5b591a96b431d8f13a11f569b5204f7f6ba619fe))
+* **site:** redirect legacy docs paths and validate crawl output ([93bce7a](https://github.com/icoretech/codex-pooler/commit/93bce7a86b55702f1c10366144ce512bd43a9afc))
+* **streaming:** retain observed HTTP termination causes ([0a6b0a9](https://github.com/icoretech/codex-pooler/commit/0a6b0a977cc7d6ed979827c872b7aa4de63a95b6))
+* **usage:** rank sci plans as workspace accounts ([6b28463](https://github.com/icoretech/codex-pooler/commit/6b28463a74764176bc189012c0f8f995ee7f5b35))
+* **websocket:** ping clients after their first downstream output ([4e975eb](https://github.com/icoretech/codex-pooler/commit/4e975ebb38b262f76e17d62a87ffcbf15133efe8))
+* **websocket:** retry released pre-attempt disconnects ([302806a](https://github.com/icoretech/codex-pooler/commit/302806a4ff5eb6ce5570fdd97a4c39d1839e1039))
+
+
+### Performance Improvements
+
+* **site:** cache hero route lengths and batch geometry reads ([b11e65f](https://github.com/icoretech/codex-pooler/commit/b11e65fbd3cddbe6cf9cf5b4812d853116b673f6))
+
+
+### Dependencies
+
+* refresh documentation transitive dependencies ([02b6c62](https://github.com/icoretech/codex-pooler/commit/02b6c624c3c46ee4077fe270c3deaf71cc1171d2))
+* update phoenix, esbuild, astro and sdk packages ([992e967](https://github.com/icoretech/codex-pooler/commit/992e9676e86eb44dcb57ce405fd90118de0d08f6))
+
+
+### Tests
+
+* detect indirect postgres settlement waiters ([802f300](https://github.com/icoretech/codex-pooler/commit/802f3007cede0953dbf041355ef5787752c2e4dd))
+* **webhook:** require destination EOF after relay send closure ([88698ff](https://github.com/icoretech/codex-pooler/commit/88698ff9103088501f2346e97a6133071c410b30))
+* **websocket:** cover delivery receipts and remote reconnects ([752132e](https://github.com/icoretech/codex-pooler/commit/752132e8fc5ded58570b2d1720e292938747766a))
+
+
+### Miscellaneous Chores
+
+* **deps:** update dependency esbuild to v0.10.1 ([#551](https://github.com/icoretech/codex-pooler/issues/551)) ([7503df9](https://github.com/icoretech/codex-pooler/commit/7503df9906023f036076aa241575068b7c1392be))
+* **deps:** update helm release codex-pooler to v0.14.5 ([173bab5](https://github.com/icoretech/codex-pooler/commit/173bab5073dba7d245f944ec3d1bf2a821126a6b))
+
+## [0.13.6](https://github.com/icoretech/codex-pooler/compare/codex-pooler-v0.13.5...codex-pooler-v0.13.6) (2026-10-18)
+
+
+### Bug Fixes
+
+* **accounting:** reject reservation token storage overflow ([6a7e372](https://github.com/icoretech/codex-pooler/commit/6a7e372543ac70e70877385cac199554db19a41c))
+* **alerts:** bound incident projections after scoped filtering ([46c81cb](https://github.com/icoretech/codex-pooler/commit/46c81cbbd07303d68e4510bdf011082ce0279962))
+* **alerts:** bound SMTP delivery and persist pending receipts ([db62404](https://github.com/icoretech/codex-pooler/commit/db6240431f7e79a46c7e97910908cf0e5ac8d54b))
+* **api:** preserve chat completion token details ([0644ef0](https://github.com/icoretech/codex-pooler/commit/0644ef083413321597f27c5a1da09a4606c2509e))
+* **deploy:** pin Railway 0.13.5 and published template URL ([53d199c](https://github.com/icoretech/codex-pooler/commit/53d199cd2850193d249263e177edb8b774fe16c0))
+* **mailer:** classify SMTP capability and reply error envelopes ([3ea4095](https://github.com/icoretech/codex-pooler/commit/3ea409533f74eeda0e0ec55fd7a0efb3fba2bb17))
+* **mailer:** disable STARTTLS on implicit TLS connections ([00f07bf](https://github.com/icoretech/codex-pooler/commit/00f07bff7b2f467e6fcaab67bb7497d807787892))
+* **mcp:** preserve operator login timestamps ([40fa680](https://github.com/icoretech/codex-pooler/commit/40fa680370c0fed1c150a1f821b33e9f43a1e99c))
+* **mcp:** reject non-post methods before admission and body reads ([264fec6](https://github.com/icoretech/codex-pooler/commit/264fec643d9af7929502c3d849e53259b95ddab0))
+* **operators:** bind password changes to authorized dialog targets ([7205e19](https://github.com/icoretech/codex-pooler/commit/7205e19397310deab28aea1595fb802a3489ea1a))
+* **operators:** interpolate password validation errors ([acf8f05](https://github.com/icoretech/codex-pooler/commit/acf8f054af648d41ff7895617d6071fb61bac7c3))
+* **quotas:** mark countdown error resets as inferred ([14714af](https://github.com/icoretech/codex-pooler/commit/14714af07ad31de2b4a4c33cf93336f0a29f6ec8))
+* **quotas:** retain account denials on ambiguous usage refresh ([e1b3483](https://github.com/icoretech/codex-pooler/commit/e1b348376c5cdb8e9bdd63d350c0d7d1693d0b7f))
+* **routing:** rank windowless capacity after ordinary candidates ([11d658d](https://github.com/icoretech/codex-pooler/commit/11d658d9230b0e32ca523751c109398a8ebcd396))
+* **websocket:** retry visibility checks after upstream completion ([36ce3f0](https://github.com/icoretech/codex-pooler/commit/36ce3f0eb200dabaec0079f01981b1fd13688347))
+
+
+### Performance Improvements
+
+* **accounting:** fetch retry admission ancestry in one query ([7e2c3dc](https://github.com/icoretech/codex-pooler/commit/7e2c3dc4049c39ea6cbcf0ada26025370ae01a06))
+
+
+### Tests
+
+* **alerts:** exercise delivery fencing through claimed jobs ([43fbdfb](https://github.com/icoretech/codex-pooler/commit/43fbdfb581229c496f9f62af8bec7c031937acad))
+* **alerts:** start SMTP deadlines after fixture readiness ([09de445](https://github.com/icoretech/codex-pooler/commit/09de445ea12d756046d489632abcef3f069cb3f6))
+* **gateway:** await both drain pollers before advancing time ([2107be0](https://github.com/icoretech/codex-pooler/commit/2107be0c6c3566344148b72b230fe8c3c6880093))
+* **http:** arm HTTP/2 idle timeout after response readiness ([d0c4432](https://github.com/icoretech/codex-pooler/commit/d0c4432030500f0fd44c056319b2770ec1908a5b))
+* **mailer:** handle peer closure during the SMTP QUIT reply ([5ace55d](https://github.com/icoretech/codex-pooler/commit/5ace55d3de0c0554a539e2a3a29a65ac04d71be6))
+* **mcp:** assert early method responses in path classification ([cd18a21](https://github.com/icoretech/codex-pooler/commit/cd18a21578b2b2df85e8c45f2fcad1ebba50b2c4))
+* **routing:** assert capacity group ordering independently of ranks ([8799e2b](https://github.com/icoretech/codex-pooler/commit/8799e2b38f50d3f994c8b13dcf3cb0fbcfb0e3b3))
+
+
+### Miscellaneous Chores
+
+* **deploy:** remove unused Railway template snapshot ([e031040](https://github.com/icoretech/codex-pooler/commit/e031040a90547f8241e923bece76147928bb5946))
+* **deps:** update helm release codex-pooler to v0.14.2 ([#546](https://github.com/icoretech/codex-pooler/issues/546)) ([403d4f1](https://github.com/icoretech/codex-pooler/commit/403d4f1628f9b78e1acdc6a3d0effa27c4f0f9c4))
+* **deps:** update helm release codex-pooler to v0.14.4 ([c9dddba](https://github.com/icoretech/codex-pooler/commit/c9dddba52dd41a3855e10c7adebf39941a8bcd91))
+
+## [0.13.5](https://github.com/icoretech/codex-pooler/compare/codex-pooler-v0.13.4...codex-pooler-v0.13.5) (2026-10-17)
+
+
+### Features
+
+* **deploy:** add Railway template and deployment guide ([0ad011f](https://github.com/icoretech/codex-pooler/commit/0ad011f7264aa0d0075bc8d12157366e995ec566))
+
+
+### Bug Fixes
+
+* **admin:** handle cockpit shutdown before timer initialization ([8643b0f](https://github.com/icoretech/codex-pooler/commit/8643b0f906debabf483225b4f1f79a3434709451))
+* **admin:** identify upstreams in dialog eyebrow labels ([4b8d475](https://github.com/icoretech/codex-pooler/commit/4b8d4759c98f4a41f8f6c33319fda0eb46000e37))
+* **admin:** keep upstream actions above plan tooltips ([93503de](https://github.com/icoretech/codex-pooler/commit/93503de4f7afb11d2578c488d344e99acc73bb3e))
+* **admin:** separate rename form data from submitted params ([c5493b7](https://github.com/icoretech/codex-pooler/commit/c5493b72ba6f6ce63840d22e29be7554ce1853a4))
+* **health:** serve HTTP probes without HTTPS redirects ([ee10806](https://github.com/icoretech/codex-pooler/commit/ee108060fc3da7ee0ef3902b5ed01c9600befd1d))
+* **websocket:** preserve settlement retries when clients disconnect ([b6fc8c7](https://github.com/icoretech/codex-pooler/commit/b6fc8c795994f01e2824973a8d6ef58711ff9839))
+
+
+### Tests
+
+* isolate database fixtures and recovery observations ([f3633ba](https://github.com/icoretech/codex-pooler/commit/f3633bad4cd081a3447ec7177a50d78569e247c7))
+
+
+### Miscellaneous Chores
+
+* **deps:** update helm release codex-pooler to v0.14.1 ([091d1d0](https://github.com/icoretech/codex-pooler/commit/091d1d047bf091e813e719aa1ae3e999d93607ef))
+
+## [0.13.4](https://github.com/icoretech/codex-pooler/compare/codex-pooler-v0.13.3...codex-pooler-v0.13.4) (2026-10-16)
+
+
+### Miscellaneous Chores
+
+* **deps:** update apexcharts to 8.3.1 ([9013386](https://github.com/icoretech/codex-pooler/commit/9013386b69331a73e9af0ff18e2acb75d689bb61))
+* **deps:** update astro to 7.4.0 and docs node to 26.12.0 ([d1e3bbf](https://github.com/icoretech/codex-pooler/commit/d1e3bbfea6449422efb0955cdc71c0c316d28dc0))
+* **deps:** update bandit to 1.13.1 ([a7a94e4](https://github.com/icoretech/codex-pooler/commit/a7a94e40f20198d84a6e75668bcb723f4f8f65ad))
+* **deps:** update CI helm to 4.3.1 ([67ac215](https://github.com/icoretech/codex-pooler/commit/67ac21538b913aa8403a0e2b0e9e94e03eb861f3))
+
+## [0.13.3](https://github.com/icoretech/codex-pooler/compare/codex-pooler-v0.13.2...codex-pooler-v0.13.3) (2026-10-16)
+
+
+### Bug Fixes
+
+* **images:** reject malformed Responses image results ([f57986a](https://github.com/icoretech/codex-pooler/commit/f57986a8fe23e40f0ba9c71cf10f38fe33cce070))
+* **upstreams:** resume deletion with adaptive history batches ([0485aff](https://github.com/icoretech/codex-pooler/commit/0485aff3b085181a2838ff0f20106c682d93b6db))
+* **upstreams:** show deletion progress and refresh terminal states ([31e7dbf](https://github.com/icoretech/codex-pooler/commit/31e7dbf24301e50132bd6acd515ffe0cf7801cf1))
+
+
+### Tests
+
+* **gateway:** await steering receipts before closing log capture ([43b0707](https://github.com/icoretech/codex-pooler/commit/43b07070d2944a77ea373a72694faa148e9b60a4))
+* **websocket:** arm steering idle timeout after fixture setup ([21d0d5b](https://github.com/icoretech/codex-pooler/commit/21d0d5b5b0ab3810a75ef8c52cb15dbd27624fd3))
+* **websocket:** await retired owner exit before reconnecting ([fe59504](https://github.com/icoretech/codex-pooler/commit/fe5950457cf9f3cb82c6fc615443be9a16f5aca7))
+* **websocket:** await server initialization after connection acquisition ([7f8db97](https://github.com/icoretech/codex-pooler/commit/7f8db97c8b6b9c109b541ab348d35bc200cab999))
+
+
+### Miscellaneous Chores
+
+* **deps:** update dependency apexcharts to v8.3.0 ([#538](https://github.com/icoretech/codex-pooler/issues/538)) ([31a9462](https://github.com/icoretech/codex-pooler/commit/31a94629e7d6fc0703a1f31273a9e98d7ddeff64))
+
+## [0.13.2](https://github.com/icoretech/codex-pooler/compare/codex-pooler-v0.13.1...codex-pooler-v0.13.2) (2026-10-16)
+
+
+### Miscellaneous Chores
+
+* **deps:** refresh website lockfile and retain opentype 1 ([b52ce61](https://github.com/icoretech/codex-pooler/commit/b52ce610196b4cef6a0f5fee16f50bc40a3dc8a2))
+* **deps:** update apexcharts to 8.2.0 ([e16d830](https://github.com/icoretech/codex-pooler/commit/e16d83046ce6f5e1f6363eec6cf762c4a9af0cc6))
+* **deps:** update Codex identity and catalog support to 0.163.0 ([19e8cbb](https://github.com/icoretech/codex-pooler/commit/19e8cbb28e70ba340c7bd70100e6a7bc434f661e))
+* **deps:** update Codex smoke image to 0.163.0 ([#520](https://github.com/icoretech/codex-pooler/issues/520)) ([4b8f955](https://github.com/icoretech/codex-pooler/commit/4b8f955ae55ee5f4c012183f64d8c45a94a0bdfc))
+* **deps:** update dependency daisyui to v5.7.50 ([#532](https://github.com/icoretech/codex-pooler/issues/532)) ([dd3dc2f](https://github.com/icoretech/codex-pooler/commit/dd3dc2f30863b59c6500e115c1beab15e0be9da9))
+* **deps:** update helm release codex-pooler to v0.14.0 ([#534](https://github.com/icoretech/codex-pooler/issues/534)) ([bf8d79d](https://github.com/icoretech/codex-pooler/commit/bf8d79dcfcd752a1e2616cd6209c475eed7f068d))
+* **deps:** update Node asset build image to 26.12.0 ([#519](https://github.com/icoretech/codex-pooler/issues/519)) ([5fc8371](https://github.com/icoretech/codex-pooler/commit/5fc837165050d8d4519aae3cf27728091446fe8f))
+* **deps:** update oban to 2.24.2 ([b68ba34](https://github.com/icoretech/codex-pooler/commit/b68ba34634c7a84df15b83089f83f307a45d87fd))
+* **deps:** use ubuntu 26.04 GitHub runners ([fb2731a](https://github.com/icoretech/codex-pooler/commit/fb2731ac7b4bb09e997eafd011adc7cfbfd8a361))
+* **models:** use gpt-6.1-sol in development fixtures ([0b8fa16](https://github.com/icoretech/codex-pooler/commit/0b8fa162d07e3aff6b0ab606ea8eacb44d5dd185))
+
+## [0.13.1](https://github.com/icoretech/codex-pooler/compare/codex-pooler-v0.13.0...codex-pooler-v0.13.1) (2026-10-14)
+
+
+### Features
+
+* **observability:** attribute lifecycle authorization query work ([73f8429](https://github.com/icoretech/codex-pooler/commit/73f84291f4bfa6ebc9208906c7ee050f069982af))
+* **observatory:** label activities and display model and client identities ([34fa69f](https://github.com/icoretech/codex-pooler/commit/34fa69fc944782eb7c5a239b77ec22a6d5b71426))
+* **observatory:** stick outcome headers below toolbar and compact tablet rows ([a362985](https://github.com/icoretech/codex-pooler/commit/a36298555c8e6cc098c57c0091ab8c785c6e2711))
+* support Home Assistant OpenAI integration ([edb2b61](https://github.com/icoretech/codex-pooler/commit/edb2b6164e701f51d728c46997515439e951492e))
+
+
+### Bug Fixes
+
+* **admin:** shorten default reasoning label in request logs ([c851c34](https://github.com/icoretech/codex-pooler/commit/c851c34b32d1770c3aeef1468c92bb993011fbc1))
+* **gateway:** bound native steering lane context retention ([23773a0](https://github.com/icoretech/codex-pooler/commit/23773a08c2b1bac5275152167a90ea2ca6232f32))
+* **gateway:** isolate owner recovery failures during runtime cleanup ([92713d1](https://github.com/icoretech/codex-pooler/commit/92713d12174cb7ff1561cf0ca83f159202562963))
+* **observability:** correct lifecycle attribution units ([bb5ac36](https://github.com/icoretech/codex-pooler/commit/bb5ac362bc9e96e1e4023cbecf58951fef3ec2b1))
+* **observability:** sanitize lifecycle authorization event tags ([a7a02fc](https://github.com/icoretech/codex-pooler/commit/a7a02fc6dc20f12a27ceb33076f9fe87a7500661))
+* **observatory:** simplify token cache percentage labels ([2d4af5b](https://github.com/icoretech/codex-pooler/commit/2d4af5b9bdaffb76e79ae8ab3cdfcf4aa31429b5))
+* **websocket:** align lifecycle authorization result handling ([9f9fea3](https://github.com/icoretech/codex-pooler/commit/9f9fea3fb52a17d0f7732ce125fdefb8adc87779))
+* **websocket:** bound local lifecycle authorization queries ([222e494](https://github.com/icoretech/codex-pooler/commit/222e494fd59d723678b198358d1871585905e619))
+* **websocket:** use bounded lifecycle authorization for forwarded frames ([8b1e2a3](https://github.com/icoretech/codex-pooler/commit/8b1e2a37b5d8fc4915d6365a1a9f4c729b37c36b))
+
+
+### Tests
+
+* **accounting:** measure websocket lifecycle authorization query budget ([33cc3de](https://github.com/icoretech/codex-pooler/commit/33cc3ded4db3237351c41887457bcb371db3c9c2))
+* **observatory:** include display name in principal isolation contract ([443fbf0](https://github.com/icoretech/codex-pooler/commit/443fbf07fcfdd99b159449db9eab21bcc7a9f2f4))
+* **replay:** use resilient unavailable repo fixture ([970a0b5](https://github.com/icoretech/codex-pooler/commit/970a0b524d6a82f1a9dfab438d0263dc15b7f35c))
+* **websocket:** await receipt persistence before closing log capture ([762b7c2](https://github.com/icoretech/codex-pooler/commit/762b7c2179ec8a36892f73d55ab73b2b42837028))
+* **websocket:** lock lifecycle query reduction against replay races ([a8e73b1](https://github.com/icoretech/codex-pooler/commit/a8e73b196c793e25f3d28d8d18992e6485d508dd))
+* **websocket:** wait for retained successor terminal ([a6f3a99](https://github.com/icoretech/codex-pooler/commit/a6f3a99c09d7b4bb54897626afd19ef2401a5fbc))
+
+
+### Miscellaneous Chores
+
+* **deps:** update helm release codex-pooler to v0.13.5 ([#531](https://github.com/icoretech/codex-pooler/issues/531)) ([fd3bef2](https://github.com/icoretech/codex-pooler/commit/fd3bef2b2f46b0c376a5d1ac0238cd4011b7bf0b))
+
+## [0.13.0](https://github.com/icoretech/codex-pooler/compare/codex-pooler-v0.12.5...codex-pooler-v0.13.0) (2026-10-13)
+
+
+### Features
+
+* **pricing:** resolve coherent model context price generations ([3c58cf8](https://github.com/icoretech/codex-pooler/commit/3c58cf8b2a4ed0532c872def7949cc25f74d6c69))
+* **routing:** replace affinity toggles with automatic strategy profiles ([ea1b272](https://github.com/icoretech/codex-pooler/commit/ea1b2727775d4aa5ee13403e7e8619f3a8ad140e))
+
+
+### Bug Fixes
+
+* **accounting:** finalize retained interruption usage by original attempt ([01bad1d](https://github.com/icoretech/codex-pooler/commit/01bad1d7939731e91240348a2b2c30a126657feb))
+* **accounting:** preserve admission identity after API key deletion ([71b0604](https://github.com/icoretech/codex-pooler/commit/71b0604b4aa18a6c3b3b2c9c4e27c88e11d8b656))
+* **accounting:** preserve armed replay delivery receipt metadata ([b71264a](https://github.com/icoretech/codex-pooler/commit/b71264ae0948fdc0aee0d0a8f8bb3d5abdc0d4e4))
+* **accounting:** preserve delivery outcomes during usage correction ([09c703b](https://github.com/icoretech/codex-pooler/commit/09c703b91c12c288362d94dbe46cf56b945456d7))
+* **accounting:** recognize qualified owner-loss resends with interrupted turns ([c07dd7f](https://github.com/icoretech/codex-pooler/commit/c07dd7fbb41e6e9ca0c4b602b49e07051392390b))
+* **accounting:** reserve image inputs independently of encoded size ([4dc9d0d](https://github.com/icoretech/codex-pooler/commit/4dc9d0df179d0d5f255c3823ee732c33016912a5))
+* **accounting:** retain owner crash delivery witnesses ([a0159ee](https://github.com/icoretech/codex-pooler/commit/a0159ee9bbb10f6013f17009dc4cfa56435b002d))
+* **accounting:** use canonical interruption policy for delivery receipts ([527895a](https://github.com/icoretech/codex-pooler/commit/527895acf483ddb8e93f47bc114dfbf6a16453a1))
+* **accounting:** use canonical interruption policy for turn completion ([5baaa4a](https://github.com/icoretech/codex-pooler/commit/5baaa4afb7f9aa3096a8bc6e93da19ca801f5e06))
+* **admin:** expose accepted requests and clarify interruption status ([a700ecd](https://github.com/icoretech/codex-pooler/commit/a700ecd4d807f4ec1326f212dc545c51dd61ce50))
+* **admin:** freeze request tables while keeping unpaused details live ([31691c1](https://github.com/icoretech/codex-pooler/commit/31691c164664fde3738caee55d3f8d079625810e))
+* **admin:** preserve pending pool edits when navigating embedded wizard ([35c26f6](https://github.com/icoretech/codex-pooler/commit/35c26f63ee1dfd7e3197785c10f0e1f27c759a6c))
+* **alerts:** classify webhook timeouts against the delivery deadline ([6aed86b](https://github.com/icoretech/codex-pooler/commit/6aed86b348dab29e00f87d38db1c40c9d85b00df))
+* **events:** publish request-log changes after commit ([d403daa](https://github.com/icoretech/codex-pooler/commit/d403daabffaba7139eb833c8dacfc6c364ebc7ae))
+* **ingress:** reject duplicate Host fields on absolute-form requests ([a73e36c](https://github.com/icoretech/codex-pooler/commit/a73e36cdd7c92fed4d2b55ae9a95521ecc262fe3))
+* **runtime:** align receipt context and fixture URL contracts ([4645453](https://github.com/icoretech/codex-pooler/commit/4645453f6e2ce22084df2575d325562477608571))
+* **runtime:** include retained usage settlement in shutdown drain ([c3a0a4f](https://github.com/icoretech/codex-pooler/commit/c3a0a4f46fdf4670e4c5ee55b06ebff4d147d077))
+* **test:** keep receipt fence recursion on typed identity lists ([0c8705f](https://github.com/icoretech/codex-pooler/commit/0c8705f314c58bed39223311d4bf0844d4e649e0))
+* **websocket:** hand off retained usage before drain persistence ([0abbc47](https://github.com/icoretech/codex-pooler/commit/0abbc4797fcab8db0c9ef8c596a58b080f578993))
+* **websocket:** observe exact owner drain completion ([15db681](https://github.com/icoretech/codex-pooler/commit/15db681f32e7afa0a20fbe461bc3c580139fa218))
+* **websocket:** preserve accepted receipts during task cleanup ([8e9e911](https://github.com/icoretech/codex-pooler/commit/8e9e911178670802e2c5a8f7790cf9098a5b141e))
+* **websocket:** preserve cancellation ownership after activity removal ([1a86dc4](https://github.com/icoretech/codex-pooler/commit/1a86dc4caafc80038bb74a4571eec8e548a0fdf7))
+* **websocket:** preserve normalized usage on owner failures ([aee64ca](https://github.com/icoretech/codex-pooler/commit/aee64caeb462c22fbaff6b8317c68f57af713377))
+* **websocket:** preserve upstream reasoning flags in response metadata ([7053e03](https://github.com/icoretech/codex-pooler/commit/7053e03c1ce23d6b3cd9d536d8537a69906c8a35))
+* **websocket:** retain owner-held usage through interruption ([24cb75c](https://github.com/icoretech/codex-pooler/commit/24cb75c5ad454e8d12e49617e22341b5c4f90e1a))
+* **websocket:** retain receipt responsibility through executor shutdown ([b2c68bf](https://github.com/icoretech/codex-pooler/commit/b2c68bf82a621ca6d75bca81d24eb780a0f482dd))
+
+
+### Tests
+
+* **accounting:** retain failed outcomes during measured usage correction ([a72f337](https://github.com/icoretech/codex-pooler/commit/a72f3378b48f2fefe045f127c4e48a8b964aedc1))
+* **admin:** distinguish known zero from unknown usage ([4325f65](https://github.com/icoretech/codex-pooler/commit/4325f65d8701af2a2e4648fa4e0963f5d2846710))
+* **admin:** stop LiveView async tasks before sandbox teardown ([39a48f9](https://github.com/icoretech/codex-pooler/commit/39a48f91706b711e4842fb74e759cbf2c6f073da))
+* **gateway:** compare retry advice with its evaluation deadline ([c70b9f5](https://github.com/icoretech/codex-pooler/commit/c70b9f507c3dc8fd14b979bbd24da7e8649b1932))
+* **gateway:** prepare file-finalize fixtures before socket acceptance ([4827de1](https://github.com/icoretech/codex-pooler/commit/4827de1da0ee0b2bb2401d36f58a75dcada9e538))
+* **platform:** stop publisher fixtures before sandbox owners ([18b3b0b](https://github.com/icoretech/codex-pooler/commit/18b3b0bda3409781df375f6ce5b5d2369395a3c1))
+* **runtime:** cover retained usage after client interruption ([9fb5239](https://github.com/icoretech/codex-pooler/commit/9fb5239096bca7a9bc48db5c020dc4035cf1035d))
+* **runtime:** use fixture detection budget for mailbox recovery ([f53a462](https://github.com/icoretech/codex-pooler/commit/f53a462779940770e986c9c90828a78a50339066))
+* **websocket:** actively confirm retired peer closure ([b92f1d4](https://github.com/icoretech/codex-pooler/commit/b92f1d4f0a1c07091da12580a2ad675ca09e94ee))
+* **websocket:** await active failure settlement before sandbox teardown ([7c7ac66](https://github.com/icoretech/codex-pooler/commit/7c7ac66b85a4862075e8b017f8c8cb8b82f35fa7))
+* **websocket:** await peer resources before asserting teardown ([1eb9f60](https://github.com/icoretech/codex-pooler/commit/1eb9f60e08379b265be76e09643c75b67ef4416d))
+* **websocket:** await socket cleanup before stopping replay owners ([ecf3bba](https://github.com/icoretech/codex-pooler/commit/ecf3bba528d7b2592e0d7baf701a8408fef0798e))
+* **websocket:** cover retained usage across local and peer owners ([f53e960](https://github.com/icoretech/codex-pooler/commit/f53e960e3d77c3e23b63cbe153da8905cd4d9fc6))
+* **websocket:** observe coordinator exit drain summaries ([f976388](https://github.com/icoretech/codex-pooler/commit/f9763886df37946274d9ce8d4005a0c0daf19f68))
+* **websocket:** synchronize compaction cleanup and classification budgets ([115b8c0](https://github.com/icoretech/codex-pooler/commit/115b8c0056731942be5b29fb2055065238386121))
+* **websocket:** wait for mailbox response tasks before trace restoration ([5032dbb](https://github.com/icoretech/codex-pooler/commit/5032dbb1f989553da19b72db407ddd5afad38aa5))
+
+
+### Miscellaneous Chores
+
+* **deps:** lock file maintenance ([bf736e9](https://github.com/icoretech/codex-pooler/commit/bf736e9648e35f894ef619357706582cf6b9c3ce))
+* **deps:** update helm release codex-pooler to v0.13.3 ([#518](https://github.com/icoretech/codex-pooler/issues/518)) ([18f53e3](https://github.com/icoretech/codex-pooler/commit/18f53e387d94ece5cac4e3a0afa561817fa17ed0))
+* **deps:** update helm release codex-pooler to v0.13.4 ([5671635](https://github.com/icoretech/codex-pooler/commit/5671635db742657c31251619657ea68d46a04fe5))
+* release 0.13.0 ([e35ff3f](https://github.com/icoretech/codex-pooler/commit/e35ff3f69ff172a5d73a680d6e4f3926eef7e3a5))
+
+## [0.12.5](https://github.com/icoretech/codex-pooler/compare/codex-pooler-v0.12.4...codex-pooler-v0.12.5) (2026-10-11)
+
+
+### Tests
+
+* **runtime:** await steering reply before checking execution retirement ([216178f](https://github.com/icoretech/codex-pooler/commit/216178f2143b68a5bac124a7d29308aafc86aaeb))
+
+## [0.12.4](https://github.com/icoretech/codex-pooler/compare/codex-pooler-v0.12.3...codex-pooler-v0.12.4) (2026-10-11)
+
+
+### Bug Fixes
+
+* **gateway:** classify downstream socket closures as interruptions ([1e9c951](https://github.com/icoretech/codex-pooler/commit/1e9c95179e66bb1e438b32436f18ea614a68fb9c))
+* **quotas:** preserve credit authority across positive balance drift ([73c965c](https://github.com/icoretech/codex-pooler/commit/73c965cd5e9dc4d56c83f24bf39b88cd1482968f))
+* **websocket:** preserve active compaction during owner drain ([9c4d130](https://github.com/icoretech/codex-pooler/commit/9c4d130aecf84302356aa8986cc76bb57dff8f65))
+* **websocket:** wait for compact delivery before owner retirement ([5b6923b](https://github.com/icoretech/codex-pooler/commit/5b6923b9040ba15d20047b8f1da37bc62795a495))
+
+
+### Tests
+
+* **gateway:** isolate planner index statistics in rollback fixtures ([1eb130e](https://github.com/icoretech/codex-pooler/commit/1eb130e7d53c27d0c5727c9c0f9bea980127b3bd))
+* **runtime:** update leaked-owner drain status fixtures ([35c4c08](https://github.com/icoretech/codex-pooler/commit/35c4c08d414904e07c4b26ac41ac80411ead9565))
+* **runtime:** verify owned listener resources after shutdown ([cd9f776](https://github.com/icoretech/codex-pooler/commit/cd9f776e51b5b44da35b7d36b85aa9794d50079a))
+* **websocket:** cover compaction drain lifecycle boundaries ([d4d9da1](https://github.com/icoretech/codex-pooler/commit/d4d9da18880e766411a92b3ec5d1cc03e550c5fd))
+
+
+### Miscellaneous Chores
+
+* **ci:** reject reusable-port cleanup assertions before compilation ([a42e9ad](https://github.com/icoretech/codex-pooler/commit/a42e9adfebf0de9e78c59b53846268040e636d0c))
+* **deps:** update dependency apexcharts to v7.9.1 ([a7292c8](https://github.com/icoretech/codex-pooler/commit/a7292c8d0d70306a7424bc9bfadf97407813123f))
+* **deps:** update dependency yaml-language-server to v1.25.0 ([#525](https://github.com/icoretech/codex-pooler/issues/525)) ([2190a9b](https://github.com/icoretech/codex-pooler/commit/2190a9b7af85f331e27e4ed8ee95b39d0b211687))
+
+## [0.12.3](https://github.com/icoretech/codex-pooler/compare/codex-pooler-v0.12.2...codex-pooler-v0.12.3) (2026-10-10)
+
+
+### Features
+
+* **observatory:** show readable recent-hour request outcomes ([4e4d137](https://github.com/icoretech/codex-pooler/commit/4e4d1378057b45e98c9f4f0797d10d09e2cf2460))
+
+
+### Bug Fixes
+
+* **accounting:** distinguish server idle cutoffs from client cancellations ([28c6cae](https://github.com/icoretech/codex-pooler/commit/28c6caefaf7a6612a65affd2bb8a98df3a0e8787))
+* **admin:** preserve request-log pages during live refresh ([0c310c1](https://github.com/icoretech/codex-pooler/commit/0c310c1e569b64b9c0740814e5a12b6d2ac79437))
+* **admin:** recover valid job pages after filtering and refresh ([e4c1433](https://github.com/icoretech/codex-pooler/commit/e4c143347a94a36a64e939ab5b48eb96251b4ba7))
+* **admin:** remove table status bands and empty ledger tracks ([1cbfcd4](https://github.com/icoretech/codex-pooler/commit/1cbfcd4f67fd1f446bd2375f222483d642303ef0))
+* **admin:** size worker cards to available content width ([8bb9667](https://github.com/icoretech/codex-pooler/commit/8bb96677f65518001b835a5ff5e4c2d8e778a705))
+* **quotas:** report unknown usage receipts with reducer precedence ([188f2a7](https://github.com/icoretech/codex-pooler/commit/188f2a7df600309ed61cac7e107ee0fe3e70a604))
+* **quotas:** retain specific credit authority refusal reasons ([84bff98](https://github.com/icoretech/codex-pooler/commit/84bff9835eb8c35625a20ebed35cc846fc16eca3))
+* **routing:** persist session preference exclusion diagnostics ([2fe5614](https://github.com/icoretech/codex-pooler/commit/2fe5614c3f314089d1d48049987dca0d8ed0cd6c))
+* **websocket:** admit user progress after a compaction-first resume ([04f3a19](https://github.com/icoretech/codex-pooler/commit/04f3a19aa6d5941da1d7633254ba54519e041a74))
+
+
+### Tests
+
+* **websocket:** await committed idle timeout attribution ([5adc55e](https://github.com/icoretech/codex-pooler/commit/5adc55e5dee3736bea43de98729e147974a2e916))
+
+
+### Miscellaneous Chores
+
+* **dev:** add additive Observatory request previews ([8ddba12](https://github.com/icoretech/codex-pooler/commit/8ddba12bc78787a3e7c98ecc2129f3465d88150c))
+
+## [0.12.2](https://github.com/icoretech/codex-pooler/compare/codex-pooler-v0.12.1...codex-pooler-v0.12.2) (2026-10-10)
+
+
+### Tests
+
+* align lock and closed-socket observations with real boundaries ([1b196f3](https://github.com/icoretech/codex-pooler/commit/1b196f3b4789e87878ba17bf004b21afff3c044f))
+* distinguish deadline phases and remote watcher detachment ([be81745](https://github.com/icoretech/codex-pooler/commit/be81745e22f7b983d71d2f0de26fc56a69059d28))
+* distinguish delayed webhook timeout connection phases ([65a2adb](https://github.com/icoretech/codex-pooler/commit/65a2adb944f7bc47c79cbdf5462dd7b3ecb04c67))
+* verify destination closure when CONNECT forwarding ends ([5dfbf5e](https://github.com/icoretech/codex-pooler/commit/5dfbf5ea505b7a23e2e55b367490b14d6ca723f6))
+
+## [0.12.1](https://github.com/icoretech/codex-pooler/compare/codex-pooler-v0.12.0...codex-pooler-v0.12.1) (2026-10-10)
+
+
+### Bug Fixes
+
+* **auth:** apply the full TOTP recovery transaction timeout ([5649258](https://github.com/icoretech/codex-pooler/commit/564925825e06b195a4ccddf55c6fd6a114c521dc))
+* **auth:** recover legacy TOTP encryption offline ([a0f6f89](https://github.com/icoretech/codex-pooler/commit/a0f6f898b2f8f643120ae9baccb3a9d76a568df2))
+* **self-host:** check TOTP upgrade compatibility on the old runtime ([76614a2](https://github.com/icoretech/codex-pooler/commit/76614a2f250b21c4b1b7e940499fa68614a5a5c1))
+* **websocket:** retain steering peer close authority across notifications ([7e0d116](https://github.com/icoretech/codex-pooler/commit/7e0d1166d6c98102fc63f20d0808a399d7d7e9ad))
+
+
+### Tests
+
+* await owner visibility after provider pacing ([db94fea](https://github.com/icoretech/codex-pooler/commit/db94feac1b7cdce4c44a75672f2630d65457608f))
+* bind stale projection holds to the test owner lifetime ([e5e35d9](https://github.com/icoretech/codex-pooler/commit/e5e35d9b0ae1b2573c7c276ae29ded7c9da837c5))
+* include upgrade preflight files in release archive fixtures ([857b89e](https://github.com/icoretech/codex-pooler/commit/857b89e0b4c524b2938daffe5eb36fc6d6ac5182))
+* report bounded peer state when retirement closure is missing ([5448d23](https://github.com/icoretech/codex-pooler/commit/5448d235620f81629bcf59414c4abd7c9d550250))
+* verify endpoint cleanup by owned socket identity ([3315b8e](https://github.com/icoretech/codex-pooler/commit/3315b8ed4b25ede37e729c387d344ca9d66d341b))
+
+
+### Miscellaneous Chores
+
+* **deps:** qualify Codex 0.162.1 catalog decoding ([8765f44](https://github.com/icoretech/codex-pooler/commit/8765f448bda143490e6663bc026be96d9d0fcf85))
+* **deps:** use Codex 0.162.1 in the smoke container ([addf316](https://github.com/icoretech/codex-pooler/commit/addf316934d09c29b98470a9fecd95f46594cdaf))
+
+## [0.12.0](https://github.com/icoretech/codex-pooler/compare/codex-pooler-v0.11.5...codex-pooler-v0.12.0) (2026-10-10)
+
+
+### Bug Fixes
+
+* **access:** reject API key edits from stale policy forms ([44c25aa](https://github.com/icoretech/codex-pooler/commit/44c25aab1dc39f640fafb4765d40e291116fcf60))
+* **accounting:** fence websocket HTTP fallbacks through predecessor policy ([8d7b5fa](https://github.com/icoretech/codex-pooler/commit/8d7b5fa5cee7785a01227f4098386aecf810dcce))
+* **accounting:** preserve invalid JSON usage precedence ([5369f8b](https://github.com/icoretech/codex-pooler/commit/5369f8b9f1f42e64c90931b0bdac6f1cbba8760d))
+* **accounting:** record buffered compact client response status ([c020dde](https://github.com/icoretech/codex-pooler/commit/c020dde956553a27db80a24c5c4cfadbd2c0436e))
+* **accounting:** reject reasoning usage above output tokens ([1f8e3a6](https://github.com/icoretech/codex-pooler/commit/1f8e3a6eae8034d6d88d22333132419225dce555))
+* **accounting:** retain delivery evidence in retryable writes ([360d5cc](https://github.com/icoretech/codex-pooler/commit/360d5cc143e3deba23a7d54faa06f55a73deffbe))
+* **accounts:** refuse replacing an active TOTP enrollment ([486f6df](https://github.com/icoretech/codex-pooler/commit/486f6df91107d38d9f8d0c129e292f6c71ccf3c4))
+* **admin:** reject malformed target identifiers before lookup ([75c48f0](https://github.com/icoretech/codex-pooler/commit/75c48f02144f6ce0c6eea2a1862dcad53fa25d26))
+* **alerts:** bound webhook execution and reconcile revoked pending attempts ([4987ddc](https://github.com/icoretech/codex-pooler/commit/4987ddc13146ff2ec0bbb22eba2bfb81505a9acd))
+* **alerts:** cancel receipt changeset failures without crashing ([fe5ab76](https://github.com/icoretech/codex-pooler/commit/fe5ab76a504adc0e2adc0b0312325eebd652b5ba))
+* **alerts:** keep signed webhooks at the configured endpoint ([9c75370](https://github.com/icoretech/codex-pooler/commit/9c753707242474cb7393b4c2da23eb519ef932bb))
+* **alerts:** pin the task reference when draining its reply ([247bfdf](https://github.com/icoretech/codex-pooler/commit/247bfdf9f189f0a1ef8f6c0234f2d9758f470fce))
+* **alerts:** reconcile persisted delivery jobs directly ([9f972e5](https://github.com/icoretech/codex-pooler/commit/9f972e5d9fb72917feb8939f946b678d9c1d6c27))
+* **auth:** consume accepted TOTP steps atomically ([ccfb2f8](https://github.com/icoretech/codex-pooler/commit/ccfb2f84217d4c23723eb7343d283dde9caf0ba1))
+* **auth:** exclude password hashes from inspected operator state ([996db20](https://github.com/icoretech/codex-pooler/commit/996db203fa6734700270f90b2312580d37b5e23b))
+* **auth:** require a valid production TOTP encryption key ([e402ae5](https://github.com/icoretech/codex-pooler/commit/e402ae5386c6c7d9a4da24a5ff3b60f25215eca6))
+* **catalog:** fence publication with the owned running sync claim ([28a3974](https://github.com/icoretech/codex-pooler/commit/28a3974112183a884a21b043dc7824ed9f94b982))
+* **catalog:** finalize owned sync claims after catchable failures ([a62430b](https://github.com/icoretech/codex-pooler/commit/a62430b86579450df0acb2a680f4fe37c204716b))
+* **catalog:** join OpenAI model metadata case-insensitively ([7ad8a16](https://github.com/icoretech/codex-pooler/commit/7ad8a16414db7e3dc34efccd0b54fd94fd2f582c))
+* **catalog:** retain listings from refreshing sources ([570f505](https://github.com/icoretech/codex-pooler/commit/570f505ebd1f80490b2036d4bf5817e0f747bb49))
+* **catalog:** serialize pool sync claims in PostgreSQL ([eb710ee](https://github.com/icoretech/codex-pooler/commit/eb710ee2a447e3fd21ad39e2d9a43d9284826cc7))
+* **chat:** retain top-level instructions with messages ([2330287](https://github.com/icoretech/codex-pooler/commit/23302872cbb1bceb9c3e151c29caf41e0a392834))
+* **compatibility:** report indexed strict parameter root errors ([157d2ce](https://github.com/icoretech/codex-pooler/commit/157d2ce5624180a6927d51a17fefaeafcb62eefd))
+* **compatibility:** validate instructions before normalization ([52339be](https://github.com/icoretech/codex-pooler/commit/52339bec47eaa7e11f9ffdb1b65fa725a6c593c4))
+* **config:** require a 64-byte production endpoint secret ([f344479](https://github.com/icoretech/codex-pooler/commit/f3444798288cbac110280cbd8455ebdf6fee58de))
+* **deps:** replace deprecated compiler and catch constructs ([e4332fb](https://github.com/icoretech/codex-pooler/commit/e4332fbe4676b98b5c1a424cdc3a5b38aeb45716))
+* **dev:** publish PostgreSQL on loopback by default ([779dd80](https://github.com/icoretech/codex-pooler/commit/779dd800e965607b6de7fd92127b63669f13ba77))
+* **docker:** declare a deterministic numeric release user ([8e455cc](https://github.com/icoretech/codex-pooler/commit/8e455cc8650e3e6bdd128d2fed7393bb6e183113))
+* **files:** honor saved upload limits by default ([78b31b5](https://github.com/icoretech/codex-pooler/commit/78b31b5c04b9e4e4dbae8f90601dd2e22b514b5b))
+* **gateway:** fail over after a refreshed websocket handshake is rejected ([2fc51e2](https://github.com/icoretech/codex-pooler/commit/2fc51e22d2a98844088e77ffa79ec15a453f7752))
+* **gateway:** handle stale settlement in compaction cleanup precedence ([9109247](https://github.com/icoretech/codex-pooler/commit/9109247dd38b5e1f292bf6f542ebf3a0ec661868))
+* **gateway:** match HTTP tool continuations to their websocket predecessors ([b54a1cf](https://github.com/icoretech/codex-pooler/commit/b54a1cf152e1f6954ea70b298b3e01c239564246))
+* **gateway:** preserve expired owner leases until turn recovery ([fee7a8e](https://github.com/icoretech/codex-pooler/commit/fee7a8ee794f5470b68faca62843ae33aafa77b9))
+* **gateway:** retain successful stream writes before a later chunk failure ([a8f9f81](https://github.com/icoretech/codex-pooler/commit/a8f9f8176972173d08a2d98e4c6cef34207d51aa))
+* **gateway:** settle current work when HTTP auth retry accounting fails ([5c0d4b6](https://github.com/icoretech/codex-pooler/commit/5c0d4b64cca5d476dd186ea18c44d15e7a29c11a))
+* **ingress:** isolate browser parser budgets from runtime limits ([28735a6](https://github.com/icoretech/codex-pooler/commit/28735a612acd59e8bebd163ac1b7281760b2f67b))
+* **ingress:** map parser errors at their owning boundary ([e5f7bf4](https://github.com/icoretech/codex-pooler/commit/e5f7bf4bd7bbbac25b93bc8709b8473c1afef4bc))
+* **ingress:** reject file multipart before decompression ([4a1f436](https://github.com/icoretech/codex-pooler/commit/4a1f4361548b292aad8c32ad6cf63e64a4c865d1))
+* **jobs:** verify image schema before every Oban start ([745cca5](https://github.com/icoretech/codex-pooler/commit/745cca5b1adbe62ae36dd7339290cc67a54567a2))
+* **logging:** replace invite credentials with route placeholders ([5c82317](https://github.com/icoretech/codex-pooler/commit/5c82317ef1cd8fe2d78d77aa0fd8f4430baa61ae))
+* **mcp:** authenticate requests before reading their bodies ([9132f36](https://github.com/icoretech/codex-pooler/commit/9132f3650007b95f0202af40385c7cc9d9cf3721))
+* **metrics:** extend latency buckets beyond admission and database waits ([c96598c](https://github.com/icoretech/codex-pooler/commit/c96598cfbf24f6d14bd4a35000be3e90e2779a44))
+* **oauth:** commit local device-flow expiry ([97d8aa6](https://github.com/icoretech/codex-pooler/commit/97d8aa6d0684a3b292d03f9e36781469562cfd56))
+* **oauth:** keep transient device polling failures pending ([4d1cec5](https://github.com/icoretech/codex-pooler/commit/4d1cec5fa36e3dc3b3695751ebe46119b88e2434))
+* **observability:** explain retained feature quota refusals ([29e745c](https://github.com/icoretech/codex-pooler/commit/29e745cabce717095f72ccdbdbd1becfe1454b23))
+* **pricing:** count skipped aliases by canonical bucket ([0184973](https://github.com/icoretech/codex-pooler/commit/01849732948d672a79a81f657200a8b07ada6047))
+* **quotas:** bound credit balances before bigint persistence ([24b7834](https://github.com/icoretech/codex-pooler/commit/24b783459188dbfc45c789391daa5382eb4acf95))
+* **quotas:** bound normalized durations before persistence ([19e3a4a](https://github.com/icoretech/codex-pooler/commit/19e3a4a27c41e20ad374d1782752519f76107f22))
+* **quotas:** preserve committed reset outcomes after routing failures ([8bca24a](https://github.com/icoretech/codex-pooler/commit/8bca24a248c139eee42c3be9f7d94910ca1c4e5f))
+* **quotas:** require explicit bounded legacy window durations ([5bacfef](https://github.com/icoretech/codex-pooler/commit/5bacfef61c6f59761bbe863e20598179cba3f61b))
+* **release:** preflight drain marker permissions before relay quiesce ([b08c42a](https://github.com/icoretech/codex-pooler/commit/b08c42a889059137d7d3e41f51f6e70e14a00976))
+* **reporting:** anchor usage buckets and rollups to UTC ([77458bc](https://github.com/icoretech/codex-pooler/commit/77458bc78a16cabf4351ee5f2bed0db00ccb1aa5))
+* **responses:** preserve assistant text before replayed tool calls ([1f4a1b2](https://github.com/icoretech/codex-pooler/commit/1f4a1b20034d834a0f8f2b5613f13d1e729dd040))
+* **responses:** refuse tool-role items without content ([f2863a4](https://github.com/icoretech/codex-pooler/commit/f2863a472cba4bd0bf1d7453a69d28da14d6df48))
+* **routing:** fence circuit probe completion by durable ownership ([5311c56](https://github.com/icoretech/codex-pooler/commit/5311c56a4def21558bde0eea84c466b6034e8b07))
+* **routing:** retain open circuits after late failures ([b20eaf4](https://github.com/icoretech/codex-pooler/commit/b20eaf419503b8423bcda88cfe5d94dda2ce983e))
+* **smtp:** install successful callback state changes ([1671439](https://github.com/icoretech/codex-pooler/commit/1671439c39f7372f9f9419dff3cce6934288fddc))
+* **stats:** accept aggregate counters in KPI input contracts ([572793e](https://github.com/icoretech/codex-pooler/commit/572793e9047e2062e698bcae65809cf96e7889c3))
+* **stats:** aggregate settlement and attempt dashboard rows in SQL ([3996f22](https://github.com/icoretech/codex-pooler/commit/3996f22637770890174b2fc5f346ddc1d9123913))
+* **streaming:** bound held native lifecycle preambles before delivery ([4a020ae](https://github.com/icoretech/codex-pooler/commit/4a020ae72ae422ab5c054df3057fcc030753cfc3))
+* **streaming:** observe native SSE terminals across bounded fragments ([5527ac0](https://github.com/icoretech/codex-pooler/commit/5527ac0d1f16eb554e7134432ac862c86f667ffe))
+* **streaming:** observe truncation after exact retained limits ([b725d78](https://github.com/icoretech/codex-pooler/commit/b725d780c609b7dd118554a940b31b5d34717ab9))
+* **streaming:** retain native incomplete terminal outcomes ([2a1ca4c](https://github.com/icoretech/codex-pooler/commit/2a1ca4c5d9c9ec6a12b43062ab1735ad85a1fe39))
+* **streaming:** wait for first-event data before retry classification ([70a15a2](https://github.com/icoretech/codex-pooler/commit/70a15a2e52181501040521538d7e35a42e513eb9))
+* **upstreams:** authorize credential replacement across served pools ([f3eb5b9](https://github.com/icoretech/codex-pooler/commit/f3eb5b99ebb666c49ab2871e5673c91602e761a5))
+* **upstreams:** preserve live refresh claims during usage updates ([34b7c59](https://github.com/icoretech/codex-pooler/commit/34b7c59bb027c7019de84bdb9d360b2c41850146))
+* **upstreams:** retain fenced refresh-token rotations ([260f5ab](https://github.com/icoretech/codex-pooler/commit/260f5ab77fcec174b74f650f3926471b9a3baa16))
+* **usage:** preserve transient authentication failures ([b43a424](https://github.com/icoretech/codex-pooler/commit/b43a424043bec2045a44f7d667be3d0ca4c1dd67))
+* **usage:** return service unavailable for transient ChatGPT authentication reads ([dac83f8](https://github.com/icoretech/codex-pooler/commit/dac83f8ecf63064ce80d5b5c010683507652e8ab))
+* **v1:** refuse non-object Responses input entries ([07f3a66](https://github.com/icoretech/codex-pooler/commit/07f3a66e683f5d6cff2e464ec950a14d05537799))
+* **webhook:** drain response bodies without retaining their chunks ([fc9504e](https://github.com/icoretech/codex-pooler/commit/fc9504ec8364ea6a3b7e13e58ae40fbe54dbc78f))
+* **webhook:** validate and pin destination addresses before connecting ([2e89073](https://github.com/icoretech/codex-pooler/commit/2e89073589340728ef65e6cbaa24fd274b1b30ba))
+* **websocket:** bound discarded socket retirement with queued output ([4367996](https://github.com/icoretech/codex-pooler/commit/43679962fc202f59d70b323374049b65e7df28d7))
+* **websocket:** resolve drain callers after coordinator and registry failures ([83f23a2](https://github.com/icoretech/codex-pooler/commit/83f23a2c88efe3063424e9f6c91230812f83e7f1))
+* **websocket:** retain only forwarded steering terminal authority during drain ([65d367b](https://github.com/icoretech/codex-pooler/commit/65d367bad5d69cecbffdd92437fada5c155bf40c))
+* **websocket:** retain the acquired connection on upgrade timeout ([50c0075](https://github.com/icoretech/codex-pooler/commit/50c0075cb7b96ce4fcf530d9c2623ecc100e5173))
+
+
+### Reverts
+
+* **deps:** restore the pinned Hex packages ([80db8f4](https://github.com/icoretech/codex-pooler/commit/80db8f42cbbf47d483234749fb2ec0778100d206))
+
+
+### Tests
+
+* **accounting:** remove pricing fixtures when their test exits ([9c33428](https://github.com/icoretech/codex-pooler/commit/9c33428307a7db8efc8171268cac5d2410583c4f))
+* clean up endpoint trace files after fixture teardown ([a5ba586](https://github.com/icoretech/codex-pooler/commit/a5ba58676cd0bf950130bf88d339b2079afe7b7f))
+* **gateway:** distinguish frozen membership from owner turn exclusions ([5c54d97](https://github.com/icoretech/codex-pooler/commit/5c54d970b3f8d9f77f98dd4e8c9567ccb062c05a))
+* **gateway:** pin native SSE observation metadata in transport shapes ([8bbeec5](https://github.com/icoretech/codex-pooler/commit/8bbeec57e22c138dc9c0be10f312b9c7f105c496))
+* **gateway:** require decoded direct candidates in the classifier oracle ([c669a7a](https://github.com/icoretech/codex-pooler/commit/c669a7a8442b9690baab5242212936e81092800c))
+* **gateway:** require linked provider terminal fallback chains ([90e32d4](https://github.com/icoretech/codex-pooler/commit/90e32d41c7fb914b9c320c26d92b32575286a071))
+* install settlement hold before closing the downstream socket ([326cdf1](https://github.com/icoretech/codex-pooler/commit/326cdf1f20f7157f560bf07e105f59227c76f46d))
+* isolate nested make fixture commands and temporary files ([0ae2e28](https://github.com/icoretech/codex-pooler/commit/0ae2e28325b3f051c919af5956b2650813c8c012))
+* **quota:** separate raw duration refusals from normalized anchor guards ([1169932](https://github.com/icoretech/codex-pooler/commit/116993298139d580acfbc6f87010e4898e1e0d89))
+* **routing:** construct peer probes with real dispatch contexts ([88ec530](https://github.com/icoretech/codex-pooler/commit/88ec5301cf844a4e33183e38e4422bf98ff80f80))
+
+
+### Miscellaneous Chores
+
+* **deps:** retain Astro 7.3.8 while integrating the upstream docs update ([43d94c2](https://github.com/icoretech/codex-pooler/commit/43d94c23eefd26e5296b1d5a41d70714b6f96a4f))
+* **deps:** update Astro and Starlight ([e58203a](https://github.com/icoretech/codex-pooler/commit/e58203af4c40d0f9f781ae2875dfc66be04a4441))
+* **deps:** update dependency astro to v7.3.7 ([#512](https://github.com/icoretech/codex-pooler/issues/512)) ([d7c47d0](https://github.com/icoretech/codex-pooler/commit/d7c47d07ae27bdfe7e1c4ad9a28c2c7ae1cc4255))
+* **deps:** update Node build images and Pages runtime to 26.11.1 ([9da9f83](https://github.com/icoretech/codex-pooler/commit/9da9f839cc076b5ba3a154313b3235948a2e5e17))
+* **deps:** update Swoosh to 1.29.0 ([5044dc0](https://github.com/icoretech/codex-pooler/commit/5044dc0e3427091460ac75ac49915e3278deea5e))
+* **pricing:** refresh the embedded OpenAI catalog ([4183d1d](https://github.com/icoretech/codex-pooler/commit/4183d1debf5601149d395c1e2970e2425e42089e))
+* **quality:** exclude the confirmed Ecto Multi opacity false positive ([22793a4](https://github.com/icoretech/codex-pooler/commit/22793a430dfe30e1d4e9f40c9eb159b4f47f9b6e))
+* **release:** set the next application version to 0.12.0 ([351f298](https://github.com/icoretech/codex-pooler/commit/351f298a813890e4a42b66aa070bff6c2ba0444c))
+
+## [0.11.5](https://github.com/icoretech/codex-pooler/compare/codex-pooler-v0.11.4...codex-pooler-v0.11.5) (2026-10-08)
+
+
+### Features
+
+* **admin:** redesign the alert incidents table ([a881bfa](https://github.com/icoretech/codex-pooler/commit/a881bfa20a0e59386fcc6d8904de2d42b055b9a2))
+
+
+### Bug Fixes
+
+* **onboarding:** match generated Codex config to the client guide ([8c1d7b3](https://github.com/icoretech/codex-pooler/commit/8c1d7b3d71a98f9cb00bd90ded7a1983ab0e7e74))
+
+
+### Performance Improvements
+
+* **accounting:** batch retry admission session reads ([4e0a215](https://github.com/icoretech/codex-pooler/commit/4e0a2155d86c5045ddd5f9bfc3424522b01117cd))
+
+
+### Tests
+
+* **gateway:** bound continuation chain request deadlines ([3e3d42a](https://github.com/icoretech/codex-pooler/commit/3e3d42a934dc065fa39f63b242179ceca980cd3f))
+
+
+### Miscellaneous Chores
+
+* **deps:** qualify Codex 0.162.0 catalog decoding ([d6c8c21](https://github.com/icoretech/codex-pooler/commit/d6c8c21ce086b5ee0ef07251872713f5279d42d8))
+
 ## [0.11.4](https://github.com/icoretech/codex-pooler/compare/codex-pooler-v0.11.3...codex-pooler-v0.11.4) (2026-10-08)
 
 

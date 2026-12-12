@@ -1201,6 +1201,12 @@ defmodule CodexPoolerWeb.Admin.UpstreamsLiveTest do
     assert has_element?(view, "#oauth-link-authorization-step", "Authorization page")
     assert has_element?(view, "#oauth-link-callback-url")
     assert has_element?(view, "#oauth-link-callback-step", "Callback URL")
+
+    for action <- ~w(authorization-open authorization-url-copy) do
+      [command] = view |> element("#oauth-link-#{action}") |> render() |> LazyHTML.from_fragment() |> LazyHTML.attribute("phx-click")
+      assert [["focus", %{"to" => "#oauth-link-callback-url"}]] = CodexPooler.JSON.decode!(command)
+    end
+
     # The copy-then-paste figure belongs to this route only: it draws the move
     # the operator has to make in a browser the pooler cannot reach.
     assert has_element?(view, "#oauth-link-callback-demo[data-role='oauth-callback-paste-demo']")
@@ -2345,13 +2351,19 @@ defmodule CodexPoolerWeb.Admin.UpstreamsLiveTest do
     {:ok, view, _html} = live(conn, ~p"/admin/upstreams")
 
     action_selector = "#saved-reset-policy-upstream-account-#{identity.id}"
-    assert has_element?(view, action_selector, "Saved resets")
+    assert has_element?(view, action_selector <> "[aria-controls='saved-reset-policy-dialog'][data-bank-return-focus='upstream-account-actions-menu-#{identity.id}']", "Saved resets")
     assert has_element?(view, "#{action_selector} .hero-building-library-micro")
 
     view |> element(action_selector) |> render_click()
 
     assert has_element?(view, "#saved-reset-policy-dialog")
     assert has_element?(view, "#saved-reset-policy-auto-redeem-enabled")
+    assert has_element?(view, "#saved-reset-policy-dialog[phx-hook='SavedResetBankDialog'][aria-modal='true'][aria-labelledby='saved-reset-policy-dialog-title saved-reset-policy-dialog-eyebrow']")
+    assert has_element?(view, "#saved-reset-policy-dialog-title[tabindex='-1']")
+    assert has_element?(view, "#saved-reset-policy-dialog-panel[phx-hook='Phoenix.FocusWrap']")
+    assert has_element?(view, "#saved-reset-policy-cancel[data-role='dialog-dismiss'][phx-click='cancel_saved_reset_policy']")
+    assert view |> element("#saved-reset-policy-dialog-title") |> render() |> LazyHTML.from_fragment() |> LazyHTML.text() |> String.trim() == "Saved reset bank"
+    assert has_element?(view, "#saved-reset-policy-dialog-eyebrow", "Codex saved resets · Saved Reset Policy Codex")
     assert has_element?(view, "#saved-reset-policy-trigger-mode")
     assert has_element?(view, "#saved-reset-policy-quota-threshold-percent")
     assert has_element?(view, "#saved-reset-policy-min-blocked-minutes")
@@ -2373,7 +2385,7 @@ defmodule CodexPoolerWeb.Admin.UpstreamsLiveTest do
 
     assert has_element?(
              view,
-             "#saved-reset-policy-dialog-panel > div:first-child",
+             "#saved-reset-policy-dialog-panel header",
              "Account-level quota recovery capacity"
            )
 
@@ -2466,6 +2478,8 @@ defmodule CodexPoolerWeb.Admin.UpstreamsLiveTest do
           }
         }
       })
+
+    assert {:ok, _} = QuotaWindows.record_evidence(identity, %{quota_key: "account", quota_scope: "account", quota_family: "account", window_kind: "secondary", window_minutes: 10_080, used_percent: Decimal.new("100"), reset_at: DateTime.add(now, 5, :day), observed_at: now, last_sync_at: now, source: "codex_usage_api", source_precision: "observed", freshness_state: "fresh"}, now)
 
     [account] =
       scope
@@ -4754,7 +4768,9 @@ defmodule CodexPoolerWeb.Admin.UpstreamsLiveTest do
     |> element("#rename-upstream-account-#{identity.id}")
     |> render_click()
 
-    assert has_element?(view, "#rename-upstream-account-dialog[open]", "Rename upstream account")
+    assert has_element?(view, "#rename-upstream-account-dialog[open][aria-labelledby='rename-upstream-account-dialog-title rename-upstream-account-dialog-eyebrow']")
+    assert view |> element("#rename-upstream-account-dialog-title") |> render() |> LazyHTML.from_fragment() |> LazyHTML.text() |> String.trim() == "Rename upstream account"
+    assert has_element?(view, "#rename-upstream-account-dialog-eyebrow", "Upstream account · Original Codex")
     assert has_element?(view, "#rename-upstream-account-form")
     assert has_element?(view, "#rename_account_label[value='Original Codex']")
     assert_admin_dialog_docs_link(view, "rename-upstream-account-dialog-footer")
@@ -6312,7 +6328,7 @@ defmodule CodexPoolerWeb.Admin.UpstreamsLiveTest do
              "quota refresh authentication unavailable"
            )
 
-    refute has_element?(view, "##{prefix}-reconciliation-recovery")
+    assert has_element?(view, "##{prefix}-reconciliation-recovery", "Relink account")
     assert has_element?(view, "##{prefix}-last-successful-refresh")
     assert has_element?(view, "##{prefix}-quota-evidence-age")
     refute has_element?(view, "##{prefix}-reauth-warning")
@@ -6566,24 +6582,28 @@ defmodule CodexPoolerWeb.Admin.UpstreamsLiveTest do
     |> UpstreamIdentity.changeset(%{account_label: "Async account after"})
     |> Repo.update!()
 
+    barrier = block_next_upstream_snapshot_read!(view.pid)
+
     assert {:ok, _event} =
              Events.broadcast_upstreams(pool.id, "quota_windows_updated", %{
                "upstream_identity_id" => identity.id
              })
 
-    {_result, live_view_queries} =
-      capture_repo_queries(view.pid, fn ->
-        execute_scheduled_upstreams_reload(view, await?: false)
-      end)
+    execute_scheduled_upstreams_reload(view, await?: false)
+    assert_receive {^barrier, :read_blocked, worker}
+    monitor = Process.monitor(worker)
+    on_exit(fn -> send(worker, {barrier, :release}) end)
 
-    # Rendering the loading state still asks the shared admin shell whether the
-    # operator is an owner. The upstream account snapshot itself must not run
-    # in the LiveView process.
-    assert live_view_queries != []
-    assert Enum.all?(live_view_queries, &(&1 == "memberships"))
-    assert :sys.get_state(view.pid).socket.assigns[:upstreams_reload_running?]
+    try do
+      assert worker != view.pid
+      assert has_element?(view, "#upstream-account-#{identity.id}", "Async account before")
+      refute has_element?(view, "#upstream-account-#{identity.id}", "Async account after")
+    after
+      send(worker, {barrier, :release})
+    end
 
     _ = render_async(view)
+    assert_receive {:DOWN, ^monitor, :process, ^worker, :normal}
 
     assert has_element?(view, "#upstream-account-#{identity.id}", "Async account after")
   end
@@ -6597,8 +6617,11 @@ defmodule CodexPoolerWeb.Admin.UpstreamsLiveTest do
     persist_reset_receipt!(identity, "consumed_pending_probe")
     send(view.pid, {Events, %{topics: ["upstreams"], reason: "quota_windows_updated"}})
     settle_saved_reset_status(view)
-    assert has_element?(view, "#saved-reset-operation-list-#{identity.id}[data-provider-outcome='applied'][data-verification-state='pending']")
     assert :sys.get_state(view.pid).socket.assigns.quota_observations_open?
+    refute has_element?(view, "#saved-reset-operation-list-#{identity.id}")
+    render_click(view, "close_quota_observations", %{})
+    view |> element("#upstream-account-#{identity.id}-saved-reset-meter-open") |> render_click()
+    assert has_element?(view, "#saved-reset-operation-bank-#{identity.id}[data-provider-outcome='applied'][data-verification-state='pending']")
   end
 
   @tag :saved_reset_live_status
@@ -6617,7 +6640,7 @@ defmodule CodexPoolerWeb.Admin.UpstreamsLiveTest do
     assert state.saved_reset_policy_form === draft
     assert state.editing_saved_reset_policy.saved_reset_operation.provider_outcome == :applied
     assert state.editing_saved_reset_policy.saved_reset_operation.verification == :pending
-    assert has_element?(view, "#saved-reset-operation-list-#{identity.id}", "Reset applied")
+    refute has_element?(view, "#saved-reset-operation-list-#{identity.id}")
     persist_reset_receipt!(identity, "confirmed_by_quota")
     render_click(view, "refresh_saved_reset_status", %{"id" => identity.id})
     settle_saved_reset_status(view)
@@ -6653,7 +6676,7 @@ defmodule CodexPoolerWeb.Admin.UpstreamsLiveTest do
     render_hook(view, "set_live_updates", %{"paused" => true})
     render_click(view, "open_saved_reset_policy", %{"id" => identity.id})
     latest = "#saved-reset-operation-bank-#{identity.id} [data-role='saved-reset-latest']"
-    assert has_element?(view, latest, "The new quota cycle is confirmed.")
+    assert has_element?(view, latest, "Quota was usable at the last reset check.")
     refute has_element?(view, latest, "The reset continues")
     refute has_element?(view, latest, "Live updates paused")
     assert has_element?(view, "#saved-reset-operation-heading-bank-#{identity.id}", "Quota confirmed")
@@ -6690,7 +6713,7 @@ defmodule CodexPoolerWeb.Admin.UpstreamsLiveTest do
     state = :sys.get_state(view.pid).socket.assigns
     assert state.live_updates_paused?
     assert state.editing_saved_reset_policy.saved_reset_operation.provider_outcome == :applied
-    assert has_element?(view, "#saved-reset-operation-list-#{identity.id}", "Reset applied")
+    refute has_element?(view, "#saved-reset-operation-list-#{identity.id}")
     assert has_element?(view, "#saved-reset-operation-bank-#{identity.id} [data-role='saved-reset-headline']", "Live updates paused")
     assert has_element?(view, "#saved-reset-operation-bank-#{identity.id}", "The reset continues. Refresh reads the stored status.")
     persist_reset_receipt!(identity, "confirmed_by_quota")
@@ -6833,8 +6856,8 @@ defmodule CodexPoolerWeb.Admin.UpstreamsLiveTest do
     job = args |> SavedResetRedemptionWorker.new(unique: false) |> Oban.insert!()
     render_click(view, "refresh_saved_reset_status", %{"id" => identity.id})
     settle_saved_reset_status(view)
-    assert has_element?(view, "#saved-reset-operation-list-#{identity.id} [data-role='saved-reset-request']", "Request accepted")
-    refute has_element?(view, "#saved-reset-operation-list-#{identity.id}[data-provider-outcome='applied']")
+    assert has_element?(view, "#saved-reset-operation-heading-bank-#{identity.id}", "Request accepted")
+    refute has_element?(view, "#saved-reset-operation-list-#{identity.id}")
     job |> Ecto.Changeset.change(state: "executing") |> Repo.update!()
     render_click(view, "refresh_saved_reset_status", %{"id" => identity.id})
     settle_saved_reset_status(view)
@@ -6842,7 +6865,8 @@ defmodule CodexPoolerWeb.Admin.UpstreamsLiveTest do
     persist_reset_receipt!(identity, "consumed_pending_probe")
     send(view.pid, {Events, %{topics: ["upstreams"], reason: "saved_reset_redemption_updated"}})
     settle_saved_reset_status(view)
-    assert has_element?(view, "#saved-reset-operation-list-#{identity.id}[data-provider-outcome='applied'][data-verification-state='pending']")
+    assert has_element?(view, "#saved-reset-operation-bank-#{identity.id}[data-provider-outcome='applied'][data-verification-state='pending']")
+    refute has_element?(view, "#saved-reset-operation-list-#{identity.id}")
     now = DateTime.utc_now() |> DateTime.truncate(:microsecond)
     observed_at = DateTime.add(now, -60, :second)
     attrs = %{quota_key: "account", quota_scope: "account", quota_family: "account", window_kind: "secondary", window_minutes: 10_080, source: "codex_usage_api", source_precision: "observed", freshness_state: "fresh", last_sync_at: observed_at, observed_at: observed_at, reset_at: DateTime.add(now, 6, :day), merge_precedence: 60, used_percent: Decimal.new(100), metadata: %{}}
@@ -6850,9 +6874,10 @@ defmodule CodexPoolerWeb.Admin.UpstreamsLiveTest do
     window = %AccountQuotaWindow{} |> AccountQuotaWindow.changeset(Map.merge(attrs, %{upstream_identity_id: identity.id, metadata: EvidenceStore.put_candidate(%{}, candidate), created_at: now, updated_at: now})) |> Repo.insert!()
     send(view.pid, {Events, %{topics: ["upstreams"], reason: "quota_windows_updated"}})
     settle_saved_reset_status(view)
-    assert has_element?(view, "#saved-reset-operation-list-#{identity.id}[data-verification-state='candidate']")
-    assert has_element?(view, "#upstream-account-#{identity.id}-limit-weekly", "Last verified quota")
-    assert has_element?(view, "#upstream-account-#{identity.id}-limit-weekly", "New quota report awaiting verification")
+    assert has_element?(view, "#saved-reset-operation-bank-#{identity.id}[data-verification-state='candidate']")
+    refute has_element?(view, "#saved-reset-operation-list-#{identity.id}")
+    refute has_element?(view, "#upstream-account-#{identity.id}-limit-weekly [data-role='pending-quota-measurement']")
+    assert has_element?(view, "#upstream-account-#{identity.id}-limit-weekly-observations-dialog", "New quota report awaiting verification")
     persist_reset_receipt!(identity, "confirmed_by_quota")
     Repo.delete!(job)
     send(view.pid, {Events, %{topics: ["upstreams"], reason: "saved_reset_redemption_updated"}})
@@ -6931,11 +6956,12 @@ defmodule CodexPoolerWeb.Admin.UpstreamsLiveTest do
     assert reads == 0
     assert has_element?(view, "#rename-upstream-account-dialog[open]")
     assert :sys.get_state(view.pid).socket.assigns.saved_reset_status_timer == nil
-    assert has_element?(view, "#saved-reset-operation-list-#{identity.id}[data-verification-state='pending']")
+    assert [%{saved_reset_operation: %{verification: :pending}}] = :sys.get_state(view.pid).socket.assigns.upstream_accounts
+    refute has_element?(view, "#saved-reset-operation-list-#{identity.id}")
   end
 
   @tag :compact_list_live_status
-  test "normal paused cards hide historical receipt while active View status preserves access to the completed result", %{conn: conn, scope: scope} do
+  test "paused and active cards keep receipts in Banked Resets through remount", %{conn: conn, scope: scope} do
     {:ok, fake} = FakeUpstream.start_link(:success)
     on_exit(fn -> FakeUpstream.stop(fake) end)
     {:ok, pool} = Pools.create_pool(scope, %{slug: "compact-reset-status", name: "Compact reset status"})
@@ -6960,9 +6986,8 @@ defmodule CodexPoolerWeb.Admin.UpstreamsLiveTest do
     send(view.pid, {Events, %{topics: ["upstreams"], reason: "saved_reset_redemption_updated"}})
     execute_scheduled_upstreams_reload(view)
     settle_saved_reset_status(view)
-    assert has_element?(view, "#saved-reset-operation-list-#{identity.id}[data-presentation='compact']", "Reset applied")
-    refute has_element?(view, "#saved-reset-operation-list-#{identity.id} dl")
-    view |> element("#saved-reset-view-status-list-#{identity.id}") |> render_click()
+    refute has_element?(view, "#saved-reset-operation-list-#{identity.id}, #saved-reset-view-status-list-#{identity.id}")
+    view |> element("#upstream-account-#{identity.id}-saved-reset-meter-open") |> render_click()
     assert has_element?(view, "#saved-reset-policy-dialog[open]")
     assert has_element?(view, "#saved-reset-operation-bank-#{identity.id}[data-verification-state='pending']")
     # The completed job adds nothing beside the latest receipt.
@@ -6985,7 +7010,7 @@ defmodule CodexPoolerWeb.Admin.UpstreamsLiveTest do
     {:ok, remounted, _html} = live(conn, ~p"/admin/upstreams")
     assert_confirmed_receipt_reviewable(remounted, identity)
     assert FakeUpstream.requests(fake) == []
-    CodexPooler.TestDiagnostics.puts(Jason.encode!(%{scenario: "normal_paused_historical_compact_active_detail_remount", initial_routing_ready: true, terminal_request_state: "completed", paused_normal_list_receipts: 0, active_compact_rows: 1, view_status_opened_safe_bank: true, confirmed_hidden_from_list: true, latest_bank_receipt_after_remount: true, provider_calls: 0}))
+    CodexPooler.TestDiagnostics.puts(Jason.encode!(%{scenario: "paused_and_active_card_bank_receipt_remount", initial_routing_ready: true, terminal_request_state: "completed", paused_normal_list_receipts: 0, active_compact_rows: 0, banked_resets_opened_bank: true, confirmed_hidden_from_list: true, latest_bank_receipt_after_remount: true, provider_calls: 0}))
     stop_saved_reset_fake!(fake)
   end
 
@@ -7032,7 +7057,7 @@ defmodule CodexPoolerWeb.Admin.UpstreamsLiveTest do
     assert has_element?(view, "#saved-reset-operation-bank-#{identity.id}[data-verification-state='quota_confirmed']")
     # The headline sits in the disclosure summary that labels the section; the section itself shows the summary line.
     assert has_element?(view, "#saved-reset-operation-bank-#{identity.id}-details[data-preserve-open] > summary#saved-reset-operation-heading-bank-#{identity.id}", "Quota confirmed")
-    assert has_element?(view, "#saved-reset-operation-bank-#{identity.id} [data-role='saved-reset-latest']", "The new quota cycle is confirmed.")
+    assert has_element?(view, "#saved-reset-operation-bank-#{identity.id} [data-role='saved-reset-latest']", "Quota was usable at the last reset check.")
   end
 
   defp stop_saved_reset_fake!(fake) do
@@ -7120,7 +7145,7 @@ defmodule CodexPoolerWeb.Admin.UpstreamsLiveTest do
 
   defp persist_reset_receipt!(identity, phase) do
     now = DateTime.utc_now() |> DateTime.truncate(:microsecond)
-    record = %{"phase" => phase, "status" => "succeeded", "generation" => 4, "started_at" => DateTime.to_iso8601(DateTime.add(now, -30, :second)), "consumed_at" => DateTime.to_iso8601(DateTime.add(now, -20, :second)), "deadline_at" => DateTime.to_iso8601(DateTime.add(now, 180, :second)), "result" => %{"applied" => true, "code" => "reset"}}
+    record = %{"phase" => phase, "status" => "succeeded", "included_window_descriptors" => [%{"window_kind" => "secondary", "window_minutes" => 10_080}], "generation" => 4, "started_at" => DateTime.to_iso8601(DateTime.add(now, -30, :second)), "consumed_at" => DateTime.to_iso8601(DateTime.add(now, -20, :second)), "deadline_at" => DateTime.to_iso8601(DateTime.add(now, 180, :second)), "result" => %{"applied" => true, "code" => "reset"}}
     identity = Repo.get!(UpstreamIdentity, identity.id)
     identity |> UpstreamIdentity.changeset(%{metadata: Map.put(identity.metadata, "saved_reset_redemption", record)}) |> Repo.update!()
   end
@@ -8332,6 +8357,70 @@ defmodule CodexPoolerWeb.Admin.UpstreamsLiveTest do
     refute html =~ second_refresh
   end
 
+  test "embedded Pool wizard retains unsaved fields across steps without persistence", %{conn: conn} do
+    pool = pool_fixture(%{name: "Embedded step state"})
+    other_pool = pool_fixture(%{name: "Other editor target"})
+    %{assignment: assignment} = upstream_assignment_fixture(pool)
+    %{api_key: api_key} = api_key_fixture(pool)
+    %{assignment: other_assignment} = upstream_assignment_fixture(other_pool)
+    %{api_key: other_key} = api_key_fixture(other_pool)
+    {:ok, view, _html} = live(conn, ~p"/admin/upstreams?edit_pool_id=#{pool.id}&step=details")
+    _ = render_async(view)
+
+    snapshot = fn ->
+      {Repo.reload!(pool), Repo.reload!(other_pool), Pools.get_routing_settings(pool), Repo.aggregate(CodexPooler.Pools.Pool, :count), Repo.aggregate(AuditEvent, :count), Repo.all(PoolUpstreamAssignment), Repo.all(CodexPooler.Access.APIKey)}
+    end
+
+    before = snapshot.()
+    attrs = %{"name" => "Unsaved embedded name", "routing_strategy" => "quota_first", "bridge_ring_size" => "7", "v1_compatibility_enabled" => "false", "allow_image_generation" => "false", "allow_audio_transcription" => "false", "upstream_identity_ids" => [assignment.upstream_identity_id, other_assignment.upstream_identity_id], "api_key_ids" => [api_key.id, other_key.id]}
+
+    view |> form("#pool-edit-form", %{"pool_edit" => attrs}) |> put_submitter("#pool-edit-dialog-tab-upstreams") |> render_submit()
+    assert snapshot.() == before
+    assert_patch(view, ~p"/admin/upstreams?edit_pool_id=#{pool.id}&step=upstreams")
+
+    for step <- ["api-keys", "routing", "models", "details"] do
+      view |> form("#pool-edit-form") |> put_submitter("#pool-edit-dialog-tab-#{step}") |> render_submit()
+      assert_patch(view, ~p"/admin/upstreams?edit_pool_id=#{pool.id}&step=#{step}")
+      assert has_element?(view, "#pool-edit-dialog-tab-#{step}[aria-selected='true'][formnovalidate]")
+      assert has_element?(view, "#pool_edit_name[value='Unsaved embedded name']")
+      assert has_element?(view, "#pool_edit_bridge_ring_size[value='7']")
+      assert has_element?(view, "#pool_edit_routing_strategy_quota_first[checked]")
+
+      for field <- ~w(v1_compatibility_enabled allow_image_generation allow_audio_transcription) do
+        refute has_element?(view, "#pool_edit_#{field}[checked]")
+      end
+
+      assert has_element?(view, "input[name='pool_edit[upstream_identity_ids][]'][value='#{assignment.upstream_identity_id}'][checked]")
+      assert has_element?(view, "input[name='pool_edit[api_key_ids][]'][value='#{api_key.id}'][checked]")
+      assert has_element?(view, "input[name='pool_edit[upstream_identity_ids][]'][value='#{other_assignment.upstream_identity_id}'][checked]")
+      assert has_element?(view, "input[name='pool_edit[api_key_ids][]'][value='#{other_key.id}'][checked]")
+      assert snapshot.() == before
+    end
+
+    for params <- [%{"wizard_step" => "upstreams"} | Enum.map([nil, [], 7], &%{"wizard_step" => "upstreams", "pool_edit" => &1})] do
+      render_submit(view, "save_pool", params)
+      assert has_element?(view, "#pool-edit-dialog-tab-details[aria-selected='true']")
+      assert snapshot.() == before
+    end
+
+    render_submit(view, "save_pool", %{"wizard_step" => "routing", "pool_edit" => Map.put(attrs, "id", other_pool.id)})
+    assert_patch(view, ~p"/admin/upstreams?edit_pool_id=#{pool.id}&step=routing")
+    assert has_element?(view, "#pool_edit_id[value='#{pool.id}']")
+    assert snapshot.() == before
+    refute has_element?(view, "#flash-error")
+
+    view |> form("#pool-edit-form") |> render_submit()
+    assert Repo.reload!(pool).name == "Unsaved embedded name"
+    assert Repo.reload!(other_pool).name == "Other editor target"
+    settings = Pools.get_routing_settings(pool)
+    assert settings.routing_strategy == "quota_first"
+    assert settings.bridge_ring_size == 7
+    refute settings.v1_compatibility_enabled
+    assert Repo.get_by!(PoolUpstreamAssignment, pool_id: pool.id, upstream_identity_id: other_assignment.upstream_identity_id).status == "active"
+    assert Repo.reload!(other_key).pool_id == pool.id
+    assert Repo.aggregate(AuditEvent, :count) > elem(before, 4)
+  end
+
   test "renders one upstream account card with Pool assignments from two Pools", %{
     conn: conn,
     scope: scope
@@ -8422,14 +8511,14 @@ defmodule CodexPoolerWeb.Admin.UpstreamsLiveTest do
     assert has_element?(view, "#pool_edit_id[value='#{source_pool.id}']")
 
     _ = render_async(view)
-    view |> element("#pool-edit-dialog-tab-models") |> render_click()
+    view |> form("#pool-edit-form") |> put_submitter("#pool-edit-dialog-tab-models") |> render_submit()
 
     assert_patch(view, ~p"/admin/upstreams?edit_pool_id=#{source_pool.id}&step=models")
     assert has_element?(view, "#pool-edit-dialog-tab-models[aria-selected='true']")
     _ = render_async(view)
     refute has_element?(view, "#pool-model-serving-panel[data-state='loading']")
 
-    view |> element("#pool-edit-dialog-tab-upstreams") |> render_click()
+    view |> form("#pool-edit-form") |> put_submitter("#pool-edit-dialog-tab-upstreams") |> render_submit()
 
     assert_patch(
       view,
@@ -8515,6 +8604,11 @@ defmodule CodexPoolerWeb.Admin.UpstreamsLiveTest do
       )
 
     refute has_element?(permalink_view, "#pool-edit-dialog")
+
+    before = {Repo.reload!(pool), Repo.aggregate(AuditEvent, :count)}
+    render_submit(permalink_view, "save_pool", %{"wizard_step" => "routing", "pool_edit" => %{"id" => pool.id, "name" => "Unauthorized change"}})
+    refute has_element?(permalink_view, "#pool-edit-dialog")
+    assert {Repo.reload!(pool), Repo.aggregate(AuditEvent, :count)} == before
   end
 
   test "invalid Codex auth.json keeps submitted content out of the rendered form", %{
@@ -8793,7 +8887,7 @@ defmodule CodexPoolerWeb.Admin.UpstreamsLiveTest do
 
     reconciliation_selector = "#upstream-account-#{reauth_identity.id}-reconciliation-status"
     assert has_element?(view, reconciliation_selector, "Reauthentication required")
-    refute has_element?(view, "#upstream-account-#{reauth_identity.id}-reconciliation-recovery")
+    assert has_element?(view, "#upstream-account-#{reauth_identity.id}-reconciliation-recovery", "Relink account")
     refute has_element?(view, "#upstream-account-#{reauth_identity.id}-reauth-warning")
   end
 
@@ -8985,7 +9079,7 @@ defmodule CodexPoolerWeb.Admin.UpstreamsLiveTest do
     assert has_element?(view, reconciliation_selector, "excluded from routing")
     assert has_element?(view, reconciliation_selector, "Refresh token was revoked or expired")
     assert has_element?(view, reconciliation_selector, "refresh_token_revoked")
-    refute has_element?(view, "#upstream-account-#{reauth.id}-reconciliation-recovery")
+    assert has_element?(view, "#upstream-account-#{reauth.id}-reconciliation-recovery", "Relink account")
     refute has_element?(view, "#upstream-account-#{reauth.id}-reauth-warning")
   end
 
@@ -9997,6 +10091,37 @@ defmodule CodexPoolerWeb.Admin.UpstreamsLiveTest do
         {"provider_extra", "ignored"},
         {"state", state}
       ])
+  end
+
+  defp block_next_upstream_snapshot_read!(view_pid) do
+    ref = make_ref()
+    parent = self()
+    once = :atomics.new(1, [])
+    on_exit(fn -> :telemetry.detach(ref) end)
+
+    :ok =
+      :telemetry.attach(
+        ref,
+        [:codex_pooler, :repo, :query],
+        fn _, _, metadata, _ ->
+          if metadata[:repo] == Repo and metadata[:source] == "upstream_identities" and view_pid in Process.get(:"$callers", []) and :atomics.compare_exchange(once, 1, 0, 1) == :ok do
+            owner = Process.monitor(parent)
+            send(parent, {ref, :read_blocked, self()})
+
+            receive do
+              {^ref, :release} -> :ok
+              {:DOWN, ^owner, :process, ^parent, _reason} -> exit(:shutdown)
+            after
+              15_000 -> raise "upstream snapshot read barrier was not released"
+            end
+
+            Process.demonitor(owner, [:flush])
+          end
+        end,
+        nil
+      )
+
+    ref
   end
 
   defp execute_scheduled_upstreams_reload(view, opts \\ []) do

@@ -30,7 +30,7 @@ defmodule CodexPoolerWeb.Admin.JobsLive do
     socket =
       socket
       |> assign(
-        page_title: "Jobs",
+        page_title: gettext("Jobs"),
         owner_authorized?: Pools.owner?(socket.assigns.current_scope),
         jobs_reload_timer: nil,
         jobs_page_loaded?: false,
@@ -59,15 +59,14 @@ defmodule CodexPoolerWeb.Admin.JobsLive do
       else
         load_jobs_page(socket, params)
       end
-      |> maybe_clear_missing_selected_job()
-      |> maybe_clear_missing_selected_worker_failure()
+      |> maybe_patch_jobs_params(params)
 
     {:noreply, socket}
   end
 
   @impl true
   def handle_event("filter", %{"filters" => filter_params}, socket) do
-    {:noreply, push_patch(socket, to: ~p"/admin/jobs?#{JobFilterForm.query_params(filter_params)}")}
+    {:noreply, patch_filters(socket, filter_params)}
   end
 
   def handle_event("select_attention_filter", %{"attention" => attention}, socket) do
@@ -142,7 +141,7 @@ defmodule CodexPoolerWeb.Admin.JobsLive do
           {:noreply, put_flash(socket, :error, enqueue_worker_group_error(socket, worker_group, reason))}
       end
     else
-      {:noreply, put_flash(socket, :error, "System jobs require owner access")}
+      {:noreply, put_flash(socket, :error, gettext("System jobs require owner access"))}
     end
   end
 
@@ -193,6 +192,8 @@ defmodule CodexPoolerWeb.Admin.JobsLive do
     <AdminComponents.admin_shell
       flash={@flash}
       current_scope={@current_scope}
+      locale={@locale}
+      locale_preference={@locale_preference}
       active_nav={:jobs}
       alert_notification_center={@alert_notification_center}
       openai_status_aggregate={@openai_status_aggregate}
@@ -209,22 +210,22 @@ defmodule CodexPoolerWeb.Admin.JobsLive do
           <section id="admin-jobs-page" class="grid min-w-0 gap-6">
             <AdminComponents.page_header
               id="admin-jobs-page-header"
-              title="System Jobs"
-              description="Background jobs across the instance: queued, running, retrying, or done."
+              title={gettext("System Jobs")}
+              description={gettext("Background jobs across the instance: queued, running, retrying, or done.")}
             />
 
             <AdminComponents.empty_state
               :if={!@owner_authorized?}
               id="admin-jobs-owner-denied"
-              title="System jobs require owner access"
-              description="Only instance owners can inspect global background job state."
+              title={gettext("System jobs require owner access")}
+              description={gettext("Only instance owners can inspect global background job state.")}
               icon="hero-lock-closed"
             />
 
             <div
               :if={@owner_authorized?}
               id="admin-jobs-worker-grid"
-              class="grid items-start gap-4 xl:grid-cols-2 2xl:grid-cols-3"
+              class="admin-jobs-worker-grid"
             >
               <WorkerCards.job_worker_card
                 :for={card <- @worker_cards}
@@ -261,24 +262,19 @@ defmodule CodexPoolerWeb.Admin.JobsLive do
     """
   end
 
-  defp maybe_clear_missing_selected_job(socket) do
-    if (socket.assigns.owner_authorized? and socket.assigns.filters.job_id) &&
-         is_nil(socket.assigns.selected_job) do
-      push_patch(socket,
-        to: ~p"/admin/jobs?#{JobFilterForm.close_job_query_params(socket.assigns.current_params)}"
-      )
-    else
-      socket
-    end
-  end
+  defp maybe_patch_jobs_params(socket, requested_params) do
+    params = socket.assigns.current_params
 
-  defp maybe_clear_missing_selected_worker_failure(socket) do
-    if socket.assigns.owner_authorized? &&
-         Map.has_key?(socket.assigns.current_params, @worker_failure_job_id_param) &&
-         is_nil(socket.assigns.selected_worker_failure_job_id) do
-      push_patch(socket,
-        to: ~p"/admin/jobs?#{close_worker_failure_query_params(socket.assigns.current_params)}"
-      )
+    params =
+      if socket.assigns.filters.job_id && is_nil(socket.assigns.selected_job), do: Map.delete(params, "job_id"), else: params
+
+    params =
+      if is_nil(socket.assigns.selected_worker_failure_job_id),
+        do: Map.delete(params, @worker_failure_job_id_param),
+        else: params
+
+    if socket.assigns.owner_authorized? and params != requested_params do
+      push_patch(socket, to: ~p"/admin/jobs?#{params}", replace: true)
     else
       socket
     end
@@ -289,8 +285,14 @@ defmodule CodexPoolerWeb.Admin.JobsLive do
   end
 
   defp patch_filters(socket, updates) do
-    params = Map.merge(socket.assigns.form_values, updates)
-    push_patch(socket, to: ~p"/admin/jobs?#{JobFilterForm.query_params(params)}")
+    params =
+      socket.assigns.form_values
+      |> Map.merge(updates)
+      |> Map.delete("page")
+      |> JobFilterForm.query_params()
+      |> maybe_put_worker_failure_job_id(socket.assigns.selected_worker_failure_job_id)
+
+    push_patch(socket, to: ~p"/admin/jobs?#{params}")
   end
 
   defp maybe_start_connected_refresh(socket) do
@@ -308,6 +310,7 @@ defmodule CodexPoolerWeb.Admin.JobsLive do
       |> cancel_jobs_reload_timer()
       |> assign(:jobs_reload_timer, nil)
       |> load_jobs_page(socket.assigns.current_params)
+      |> maybe_patch_jobs_params(socket.assigns.current_params)
       |> reconcile_pool_subscriptions()
     else
       socket
@@ -316,15 +319,28 @@ defmodule CodexPoolerWeb.Admin.JobsLive do
 
   defp load_jobs_page(socket, params) do
     params = jobs_params(socket, params)
+    {page_state, params} = load_valid_jobs_page(socket.assigns.current_scope, params)
+    assign_page_state(socket, page_state, params)
+  end
 
-    socket.assigns.current_scope
-    |> JobsReadModel.load(
-      params: params,
-      include_overview: false,
-      resolved_failure_resolution: resolved_failure_resolution(params),
-      unresolved_failure_limit: @worker_failure_marker_limit
-    )
-    |> then(&assign_page_state(socket, &1, params))
+  defp load_valid_jobs_page(scope, params) do
+    page_state =
+      JobsReadModel.load(scope,
+        params: params,
+        include_overview: false,
+        resolved_failure_resolution: resolved_failure_resolution(params),
+        unresolved_failure_limit: @worker_failure_marker_limit
+      )
+
+    %{total: total, limit: limit} = page_state.explorer
+    last_page = max(div(total + limit - 1, limit), 1)
+
+    if page_state.filters.page > last_page do
+      params = if last_page == 1, do: Map.delete(params, "page"), else: Map.put(params, "page", to_string(last_page))
+      load_valid_jobs_page(scope, params)
+    else
+      {page_state, params}
+    end
   end
 
   defp resolved_failure_resolution(params) do
@@ -376,51 +392,66 @@ defmodule CodexPoolerWeb.Admin.JobsLive do
 
     cond do
       errors_count > 0 ->
-        {:error, "#{title} enqueue partially failed: #{inserted_count} queued, #{conflicts_count} already queued, #{errors_count} failed"}
+        {:error,
+         ngettext(
+           "%{title} enqueue partially failed: %{count} queued, %{conflicts} already queued, %{errors} failed",
+           "%{title} enqueue partially failed: %{count} queued, %{conflicts} already queued, %{errors} failed",
+           inserted_count,
+           title: title,
+           conflicts: conflicts_count,
+           errors: errors_count
+         )}
 
       inserted_count == 1 and conflicts_count == 0 ->
-        {:info, "#{title} queued"}
+        {:info, gettext("%{title} queued", title: title)}
 
       inserted_count == 0 and conflicts_count > 0 ->
-        {:info, "#{title} already queued"}
+        {:info, gettext("%{title} already queued", title: title)}
 
       inserted_count == 0 and conflicts_count == 0 ->
         {:info, enqueue_worker_group_empty_message(socket, worker_group)}
 
       true ->
-        {:info, "#{title} enqueue requested: #{inserted_count} queued, #{conflicts_count} already queued"}
+        {:info,
+         ngettext(
+           "%{title} enqueue requested: %{count} queued, %{conflicts} already queued",
+           "%{title} enqueue requested: %{count} queued, %{conflicts} already queued",
+           inserted_count,
+           title: title,
+           conflicts: conflicts_count
+         )}
     end
   end
 
   defp enqueue_worker_group_flash(socket, worker_group, %{conflict?: true}) do
-    {:info, "#{worker_group_title(socket, worker_group)} already queued"}
+    {:info, gettext("%{title} already queued", title: worker_group_title(socket, worker_group))}
   end
 
   defp enqueue_worker_group_flash(socket, worker_group, %Oban.Job{}) do
-    {:info, "#{worker_group_title(socket, worker_group)} queued"}
+    {:info, gettext("%{title} queued", title: worker_group_title(socket, worker_group))}
   end
 
   defp enqueue_worker_group_empty_message(socket, worker_group) do
     title = worker_group_title(socket, worker_group)
 
     case worker_group_key(worker_group) do
-      "catalog_sync" -> "#{title} has no active pools to sync"
-      "account_reconciliation" -> "#{title} has no active assignments to reconcile"
-      "alert_evaluation" -> "#{title} has no active alert rules to evaluate"
-      _worker_group -> "#{title} has no work to enqueue"
+      "catalog_sync" -> gettext("%{title} has no active pools to sync", title: title)
+      "account_reconciliation" -> gettext("%{title} has no active assignments to reconcile", title: title)
+      "alert_evaluation" -> gettext("%{title} has no active alert rules to evaluate", title: title)
+      _worker_group -> gettext("%{title} has no work to enqueue", title: title)
     end
   end
 
   defp enqueue_worker_group_error(socket, worker_group, :worker_group_requires_target) do
-    "#{worker_group_title(socket, worker_group)} requires a target"
+    gettext("%{title} requires a target", title: worker_group_title(socket, worker_group))
   end
 
   defp enqueue_worker_group_error(_socket, _worker_group, :unknown_worker_group) do
-    "Unknown worker group"
+    gettext("Unknown worker group")
   end
 
   defp enqueue_worker_group_error(socket, worker_group, _reason) do
-    "#{worker_group_title(socket, worker_group)} could not be queued"
+    gettext("%{title} could not be queued", title: worker_group_title(socket, worker_group))
   end
 
   defp worker_group_title(socket, worker_group) do

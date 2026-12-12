@@ -266,6 +266,22 @@ defmodule CodexPooler.Gateway.Transports.NativeCodexResponseControlTest do
              }
     end
 
+    test "keeps validated retry advice only on 429 terminal events" do
+      for type <- ["error", "response.failed", "response.incomplete"] do
+        event = %{"type" => type, "status" => 429, "headers" => %{"Retry-After" => "30", "authorization" => "synthetic-secret", "openai-model" => "gpt-safe"}}
+        assert {:changed, sanitized} = NativeCodexResponseControl.sanitize_websocket_event(event)
+        assert sanitized["headers"] == %{"retry-after" => "30", "openai-model" => "gpt-safe"}
+      end
+
+      for {type, status, value} <- [{"response.completed", 429, "30"}, {"response.failed", 500, "30"}, {"error", 429, "later"}, {"error", 429, String.duplicate("0", 129)}] do
+        event = %{"type" => type, "status" => status, "headers" => %{"retry-after" => value}}
+        assert {:changed, sanitized} = NativeCodexResponseControl.sanitize_websocket_event(event)
+        refute Map.has_key?(sanitized, "headers")
+      end
+
+      assert NativeCodexResponseControl.http_headers(%{"retry-after" => "30"}) == []
+    end
+
     test "fails closed for a non-map event" do
       for malformed <- [nil, [], "event", 1] do
         assert NativeCodexResponseControl.sanitize_websocket_event(malformed) ==
@@ -324,11 +340,11 @@ defmodule CodexPooler.Gateway.Transports.NativeCodexResponseControlTest do
   end
 
   describe "pooler_metadata_event/2" do
-    test "constructs Pooler-owned metadata from the trusted ETag and safe provider model only" do
+    test "constructs Pooler-owned metadata from the trusted ETag and observed provider controls" do
       provider_headers = %{
         "OpenAI-Model" => "gpt-provider",
         "x-models-etag" => "hostile-provider-etag-sentinel",
-        "x-reasoning-included" => "hostile-reasoning-sentinel",
+        "x-reasoning-included" => "false",
         "x-codex-safety-buffering-enabled" => "hostile-buffering-sentinel"
       }
 
@@ -339,8 +355,16 @@ defmodule CodexPooler.Gateway.Transports.NativeCodexResponseControlTest do
                "type" => "codex.response.metadata",
                "headers" => %{
                  "openai-model" => "gpt-provider",
+                 "x-reasoning-included" => "true",
                  "x-models-etag" => ~s(W/"cp-models-v1-safe")
                }
+             }
+    end
+
+    test "never invents reasoning inclusion when the current upstream omits the header" do
+      assert NativeCodexResponseControl.pooler_metadata_event("pooler-etag", %{}) == %{
+               "type" => "codex.response.metadata",
+               "headers" => %{"x-models-etag" => "pooler-etag"}
              }
     end
 

@@ -8,8 +8,10 @@ defmodule CodexPooler.Accounting.RequestLifecycle.Reservation do
 
   alias CodexPooler.Access
   alias CodexPooler.Accounting.NativeContentFilterRetry
+  alias CodexPooler.Accounting.PricingResolution.InputEstimate
 
   alias CodexPooler.Accounting.{
+    Attempt,
     ClientRetry,
     Metadata,
     NativeTurnProgress,
@@ -21,6 +23,7 @@ defmodule CodexPooler.Accounting.RequestLifecycle.Reservation do
   }
 
   alias CodexPooler.Accounting.RequestLifecycle.{
+    AdmissionExecutionRecovery,
     DeadExecutionResendRecovery,
     FailedPredecessorResend,
     LedgerEntries,
@@ -55,7 +58,7 @@ defmodule CodexPooler.Accounting.RequestLifecycle.Reservation do
   @spec mailbox_admission_session_ids(mailbox_admission_auth(), Model.t(), map()) :: [Ecto.UUID.t()]
   def mailbox_admission_session_ids(%{pool: pool, api_key: api_key}, %Model{} = model, opts) do
     session = attr(opts, :codex_session)
-    claims = [attr(opts, :correlation_id), attr(opts, :original_request_claim), attr(opts, :native_http_steered_claim) | List.wrap(attr(opts, :websocket_compaction_claims))] |> Enum.filter(&is_binary/1) |> Enum.uniq()
+    claims = [attr(opts, :correlation_id), attr(opts, :original_request_claim), attr(opts, :native_http_steered_claim) | List.wrap(attr(opts, :websocket_compaction_claims)) ++ List.wrap(attr(opts, :native_http_tool_claims))] |> Enum.filter(&is_binary/1) |> Enum.uniq()
 
     scope = %{
       pool_id: pool.id,
@@ -402,7 +405,7 @@ defmodule CodexPooler.Accounting.RequestLifecycle.Reservation do
         ClientRetry.insert_link!(%Request{id: id}, request, timestamp)
 
       _payload_claim ->
-        :ok
+        if List.wrap(attr(opts, :native_http_tool_claims)) != [], do: ClientRetry.insert_link!(%Request{id: id}, request, timestamp), else: :ok
     end
   end
 
@@ -487,6 +490,8 @@ defmodule CodexPooler.Accounting.RequestLifecycle.Reservation do
   # inserts exactly as before, so an unfenceable first request is never taxed
   # with the policy's anchored/entitlement refusals.
   defp native_turn_resend_claim!(%CodexSession{} = session, context) do
+    context = native_http_tool_root!(context)
+
     case websocket_compaction_successor(session, context) do
       {claim, %{} = client_resend} ->
         {claim, client_resend, nil}
@@ -501,6 +506,55 @@ defmodule CodexPooler.Accounting.RequestLifecycle.Reservation do
             {claim, client_resend} = walk_native_turn_chain(session, context, context.correlation_id, 0)
             {claim, client_resend, nil}
         end
+    end
+  end
+
+  # Called only after the canonical session lock and current key authorization.
+  # Compaction alternatives intentionally fail open; tool aliases must not.
+  defp native_http_tool_root!(context) do
+    case attr(context.opts, :native_http_tool_claims) do
+      claims when is_list(claims) and length(claims) in 1..4 ->
+        roots = native_http_tool_roots(context, claims)
+
+        case roots do
+          [] ->
+            context
+
+          [request] ->
+            verify_imported_tool_root!(request, context)
+            %{context | correlation_id: request.correlation_id}
+
+          _ambiguous ->
+            Repo.rollback(duplicate_request_error(:invalid_predecessor))
+        end
+
+      claims when claims in [nil, []] ->
+        context
+
+      _invalid ->
+        Repo.rollback(duplicate_request_error(:invalid_predecessor))
+    end
+  end
+
+  defp native_http_tool_roots(context, claims) do
+    Repo.all(
+      from request in Request,
+        where: request.pool_id == ^context.pool.id and request.api_key_id == ^context.api_key.id and request.model_id == ^context.model.id and request.endpoint == ^context.endpoint and request.correlation_id in ^claims,
+        select: request
+    )
+  end
+
+  defp verify_imported_tool_root!(%Request{correlation_id: claim, transport: transport}, %{correlation_id: claim}) when transport in ["http_sse", "http_json"], do: :ok
+
+  defp verify_imported_tool_root!(request, context) do
+    with %ClientRetry.OriginalWitness{} = witness <- attr(context.opts, :native_client_retry_witness),
+         true <- ClientRetry.original_witness_eligible?(request),
+         true <- witness.auth_epoch == context.api_key.runtime_revocation_epoch,
+         true <- request.native_client_retry_auth_epoch == context.api_key.runtime_revocation_epoch,
+         true <- ClientRetry.witness_matches?(request.native_client_retry_digest, witness.digest, witness.alternates) do
+      :ok
+    else
+      _unproved -> Repo.rollback(duplicate_request_error(:authorization_changed))
     end
   end
 
@@ -593,26 +647,105 @@ defmodule CodexPooler.Accounting.RequestLifecycle.Reservation do
         {claim, nil}
 
       %Request{} = predecessor ->
-        :ok = retire_forwarded_chain!(predecessor)
-
-        if unfinished_http_mailbox_predecessor?(predecessor, context) or delivered_provider_output?(predecessor) do
-          resolve_native_turn_resend!(session, context, claim)
-        else
-          step_over_native_turn_predecessor(session, context, claim, predecessor, depth)
-        end
+        recover_native_turn_chain(session, context, claim, predecessor, depth)
     end
   end
 
-  # An actual mailbox preemption can resend before the HTTP executor enters
-  # settlement. Such a predecessor is still live, not proof of zero output:
-  # resolve its existing claim so the lifecycle fence refuses it until settled.
-  # Apply on every chain hop; generic zero-output retry policy stays separate.
-  defp unfinished_http_mailbox_predecessor?(%Request{transport: "http_sse", request_metadata: %{"native_http_claim_arm" => arm}} = request, %{opts: opts}) when arm in ["opening", "steered_continuation", "tool_continuation", "post_compaction_resume"] do
-    (is_nil(request.completed_at) or request.status in ["accepted", "in_progress"]) and
-      match?(%ClientRetry.OriginalWitness{mailbox: [_first | _rest]}, attr(opts, :native_client_retry_witness))
+  defp recover_native_turn_chain(session, context, claim, predecessor, depth) do
+    scope = native_turn_resend_scope(session, context) |> Map.put(:auth_epoch, context.api_key.runtime_revocation_epoch)
+
+    case AdmissionExecutionRecovery.recover_native_retry(predecessor, scope, now(context.opts)) do
+      {:ok, recovered, markers} ->
+        native_admission_successor!(session, context, claim, recovered, markers, depth)
+
+      {:error, disposition} ->
+        Repo.rollback(duplicate_request_error(disposition))
+
+      :unchanged ->
+        unchanged_native_turn_chain(session, context, claim, predecessor, depth)
+    end
   end
 
-  defp unfinished_http_mailbox_predecessor?(_predecessor, _context), do: false
+  defp unchanged_native_turn_chain(session, context, claim, predecessor, depth) do
+    :ok = retire_forwarded_chain!(predecessor)
+
+    cond do
+      unfinished_http_predecessor?(predecessor, context) ->
+        Repo.rollback(duplicate_request_error(:active_predecessor))
+
+      websocket_resend_predecessor?(predecessor) or delivered_provider_output?(predecessor) ->
+        resolve_native_turn_resend!(session, context, claim)
+
+      true ->
+        step_over_native_turn_predecessor(session, context, claim, predecessor, depth)
+    end
+  end
+
+  defp native_admission_successor!(session, context, claim, predecessor, markers, depth) do
+    case ClientRetry.deterministic_failed_predecessor_claim(claim, predecessor.id) do
+      {:ok, derived} ->
+        successor = native_turn_predecessor(derived)
+        links = Repo.all(from(link in CodexPooler.Accounting.RequestClientRetryLink, where: link.predecessor_request_id == ^predecessor.id, select: link.successor_request_id))
+
+        if Enum.any?(links, &(is_nil(successor) or &1 != successor.id)), do: Repo.rollback(duplicate_request_error(:successor_claimed))
+
+        case successor do
+          nil ->
+            {derived, %{predecessor_request_id: predecessor.id, reason: :failed_predecessor, predecessor_shape: :zero_output_http_failure, recovery_markers: markers}}
+
+          %Request{} ->
+            walk_native_turn_chain(session, context, derived, depth + 1)
+        end
+
+      _invalid ->
+        Repo.rollback(duplicate_request_error(:invalid_predecessor))
+    end
+  end
+
+  # Fence unfinished executions, including identical resends after visible
+  # output. A different, non-mailbox re-sample can arrive after the client read
+  # the terminal but before settlement; preserve that separate continuation.
+  # The shared session lock orders this check with reservation at every hop.
+  defp unfinished_http_predecessor?(%Request{transport: "http_sse", id: request_id} = request, context) do
+    (is_nil(request.completed_at) or request.status in ["accepted", "in_progress"]) and
+      (not native_turn_visible_output?(request_id) or native_http_mailbox_witness?(request, context) or native_http_identical_request?(request, context))
+  end
+
+  defp unfinished_http_predecessor?(_predecessor, _context), do: false
+
+  defp native_http_identical_request?(request, %{opts: opts}) do
+    case attr(opts, :native_client_retry_witness) do
+      %ClientRetry.OriginalWitness{digest: digest, alternates: alternates} -> ClientRetry.witness_matches?(request.native_client_retry_digest, digest, alternates)
+      _missing -> false
+    end
+  end
+
+  defp native_http_mailbox_witness?(%Request{request_metadata: %{"native_http_claim_arm" => arm}}, %{opts: opts})
+       when arm in ["opening", "steered_continuation", "tool_continuation", "post_compaction_resume"] do
+    match?(%ClientRetry.OriginalWitness{mailbox: [_first | _rest]}, attr(opts, :native_client_retry_witness))
+  end
+
+  defp native_http_mailbox_witness?(_request, _context), do: false
+
+  defp native_turn_visible_output?(request_id) do
+    Repo.exists?(
+      from turn in CodexTurn,
+        where: turn.request_id == ^request_id and not is_nil(turn.first_visible_output_at)
+    )
+  end
+
+  # A live websocket cannot prove zero output; its existing lifecycle fence
+  # must judge the fallback. A retryable terminal uses the verified linked
+  # policy whether it followed model output or only lifecycle/error frames.
+  defp websocket_resend_predecessor?(%Request{transport: "websocket", completed_at: nil}), do: true
+
+  defp websocket_resend_predecessor?(%Request{transport: "websocket", status: "failed", completed_at: %DateTime{}} = request) do
+    turn = Repo.get_by(CodexTurn, request_id: request.id)
+    attempt = if turn && turn.final_attempt_id, do: Repo.get(Attempt, turn.final_attempt_id)
+    ClientRetry.verified_provider_terminal_failure?(turn, request, attempt)
+  end
+
+  defp websocket_resend_predecessor?(_predecessor), do: false
 
   # With owner forwarding on, the owner's client-retry preflight chains a
   # websocket resend onto a request of this turn (`client-retry-v1:`), outside
@@ -700,9 +833,8 @@ defmodule CodexPooler.Accounting.RequestLifecycle.Reservation do
   # "output reached the client and was cut" from "the provider refused before
   # producing anything".
   #
-  # What this deliberately serves rather than refuses: a predecessor left live
-  # by a killed node (`completed_at` stays null until the `*/15` `runtime_cleanup`
-  # cron finalizes it), a pre-attempt drain, a pre-first-event idle timeout,
+  # Once settled, this deliberately serves a pre-attempt drain, a
+  # pre-first-event idle timeout,
   # `no_eligible_backend`, and every zero-output provider refusal such as
   # `rate_limit_exceeded`, a relayed 4xx, or a retryable first-event verdict.
   defp delivered_provider_output?(%Request{completed_at: nil}), do: false
@@ -829,12 +961,13 @@ defmodule CodexPooler.Accounting.RequestLifecycle.Reservation do
                 nil
               )
 
-            {:ok, estimate} =
-              PricingResolution.reservation_estimate(
+            {pricing, estimate} =
+              PricingResolution.priced_reservation(
+                pricing,
                 payload,
-                pricing.snapshot,
                 policy,
-                attr(opts, :reservation_estimate)
+                attr(opts, :reservation_estimate),
+                %{source_endpoint: input.endpoint}
               )
 
             case ReservationPolicy.enforce_reservation_limits(api_key, policy, estimate) do
@@ -970,7 +1103,7 @@ defmodule CodexPooler.Accounting.RequestLifecycle.Reservation do
           Repo.get!(CodexPooler.Catalog.PricingSnapshot, reservation.pricing_snapshot_id),
       pricing_status: reservation.details["pricing_status"],
       pricing_service_tier: reservation.details["service_tier"],
-      estimate: estimate,
+      estimate: restore_image_estimate(estimate, estimate_metadata),
       link: link,
       correlation_id: request.correlation_id,
       dispatch_authority: ClientRetry.dispatch_authority(predecessor.request, request, link)
@@ -1155,12 +1288,13 @@ defmodule CodexPooler.Accounting.RequestLifecycle.Reservation do
             effective_model
           )
 
-        {:ok, estimate} =
-          PricingResolution.reservation_estimate(
+        {pricing, estimate} =
+          PricingResolution.priced_reservation(
+            pricing,
             payload,
-            pricing.snapshot,
             policy,
-            attr(opts, :reservation_estimate)
+            attr(opts, :reservation_estimate),
+            %{source_endpoint: endpoint}
           )
 
         case ReservationPolicy.enforce_reservation_limits(api_key, policy, estimate) do
@@ -1486,19 +1620,29 @@ defmodule CodexPooler.Accounting.RequestLifecycle.Reservation do
 
     opts_metadata
     |> Metadata.sanitize_metadata()
+    |> Map.drop([:image_estimate, "image_estimate"])
     |> Map.merge(%{
       "pricing" => PricingResolution.metadata(pricing),
-      "reservation" => %{
-        "input_tokens" => estimate.input_tokens,
-        "cached_input_tokens" => estimate.cached_input_tokens,
-        "output_tokens" => estimate.output_tokens,
-        "reasoning_tokens" => estimate.reasoning_tokens,
-        "total_tokens" => estimate.total_tokens,
-        "estimated_cost_micros" => decimal_string_or_nil(estimate.estimated_cost_micros),
-        "strategy" => estimate.strategy
-      },
+      "reservation" =>
+        %{
+          "input_tokens" => estimate.input_tokens,
+          "cached_input_tokens" => estimate.cached_input_tokens,
+          "output_tokens" => estimate.output_tokens,
+          "reasoning_tokens" => estimate.reasoning_tokens,
+          "total_tokens" => estimate.total_tokens,
+          "estimated_cost_micros" => decimal_string_or_nil(estimate.estimated_cost_micros),
+          "strategy" => estimate.strategy
+        }
+        |> InputEstimate.put_metadata(Map.get(estimate, :image_estimate)),
       "api_key" => %{"id" => auth.api_key.id, "prefix" => auth.api_key.key_prefix}
     })
+  end
+
+  defp restore_image_estimate(estimate, metadata) do
+    case InputEstimate.provenance(metadata["image_estimate"]) do
+      nil -> estimate
+      provenance -> Map.put(estimate, :image_estimate, provenance)
+    end
   end
 
   defp denied_request_metadata(auth, opts) do

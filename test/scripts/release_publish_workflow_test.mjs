@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import {
 	mkdirSync,
 	mkdtempSync,
@@ -28,11 +28,67 @@ const script = (name) =>
 		.map((line) => line.replace(/^ {10}/, ""))
 		.join("\n");
 
+test("publication wakes on Development completion and rechecks live Actions evidence inside promotion", () => {
+	assert.match(
+		workflow,
+		/workflow_run:\n\s+workflows: \[Development\]\n\s+branches: \[main\]\n\s+types: \[completed\]/,
+	);
+	assert.match(workflow, /actions: read/);
+	assert.doesNotMatch(
+		workflow,
+		/continuous-integration\/drone|commits\/.*\/status|statuses: read/,
+	);
+	assert.equal(
+		(
+			workflow.match(
+				/ci_state=\$\(node \.release-policy\/scripts\/verification\/release-ci-evidence\.mjs/g,
+			) ?? []
+		).length,
+		2,
+	);
+	const promotion = workflow.slice(workflow.indexOf("  publish:\n"));
+	assert.ok(
+		promotion.indexOf("release-ci-evidence.mjs \\") <
+			promotion.indexOf("- name: Publish the multi-architecture image"),
+	);
+	assert.match(
+		step("Verify selected release before promotion"),
+		/needs\.select\.outputs\.revision/,
+	);
+	assert.match(
+		step("Verify selected release before promotion"),
+		/needs\.select\.outputs\.release_tag/,
+	);
+});
+
+test("the actual promotion fence refuses a moved tag or selected revision", () => {
+	const env = {
+		...process.env,
+		EXPECTED_REVISION: "a".repeat(40),
+		EXPECTED_RELEASE_TAG: "v1.2.3",
+		REVISION: "a".repeat(40),
+		RELEASE_TAG: "v1.2.3",
+	};
+	for (const override of [
+		{},
+		{ REVISION: "b".repeat(40) },
+		{ RELEASE_TAG: "v1.2.4" },
+	]) {
+		const result = spawnSync(
+			"bash",
+			["-c", script("Verify selected release before promotion")],
+			{ env: { ...env, ...override }, encoding: "utf8" },
+		);
+		assert.equal(result.status === 0, Object.keys(override).length === 0);
+	}
+});
+
 test("publication queues every pending release and recovery steps also run for reused images", () => {
 	assert.match(
 		workflow,
 		/group: release-image-publication\n\s+queue: max\n\s+cancel-in-progress: false/,
 	);
+	assert.ok(workflow.indexOf("concurrency:") < workflow.indexOf("jobs:"));
 	for (const name of ["Prepare release assets", "Upload release assets"]) {
 		assert.match(
 			step(name),
@@ -44,10 +100,54 @@ test("publication queues every pending release and recovery steps also run for r
 		step("Require verified revision and select monotonic release aliases"),
 		/sleep |deadline=/,
 	);
-	assert.match(step("Build and push Docker image"), /image_action == 'build'/);
+	assert.match(
+		workflow,
+		/ {2}image:\n {4}needs: select\n {4}if: needs\.select\.outputs\.ready == 'true' && needs\.select\.outputs\.image_action == 'build'\n/,
+	);
 	assert.match(
 		step("Recover aliases from the existing immutable image"),
 		/image_action == 'reuse'/,
+	);
+});
+
+test("each platform is built natively and only the publish job tags the merged index", () => {
+	assert.match(workflow, /runner: ubuntu-26\.04-arm/);
+	assert.doesNotMatch(workflow, /setup-qemu-action/);
+	const build = step("Build and push the platform image by digest");
+	assert.match(build, /platforms: \$\{\{ matrix\.platform \}\}/);
+	assert.match(build, /push-by-digest=true,name-canonical=true,push=true/);
+	assert.match(
+		build,
+		/cache-to: type=gha,mode=max,scope=\$\{\{ matrix\.slug \}\},ignore-error=true/,
+		"a cache export failure must not fail a publication",
+	);
+	assert.doesNotMatch(build, /\n\s+tags:/, "a platform image is never tagged");
+	assert.match(workflow, / {2}publish:\n {4}needs: \[select, image\]\n/);
+	assert.equal((workflow.match(/concurrency:/g) ?? []).length, 1);
+	assert.doesNotMatch(
+		workflow.slice(0, workflow.indexOf("  publish:\n")),
+		/imagetools create/,
+		"only the publish job may tag",
+	);
+	const merge = step("Publish the multi-architecture image");
+	assert.match(merge, /image_action == 'build'/);
+	assert.match(merge, /Expected one digest per platform/);
+	assert.match(merge, /imagetools create/);
+});
+
+test("waking the chart repository follows the image and never blocks publication", () => {
+	const wake = step("Wake the Helm chart update");
+	assert.match(wake, /if: steps\.publication\.outputs\.ready == 'true'\n/);
+	assert.match(wake, /continue-on-error: true/);
+	assert.match(wake, /HELM_WAKE_TOKEN/);
+	assert.match(
+		wake,
+		/gh workflow run wake-renovate\.yml --repo icoretech\/helm/,
+	);
+	assert.ok(
+		workflow.indexOf("- name: Wake the Helm chart update") >
+			workflow.indexOf("- name: Upload release assets"),
+		"the wake must come after the image and its release assets",
 	);
 });
 
@@ -60,6 +160,8 @@ test("the actual release packaging step produces a readable archive, checksum an
 		"docker-compose.yml",
 		".env.example",
 		"scripts/self-host/generate-env.sh",
+		"scripts/self-host/totp-upgrade-preflight.sh",
+		"scripts/self-host/totp-upgrade-preflight.exs",
 	])
 		writeFileSync(join(root, file), `sample ${file}\n`);
 	const digest = `sha256:${"a".repeat(64)}`;
@@ -79,6 +181,17 @@ test("the actual release packaging step produces a readable archive, checksum an
 		encoding: "utf8",
 	});
 	assert.match(files, /scripts\/self-host\/generate-env.sh/);
+	for (const extension of ["sh", "exs"]) {
+		const file = `scripts/self-host/totp-upgrade-preflight.${extension}`;
+		assert.ok(files.split("\n").includes(`${base}/${file}`));
+		assert.equal(
+			execFileSync("tar", ["-xOzf", `dist/${base}.tar.gz`, `${base}/${file}`], {
+				cwd: root,
+				encoding: "utf8",
+			}),
+			readFileSync(join(root, file), "utf8"),
+		);
+	}
 	assert.match(files, /\.env.example/);
 	execFileSync("sha256sum", ["-c", `${base}.tar.gz.sha256`], {
 		cwd: join(root, "dist"),

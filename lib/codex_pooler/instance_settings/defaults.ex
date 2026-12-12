@@ -49,6 +49,7 @@ defmodule CodexPooler.InstanceSettings.Defaults do
       "max_compressed_body_bytes" => settings.max_compressed_body_bytes,
       "max_decompressed_body_bytes" => settings.max_decompressed_body_bytes,
       "max_decompression_ratio" => settings.max_decompression_ratio,
+      "body_read_timeout_ms" => settings.body_read_timeout_ms,
       "decompression_timeout_ms" => settings.decompression_timeout_ms
     }
   end
@@ -59,8 +60,7 @@ defmodule CodexPooler.InstanceSettings.Defaults do
 
     %{
       "max_size_bytes" => settings.file_max_size_bytes,
-      "upload_ttl_seconds" => settings.upload_ttl_seconds,
-      "abandoned_upload_cleanup_interval_seconds" => settings.abandoned_upload_cleanup_interval_seconds
+      "upload_ttl_seconds" => settings.upload_ttl_seconds
     }
   end
 
