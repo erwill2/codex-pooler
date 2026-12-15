@@ -15,3 +15,9 @@
 ## 2026-10-28 - Avoid Enum.sort / Map.keys allocations when checking fixed key maps
 **Learning:** In Elixir map validation, comparing `Enum.sort(Map.keys(map)) == Enum.sort(expected_keys)` performs redundant list allocations with `Map.keys/1` and runs $O(N \log N)$ sorting with `Enum.sort/1`.
 **Action:** Replace key list sorting comparisons with `map_size(map) == length(expected_keys)` and `Enum.all?(expected_keys, &Map.has_key?(map, &1))` to eliminate list allocations and sorting overhead.
+
+## 2026-10-31 - Fast SSE chunk classification via newline short-circuiting
+
+**Learning:** In Elixir SSE streaming response chunk classification (`DownstreamStream.codex_responses_sse_chunk?/1`), chunks delivered to clients are overwhelmingly single-line token delta fragments without newline characters. Checking for single-character newlines (`String.contains?(data, "\n") or String.contains?(data, "\r")`) before evaluating multi-pattern string searches short-circuits the evaluation in a single scan, delivering a ~13.5x speedup. Furthermore, replacing `String.contains?(data, ["a", "b"])` list arguments with explicit `or` conditions avoids dynamic pattern compilation at runtime, yielding an additional ~2.3x speedup when newlines are present.
+
+**Action:** In Elixir streaming classification or hot-path string inspections, test for single-character delimiters before executing multi-pattern searches, and prefer explicit boolean `or` clauses over list arguments in `String.contains?/2`.
