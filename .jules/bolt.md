@@ -11,3 +11,7 @@
 **Learning:** In Elixir, evaluating dynamic regexes (`plan =~ ~r/enterprise|team/i`) on string properties during routing and model source ranking incurs regex execution and matching overhead (~3.5x slower). Lowercasing the string once with `String.downcase/1` and matching substrings via `String.contains?/2` with explicit `or` conditions executes significantly faster on hot candidate routing paths.
 
 **Action:** Prefer `String.downcase/1` and `String.contains?/2` with explicit boolean conditions over regexes when matching fixed case-insensitive substring patterns in Elixir performance-critical code.
+
+## 2026-10-28 - Avoid Enum.sort / Map.keys allocations when checking fixed key maps
+**Learning:** In Elixir map validation, comparing `Enum.sort(Map.keys(map)) == Enum.sort(expected_keys)` performs redundant list allocations with `Map.keys/1` and runs $O(N \log N)$ sorting with `Enum.sort/1`.
+**Action:** Replace key list sorting comparisons with `map_size(map) == length(expected_keys)` and `Enum.all?(expected_keys, &Map.has_key?(map, &1))` to eliminate list allocations and sorting overhead.
