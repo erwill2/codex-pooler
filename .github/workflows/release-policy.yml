@@ -4,6 +4,8 @@ on:
   push:
     paths:
       - '.github/workflows/build.yml'
+      - '.github/workflows/release-please.yml'
+      - '.github/workflows/pages.yml'
       - '.github/workflows/release-policy.yml'
       - 'scripts/verification/release-publish-guard.mjs'
       - 'scripts/verification/release-publish-trigger.mjs'
@@ -15,6 +17,8 @@ on:
   pull_request:
     paths:
       - '.github/workflows/build.yml'
+      - '.github/workflows/release-please.yml'
+      - '.github/workflows/pages.yml'
       - '.github/workflows/release-policy.yml'
       - 'scripts/verification/release-publish-guard.mjs'
       - 'scripts/verification/release-publish-trigger.mjs'
@@ -29,6 +33,7 @@ permissions:
 
 jobs:
   release-policy:
+    if: github.repository == 'erwill2/codex-pooler'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7

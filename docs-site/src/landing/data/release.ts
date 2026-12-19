@@ -6,7 +6,7 @@ import manifest from "../../../../.release-please-manifest.json";
 // release, and Renovate moves the Helm guide to a new chart once it has been
 // out a day.
 export const RELEASE_VERSION: string = manifest["."];
-export const RELEASE_URL = `https://github.com/icoretech/codex-pooler/releases/tag/codex-pooler-v${RELEASE_VERSION}`;
+export const RELEASE_URL = `https://github.com/erwill2/codex-pooler/releases/tag/codex-pooler-v${RELEASE_VERSION}`;
 
 export async function getChartVersion(): Promise<string> {
   const guide = await getEntry("docs", "docs/deployment/helm");
@@ -26,7 +26,7 @@ export function getStars(): Promise<number | null> {
     const token = (globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env?.GITHUB_TOKEN;
     if (token) headers.Authorization = `Bearer ${token}`;
     try {
-      const response = await fetch("https://api.github.com/repos/icoretech/codex-pooler", { headers, signal: AbortSignal.timeout(5000) });
+      const response = await fetch("https://api.github.com/repos/erwill2/codex-pooler", { headers, signal: AbortSignal.timeout(5000) });
       const repo = response.ok ? await response.json() : null;
       return typeof repo?.stargazers_count === "number" ? repo.stargazers_count : null;
     } catch {

@@ -21,6 +21,7 @@ concurrency:
 
 jobs:
   build:
+    if: github.repository == 'erwill2/codex-pooler'
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -65,7 +66,7 @@ jobs:
           path: docs-site/dist
 
   deploy:
-    if: ${{ github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main') }}
+    if: github.repository == 'erwill2/codex-pooler' && github.event.repository.has_pages == true && (github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main'))
     needs: build
     runs-on: ubuntu-24.04
     permissions:

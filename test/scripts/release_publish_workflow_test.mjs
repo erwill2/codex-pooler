@@ -90,3 +90,9 @@ test("the actual release packaging step produces a readable archive, checksum an
 	assert.ok(receipt.includes(`image_digest=${digest}`));
 	assert.ok(receipt.includes("example/image:latest"));
 });
+
+test("publishing stays within the fork", () => {
+	assert.match(workflow, /github\.repository == 'erwill2\/codex-pooler'/);
+	assert.match(workflow, /images: ghcr\.io\/erwill2\/codex-pooler/);
+	assert.doesNotMatch(workflow, /icoretech|HELM_WAKE_TOKEN|wake-renovate/i);
+});
