@@ -138,7 +138,7 @@ const digestPattern = /^sha256:[a-f0-9]{64}$/;
 export async function registryEvidence(tag, options = {}) {
 	const selected = parseTag(tag);
 	const base = options.baseURL ?? "https://ghcr.io";
-	const repository = options.repository ?? "icoretech/codex-pooler";
+	const repository = options.repository ?? "erwill2/codex-pooler";
 	const timeoutMs = options.timeoutMs ?? 15_000;
 	const headers = { accept: [...manifestTypes, ...indexTypes].join(", ") };
 	const readJson = async (response) => {
@@ -386,7 +386,7 @@ async function main(args) {
 			.map((value) => `type=raw,value=${value}`)
 			.join("\n");
 		const imageTags = result.imageTags
-			.map((value) => `ghcr.io/icoretech/codex-pooler:${value}`)
+			.map((value) => `ghcr.io/erwill2/codex-pooler:${value}`)
 			.join("\n");
 		await appendFile(
 			output,

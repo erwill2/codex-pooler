@@ -570,7 +570,7 @@ for (const mode of [
 		assert.equal(tokens.length, 1);
 		assert.equal(
 			new URL(tokens[0].path, fixture.baseURL).searchParams.get("scope"),
-			"repository:icoretech/codex-pooler:pull",
+			"repository:erwill2/codex-pooler:pull",
 		);
 		assert.equal(
 			tokens[0].authorization,

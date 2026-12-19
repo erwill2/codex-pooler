@@ -21,7 +21,7 @@ permissions:
 
 jobs:
   build:
-    if: github.event_name != 'status' || (github.event.context == 'continuous-integration/drone/push' && github.event.state == 'success')
+    if: github.repository == 'erwill2/codex-pooler' && (github.event_name != 'status' || (github.event.context == 'continuous-integration/drone/push' && github.event.state == 'success'))
     runs-on: ubuntu-24.04
     concurrency:
       group: release-image-publication
@@ -126,14 +126,14 @@ jobs:
         id: meta
         uses: docker/metadata-action@v6
         with:
-          images: ghcr.io/icoretech/codex-pooler
+          images: ghcr.io/erwill2/codex-pooler
           flavor: latest=false
           labels: |
             org.opencontainers.image.title=Codex Pooler
             org.opencontainers.image.description=Managed pools of Codex accounts with OpenAI-compatible client routes
-            org.opencontainers.image.source=https://github.com/icoretech/codex-pooler
-            org.opencontainers.image.documentation=https://github.com/icoretech/codex-pooler/blob/main/README.md
-            org.opencontainers.image.vendor=iCoreTech, Inc.
+            org.opencontainers.image.source=https://github.com/erwill2/codex-pooler
+            org.opencontainers.image.documentation=https://github.com/erwill2/codex-pooler/blob/main/README.md
+            org.opencontainers.image.vendor=erwill2
             org.opencontainers.image.revision=${{ steps.revision.outputs.sha }}
             org.opencontainers.image.version=${{ steps.publication.outputs.version }}
           tags: ${{ steps.publication.outputs.docker_tags }}
@@ -170,10 +170,10 @@ jobs:
           set -euo pipefail
           tag_args=()
           while IFS= read -r tag; do
-            [[ -z "$tag" ]] || tag_args+=(--tag "ghcr.io/icoretech/codex-pooler:${tag}")
+            [[ -z "$tag" ]] || tag_args+=(--tag "ghcr.io/erwill2/codex-pooler:${tag}")
           done <<< "$ALIAS_TAGS"
           if (( ${#tag_args[@]} )); then
-            docker buildx imagetools create "${tag_args[@]}" "ghcr.io/icoretech/codex-pooler@${IMAGE_DIGEST}"
+            docker buildx imagetools create "${tag_args[@]}" "ghcr.io/erwill2/codex-pooler@${IMAGE_DIGEST}"
           fi
 
       - name: Prepare release assets
