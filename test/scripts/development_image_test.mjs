@@ -62,7 +62,7 @@ function fixture(t, overrides = {}) {
 	git([
 		"config",
 		`url.${remote}.insteadOf`,
-		"https://github.com/icoretech/codex-pooler",
+		"https://github.com/erwill2/codex-pooler",
 	]);
 	writeFileSync(join(repo, "payload"), "uncommitted payload\n");
 	writeFileSync(join(repo, ".env"), "PRIVATE_FIXTURE=value\n");
@@ -80,7 +80,7 @@ const path = require('node:path');
 const args = process.argv.slice(2);
 const env = process.env;
 const root = env.FIXTURE_ROOT;
-fs.appendFileSync(path.join(root, 'calls.jsonl'), JSON.stringify({args, config: env.DOCKER_CONFIG || '', credentialsPresent: Boolean(env.ICORETECH_REGISTRY_USER || env.ICORETECH_REGISTRY_PASSWORD || env.GITHUB_TOKEN || env.GH_TOKEN)}) + '\\n');
+fs.appendFileSync(path.join(root, 'calls.jsonl'), JSON.stringify({args, config: env.DOCKER_CONFIG || '', credentialsPresent: Boolean(env.GHCR_USER || env.GHCR_PASSWORD || env.GITHUB_TOKEN || env.GH_TOKEN)}) + '\\n');
 const present = path.join(root, 'image-present');
 const sha = env.GITHUB_SHA;
 const source = 'https://github.com/' + env.GITHUB_REPOSITORY;
@@ -143,7 +143,7 @@ else if (args[0] === 'buildx' && args[1] === 'build') {
 		...process.env,
 		PATH: `${bin}:${process.env.PATH}`,
 		GITHUB_ACTIONS: "true",
-		GITHUB_REPOSITORY: "icoretech/codex-pooler",
+		GITHUB_REPOSITORY: "erwill2/codex-pooler",
 		GITHUB_EVENT_NAME: "push",
 		GITHUB_REF: "refs/heads/feature/Cache_Check",
 		GITHUB_RUN_ID: "123",
@@ -167,8 +167,8 @@ else if (args[0] === 'buildx' && args[1] === 'build') {
 		"DOCKER_CONFIG",
 		"BUILDX_CONFIG",
 		"BUILDX_BUILDER",
-		"ICORETECH_REGISTRY_USER",
-		"ICORETECH_REGISTRY_PASSWORD",
+		"GHCR_USER",
+		"GHCR_PASSWORD",
 		"GITHUB_TOKEN",
 		"GH_TOKEN",
 		"CI_REHEARSAL",
@@ -257,8 +257,8 @@ test("Renovate branch pushes build automatically without registry credentials or
 		GITHUB_REF: "refs/heads/renovate/sample-package-1.x",
 		GITHUB_ACTOR: "renovate[bot]",
 	});
-	assert.equal("ICORETECH_REGISTRY_USER" in f.env, false);
-	assert.equal("ICORETECH_REGISTRY_PASSWORD" in f.env, false);
+	assert.equal("GHCR_USER" in f.env, false);
+	assert.equal("GHCR_PASSWORD" in f.env, false);
 	const result = f.run();
 	assert.equal(result.status, 0, result.stderr);
 	const receipt = JSON.parse(readFileSync(join(f.evidence, "image.json")));
@@ -303,8 +303,8 @@ test("translation branch dispatch builds its revision without publishing", (t) =
 test("only main publishes and verifies the registry digest and source labels", (t) => {
 	const f = fixture(t, {
 		GITHUB_REF: "refs/heads/main",
-		ICORETECH_REGISTRY_USER: "sample-user",
-		ICORETECH_REGISTRY_PASSWORD: "sample-password",
+		GHCR_USER: "sample-user",
+		GHCR_PASSWORD: "sample-password",
 	});
 	const sibling = `${f.state}-other`;
 	mkdirSync(sibling);
@@ -315,7 +315,7 @@ test("only main publishes and verifies the registry digest and source labels", (
 	const receipt = JSON.parse(readFileSync(join(f.evidence, "image.json")));
 	assert.equal(receipt.published, true);
 	assert.equal(receipt.digest, digest);
-	assert.equal(receipt.image, "registry.icorete.ch/icoretech/codex-pooler");
+	assert.equal(receipt.image, "ghcr.io/erwill2/codex-pooler");
 	assert.match(receipt.tag, new RegExp(`^main-${f.sha.slice(0, 8)}-[0-9]+$`));
 	assert.equal(f.calls().filter(({ args }) => args[0] === "push").length, 1);
 	assert.equal(f.calls().filter(({ args }) => args[0] === "login").length, 1);
@@ -327,8 +327,8 @@ for (const timing of ["before", "during"]) {
 	test(`main superseded ${timing} the build verifies its image without publishing`, (t) => {
 		const f = fixture(t, {
 			GITHUB_REF: "refs/heads/main",
-			ICORETECH_REGISTRY_USER: "sample-user",
-			ICORETECH_REGISTRY_PASSWORD: "sample-password",
+			GHCR_USER: "sample-user",
+			GHCR_PASSWORD: "sample-password",
 		});
 		const next = f.git([
 			"commit-tree",
@@ -362,8 +362,8 @@ for (const timing of ["before", "during"]) {
 	test(`an unavailable main remote ${timing} the build fails without publishing`, (t) => {
 		const f = fixture(t, {
 			GITHUB_REF: "refs/heads/main",
-			ICORETECH_REGISTRY_USER: "sample-user",
-			ICORETECH_REGISTRY_PASSWORD: "sample-password",
+			GHCR_USER: "sample-user",
+			GHCR_PASSWORD: "sample-password",
 		});
 		if (timing === "before") rmSync(f.remote, { recursive: true });
 		else f.env.FIXTURE_REMOVE_REMOTE_AFTER_BUILD = "1";
@@ -473,8 +473,8 @@ for (const [name, override, code] of [
 test("hosted builder cleanup failure removes credentials and retains only owned metadata for retry", (t) => {
 	const f = fixture(t, {
 		GITHUB_REF: "refs/heads/main",
-		ICORETECH_REGISTRY_USER: "sample-user",
-		ICORETECH_REGISTRY_PASSWORD: "sample-password",
+		GHCR_USER: "sample-user",
+		GHCR_PASSWORD: "sample-password",
 		FIXTURE_BUILDER_REMOVE_FAILURE: "1",
 	});
 	const cache = hostedCache(f);
@@ -678,8 +678,8 @@ for (const [name, overrides, code] of [
 	test(`${name} failure propagates and removes owned credentials and context`, (t) => {
 		const f = fixture(t, {
 			GITHUB_REF: "refs/heads/main",
-			ICORETECH_REGISTRY_USER: "sample-user",
-			ICORETECH_REGISTRY_PASSWORD: "sample-password",
+			GHCR_USER: "sample-user",
+			GHCR_PASSWORD: "sample-password",
 			...overrides,
 		});
 		const result = f.run();
@@ -692,8 +692,8 @@ for (const [name, overrides, code] of [
 test("a cleanup failure removes credentials and permits an exact-state retry", (t) => {
 	const f = fixture(t, {
 		GITHUB_REF: "refs/heads/main",
-		ICORETECH_REGISTRY_USER: "sample-user",
-		ICORETECH_REGISTRY_PASSWORD: "sample-password",
+		GHCR_USER: "sample-user",
+		GHCR_PASSWORD: "sample-password",
 		FIXTURE_REMOVE_FAILURE: "1",
 	});
 	const result = f.run();
@@ -709,8 +709,8 @@ test("a cleanup failure removes credentials and permits an exact-state retry", (
 test("daemon loss still removes credentials before reporting incomplete image cleanup", (t) => {
 	const f = fixture(t, {
 		GITHUB_REF: "refs/heads/main",
-		ICORETECH_REGISTRY_USER: "sample-user",
-		ICORETECH_REGISTRY_PASSWORD: "sample-password",
+		GHCR_USER: "sample-user",
+		GHCR_PASSWORD: "sample-password",
 		FIXTURE_DAEMON_DOWN: "1",
 	});
 	const result = f.run();
@@ -827,8 +827,8 @@ test("rehearsal cannot publish even with inherited main-run credentials", (t) =>
 	const f = rehearsalFixture(t, {
 		ambientGitHub: true,
 		GITHUB_REF: "refs/heads/main",
-		ICORETECH_REGISTRY_USER: "sample-user",
-		ICORETECH_REGISTRY_PASSWORD: "sample-password",
+		GHCR_USER: "sample-user",
+		GHCR_PASSWORD: "sample-password",
 		GITHUB_TOKEN: "sample-token",
 		GH_TOKEN: "sample-token",
 	});

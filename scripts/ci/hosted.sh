@@ -8,7 +8,7 @@ case "${1:-}" in
   *) fail 'usage: hosted.sh tools|run|cleanup' ;;
 esac
 [[ $# == 1 ]] || fail 'unexpected arguments'
-[[ ${GITHUB_ACTIONS:-} == true && ${GITHUB_REPOSITORY:-} == icoretech/codex-pooler ]] || fail 'canonical GitHub repository required'
+[[ ${GITHUB_ACTIONS:-} == true && ${GITHUB_REPOSITORY:-} == erwill2/codex-pooler ]] || fail 'canonical GitHub repository required'
 case "${GITHUB_EVENT_NAME:-}:${GITHUB_REF:-}" in
   push:refs/heads/*|workflow_dispatch:refs/heads/feat/tolgee-translations-*) ;;
   *) fail 'only branch pushes or translation branch dispatches are allowed' ;;

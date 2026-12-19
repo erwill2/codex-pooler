@@ -17,6 +17,7 @@ concurrency:
 
 jobs:
   build:
+    if: github.repository == 'erwill2/codex-pooler'
     runs-on: ubuntu-26.04
     permissions:
       contents: read
@@ -63,6 +64,7 @@ jobs:
           path: docs-site/dist
 
   deploy:
+    if: github.repository == 'erwill2/codex-pooler' && github.event.repository.has_pages == true
     needs: build
     runs-on: ubuntu-26.04
     permissions:

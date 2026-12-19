@@ -29,7 +29,7 @@ concurrency:
 
 jobs:
   select:
-    if: github.repository == 'icoretech/codex-pooler' && (github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success')
+    if: github.repository == 'erwill2/codex-pooler' && (github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success')
     runs-on: ubuntu-26.04
     outputs:
       ready: ${{ steps.publication.outputs.ready }}
@@ -162,14 +162,14 @@ jobs:
         id: meta
         uses: docker/metadata-action@v6
         with:
-          images: ghcr.io/icoretech/codex-pooler
+          images: ghcr.io/erwill2/codex-pooler
           flavor: latest=false
           labels: |
             org.opencontainers.image.title=Codex Pooler
             org.opencontainers.image.description=Managed pools of Codex accounts with OpenAI-compatible client routes
-            org.opencontainers.image.source=https://github.com/icoretech/codex-pooler
-            org.opencontainers.image.documentation=https://github.com/icoretech/codex-pooler/blob/main/README.md
-            org.opencontainers.image.vendor=iCoreTech, Inc.
+            org.opencontainers.image.source=https://github.com/erwill2/codex-pooler
+            org.opencontainers.image.documentation=https://github.com/erwill2/codex-pooler/blob/main/README.md
+            org.opencontainers.image.vendor=erwill2
             org.opencontainers.image.revision=${{ needs.select.outputs.revision }}
             org.opencontainers.image.version=${{ needs.select.outputs.version }}
           tags: type=raw,value=${{ needs.select.outputs.version }}
@@ -192,7 +192,7 @@ jobs:
           cache-from: type=gha,scope=${{ matrix.slug }}
           cache-to: type=gha,mode=max,scope=${{ matrix.slug }},ignore-error=true
           provenance: false
-          outputs: type=image,name=ghcr.io/icoretech/codex-pooler,push-by-digest=true,name-canonical=true,push=true
+          outputs: type=image,name=ghcr.io/erwill2/codex-pooler,push-by-digest=true,name-canonical=true,push=true
 
       - name: Export the platform digest
         env:
@@ -348,7 +348,7 @@ jobs:
           [[ "${#digests[@]}" -eq 2 ]] || { echo "Expected one digest per platform"; exit 1; }
           sources=()
           for digest in "${digests[@]}"; do
-            sources+=("ghcr.io/icoretech/codex-pooler@sha256:${digest}")
+            sources+=("ghcr.io/erwill2/codex-pooler@sha256:${digest}")
           done
           tag_args=()
           first_tag=""
@@ -371,10 +371,10 @@ jobs:
           set -euo pipefail
           tag_args=()
           while IFS= read -r tag; do
-            [[ -z "$tag" ]] || tag_args+=(--tag "ghcr.io/icoretech/codex-pooler:${tag}")
+            [[ -z "$tag" ]] || tag_args+=(--tag "ghcr.io/erwill2/codex-pooler:${tag}")
           done <<< "$ALIAS_TAGS"
           if (( ${#tag_args[@]} )); then
-            docker buildx imagetools create "${tag_args[@]}" "ghcr.io/icoretech/codex-pooler@${IMAGE_DIGEST}"
+            docker buildx imagetools create "${tag_args[@]}" "ghcr.io/erwill2/codex-pooler@${IMAGE_DIGEST}"
           fi
 
       - name: Prepare release assets
@@ -424,16 +424,3 @@ jobs:
             dist/codex-pooler-image-digests-*.txt \
             --repo "${GITHUB_REPOSITORY}" \
             --clobber
-
-      - name: Wake the Helm chart update
-        if: steps.publication.outputs.ready == 'true'
-        continue-on-error: true
-        env:
-          GH_TOKEN: ${{ secrets.HELM_WAKE_TOKEN }}
-        run: |
-          set -euo pipefail
-          if [[ -z "${GH_TOKEN}" ]]; then
-            echo "HELM_WAKE_TOKEN is not configured; the chart repository will notice the image on its own schedule." >> "$GITHUB_STEP_SUMMARY"
-            exit 0
-          fi
-          gh workflow run wake-renovate.yml --repo icoretech/helm

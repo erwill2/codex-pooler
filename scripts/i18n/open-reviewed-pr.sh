@@ -7,7 +7,7 @@ if [[ ${1:-} == --help && $# == 1 ]]; then
   exit 0
 fi
 [[ $# == 0 ]] || fail 'unexpected arguments'
-[[ ${GITHUB_ACTIONS:-} == true && ${GITHUB_REPOSITORY:-} == icoretech/codex-pooler && ${GITHUB_REF:-} == refs/heads/main ]] || fail 'canonical main workflow required'
+[[ ${GITHUB_ACTIONS:-} == true && ${GITHUB_REPOSITORY:-} == erwill2/codex-pooler && ${GITHUB_REF:-} == refs/heads/main ]] || fail 'canonical main workflow required'
 [[ ${GITHUB_RUN_ID:-} =~ ^[1-9][0-9]*$ && ${GITHUB_RUN_ATTEMPT:-} =~ ^[1-9][0-9]*$ ]] || fail 'invalid run identity'
 [[ $(git symbolic-ref --short HEAD) == main ]] || fail 'main checkout required'
 git diff --cached --quiet || fail 'index must be empty'

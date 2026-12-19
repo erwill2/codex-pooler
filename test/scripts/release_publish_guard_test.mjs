@@ -12,7 +12,7 @@ import {
 import { successEvidence } from "./support/release_ci_fixture.mjs";
 
 const sha = "a".repeat(40);
-const success = successEvidence("icoretech/codex-pooler", sha);
+const success = successEvidence("erwill2/codex-pooler", sha);
 // The CLI must see the repository named by the fixture, even on a fork.
 const cliOptions = {
 	encoding: "utf8",
@@ -566,7 +566,7 @@ for (const mode of [
 		assert.equal(tokens.length, 1);
 		assert.equal(
 			new URL(tokens[0].path, fixture.baseURL).searchParams.get("scope"),
-			"repository:icoretech/codex-pooler:pull",
+			"repository:erwill2/codex-pooler:pull",
 		);
 		assert.equal(
 			tokens[0].authorization,

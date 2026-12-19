@@ -113,7 +113,7 @@ else if(!['start','exec'].includes(a[0])) { console.error('unsupported Docker ca
 		PATH: `${bin}:${process.env.PATH}`,
 		CI_DOCKER_COMMAND: docker,
 		GITHUB_ACTIONS: "true",
-		GITHUB_REPOSITORY: "icoretech/codex-pooler",
+		GITHUB_REPOSITORY: "erwill2/codex-pooler",
 		GITHUB_EVENT_NAME: "push",
 		GITHUB_REF: "refs/heads/main",
 		GITHUB_SHA: sha,

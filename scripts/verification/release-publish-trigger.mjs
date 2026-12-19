@@ -14,7 +14,7 @@ export function publicationCandidate(
 	event,
 	refs,
 	releases,
-	repository = "icoretech/codex-pooler",
+	repository = "erwill2/codex-pooler",
 ) {
 	let candidates;
 	if (eventName === "workflow_run") {
@@ -108,7 +108,7 @@ async function main(args) {
 		event,
 		refs,
 		releases.flat(),
-		process.env.GITHUB_REPOSITORY || "icoretech/codex-pooler",
+		process.env.GITHUB_REPOSITORY || "erwill2/codex-pooler",
 	);
 	const lines = [`publish=${result.publish}`, `reason=${result.reason}`];
 	if (result.publish)

@@ -60,7 +60,7 @@ test("the canonical workflow distributes complete quality across hosted jobs bef
 		["gate", "Development gate"],
 	]) {
 		assert.match(job(id), new RegExp(`name: ${name}\\n`));
-		assert.match(job(id), /github\.repository == 'icoretech\/codex-pooler'/);
+		assert.match(job(id), /github\.repository == 'erwill2\/codex-pooler'/);
 		assert.match(job(id), /runs-on: ubuntu-26\.04/);
 	}
 	assert.doesNotMatch(workflow, /self-hosted|ci-amd64/);
@@ -183,8 +183,8 @@ test("only the main publishing step receives registry secrets and artifacts surv
 		image.indexOf("- name: Remove owned image"),
 	);
 	assert.match(publish, /if: github\.ref == 'refs\/heads\/main'/);
-	assert.match(publish, /secrets\.ICORETECH_REGISTRY_USER/);
-	assert.match(publish, /secrets\.ICORETECH_REGISTRY_PASSWORD/);
+	assert.match(publish, /secrets\.GHCR_USER/);
+	assert.match(publish, /secrets\.GHCR_PASSWORD/);
 	assert.match(
 		image,
 		/if: always\(\)\n\s+run: bash scripts\/verification\/development-image\.sh cleanup/,

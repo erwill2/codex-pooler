@@ -26,7 +26,7 @@ concurrency:
 jobs:
   tools:
     name: CI tools
-    if: github.repository == 'icoretech/codex-pooler'
+    if: github.repository == 'erwill2/codex-pooler'
     runs-on: ubuntu-26.04
     timeout-minutes: 20
     steps:
@@ -45,7 +45,7 @@ jobs:
   checks:
     name: ${{ matrix.name }}
     needs: tools
-    if: github.repository == 'icoretech/codex-pooler'
+    if: github.repository == 'erwill2/codex-pooler'
     runs-on: ubuntu-26.04
     timeout-minutes: 45
     strategy:
@@ -98,7 +98,7 @@ jobs:
   tests:
     name: Tests ${{ matrix.partition }}/4
     needs: tools
-    if: github.repository == 'icoretech/codex-pooler'
+    if: github.repository == 'erwill2/codex-pooler'
     runs-on: ubuntu-26.04
     timeout-minutes: 60
     strategy:
@@ -147,7 +147,7 @@ jobs:
   quality:
     name: Quality
     needs: [tools, checks, tests]
-    if: always() && github.repository == 'icoretech/codex-pooler'
+    if: always() && github.repository == 'erwill2/codex-pooler'
     runs-on: ubuntu-26.04
     timeout-minutes: 5
     steps:
@@ -166,7 +166,7 @@ jobs:
   image:
     name: Development image
     needs: quality
-    if: github.repository == 'icoretech/codex-pooler'
+    if: github.repository == 'erwill2/codex-pooler'
     runs-on: ubuntu-26.04
     timeout-minutes: 45
     steps:
@@ -188,8 +188,8 @@ jobs:
       - name: Build and publish main development image
         if: github.ref == 'refs/heads/main'
         env:
-          ICORETECH_REGISTRY_USER: ${{ secrets.ICORETECH_REGISTRY_USER }}
-          ICORETECH_REGISTRY_PASSWORD: ${{ secrets.ICORETECH_REGISTRY_PASSWORD }}
+          GHCR_USER: ${{ secrets.GHCR_USER }}
+          GHCR_PASSWORD: ${{ secrets.GHCR_PASSWORD }}
         run: bash scripts/verification/development-image.sh run
       - name: Remove owned image resources
         if: always()
@@ -206,7 +206,7 @@ jobs:
   gate:
     name: Development gate
     needs: [quality, image]
-    if: always() && github.repository == 'icoretech/codex-pooler'
+    if: always() && github.repository == 'erwill2/codex-pooler'
     runs-on: ubuntu-26.04
     timeout-minutes: 5
     steps:

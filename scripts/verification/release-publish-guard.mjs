@@ -47,7 +47,7 @@ export function releasePublication(
 	status,
 	releases,
 	registry = {},
-	repository = "icoretech/codex-pooler",
+	repository = "erwill2/codex-pooler",
 ) {
 	const selected = parseTag(tag);
 	if (developmentConclusion(sha, status, repository) !== "success")
@@ -140,7 +140,7 @@ const digestPattern = /^sha256:[a-f0-9]{64}$/;
 export async function registryEvidence(tag, options = {}) {
 	const selected = parseTag(tag);
 	const base = options.baseURL ?? "https://ghcr.io";
-	const repository = options.repository ?? "icoretech/codex-pooler";
+	const repository = options.repository ?? "erwill2/codex-pooler";
 	const timeoutMs = options.timeoutMs ?? 15_000;
 	const headers = { accept: [...manifestTypes, ...indexTypes].join(", ") };
 	const readJson = async (response) => {
@@ -376,7 +376,7 @@ async function main(args) {
 		JSON.parse(status),
 		releases.flat(),
 		registryState,
-		process.env.GITHUB_REPOSITORY || "icoretech/codex-pooler",
+		process.env.GITHUB_REPOSITORY || "erwill2/codex-pooler",
 	);
 	for (const [alias, state] of Object.entries(result.aliasStatus)) {
 		if (state === "registry_evidence_unavailable")
@@ -389,7 +389,7 @@ async function main(args) {
 			.map((value) => `type=raw,value=${value}`)
 			.join("\n");
 		const imageTags = result.imageTags
-			.map((value) => `ghcr.io/icoretech/codex-pooler:${value}`)
+			.map((value) => `ghcr.io/erwill2/codex-pooler:${value}`)
 			.join("\n");
 		await appendFile(
 			output,

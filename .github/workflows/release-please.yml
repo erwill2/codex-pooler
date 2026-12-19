@@ -13,7 +13,24 @@ permissions:
   pull-requests: write
 
 jobs:
+  # Forks can validate the proposed PR without granting write access to Actions.
+  preview:
+    if: github.repository == 'erwill2/codex-pooler' && vars.ENABLE_RELEASE_PLEASE != 'true'
+    runs-on: ubuntu-26.04
+    permissions:
+      contents: read
+      issues: read
+      pull-requests: read
+    steps:
+      - name: Preview release PR without creating it
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          npx --yes --ignore-scripts release-please@17.12.0 release-pr --dry-run \
+            --repo-url="$GITHUB_REPOSITORY" --target-branch=main --token="$GH_TOKEN"
+
   release-please:
+    if: github.repository == 'erwill2/codex-pooler' && vars.ENABLE_RELEASE_PLEASE == 'true'
     runs-on: ubuntu-26.04
     outputs:
       release_created: ${{ steps.release.outputs.release_created }}

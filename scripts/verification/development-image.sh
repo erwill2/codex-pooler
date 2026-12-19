@@ -12,9 +12,9 @@ case "$mode" in
   *) usage >&2; exit 1 ;;
 esac
 
-registry=registry.icorete.ch
-image="$registry/icoretech/codex-pooler"
-source_url=https://github.com/icoretech/codex-pooler
+registry=ghcr.io
+image="$registry/erwill2/codex-pooler"
+source_url=https://github.com/erwill2/codex-pooler
 current_main_revision() {
   local remote pattern=$'^[0-9a-f]{40}\trefs/heads/main$'
   remote=$(GIT_TERMINAL_PROMPT=0 git ls-remote --exit-code "$source_url" refs/heads/main) || fail 'cannot resolve current main revision'
@@ -44,10 +44,10 @@ if [[ $mode == rehearse || ( $mode == cleanup && ${CI_REHEARSAL:-} == true ) ]];
   image=pooler-ci-rehearsal
   revision_label="snapshot:$content_hash"
   # Rehearsal never authenticates or publishes, including in an inherited CI shell.
-  unset ICORETECH_REGISTRY_USER ICORETECH_REGISTRY_PASSWORD GITHUB_TOKEN GH_TOKEN
+  unset GHCR_USER GHCR_PASSWORD GITHUB_TOKEN GH_TOKEN
 else
   [[ ${CI_REHEARSAL:-false} != true ]] || fail 'use rehearse for snapshot builds'
-  [[ ${GITHUB_REPOSITORY:-} == icoretech/codex-pooler ]] || fail 'unexpected repository'
+  [[ ${GITHUB_REPOSITORY:-} == erwill2/codex-pooler ]] || fail 'unexpected repository'
   case "${GITHUB_EVENT_NAME:-}:${GITHUB_REF:-}" in
     push:refs/heads/*|workflow_dispatch:refs/heads/feat/tolgee-translations-*) ;;
     *) fail 'only branch pushes or translation branch dispatches are allowed' ;;
@@ -144,7 +144,7 @@ if [[ $rehearsal == true ]]; then
 else
   [[ $(git rev-parse HEAD) == "$revision" ]] || fail 'checkout does not match event revision'
   if [[ $GITHUB_REF == refs/heads/main ]]; then
-    [[ -n ${ICORETECH_REGISTRY_USER:-} && -n ${ICORETECH_REGISTRY_PASSWORD:-} ]] || fail 'main publication requires registry credentials'
+    [[ -n ${GHCR_USER:-} && -n ${GHCR_PASSWORD:-} ]] || fail 'main publication requires registry credentials'
   fi
   evidence="$(git rev-parse --show-toplevel)/tmp/ci-results/github-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
 fi
@@ -232,8 +232,8 @@ if [[ $publish_eligible == true ]]; then
   [[ $main_revision == "$revision" ]] || publish_eligible=false
 fi
 if [[ $publish_eligible == true ]]; then
-  printf '%s' "$ICORETECH_REGISTRY_PASSWORD" | docker login "$registry" --username "$ICORETECH_REGISTRY_USER" --password-stdin
-  unset ICORETECH_REGISTRY_PASSWORD
+  printf '%s' "$GHCR_PASSWORD" | docker login "$registry" --username "$GHCR_USER" --password-stdin
+  unset GHCR_PASSWORD
   : > "$evidence/image-push.log"
   chmod 0644 "$evidence/image-push.log"
   docker push "$image:$tag" | tee "$evidence/image-push.log"
