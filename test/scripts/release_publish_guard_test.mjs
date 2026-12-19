@@ -13,6 +13,11 @@ import { successEvidence } from "./support/release_ci_fixture.mjs";
 
 const sha = "a".repeat(40);
 const success = successEvidence("icoretech/codex-pooler", sha);
+// The CLI must see the repository named by the fixture, even on a fork.
+const cliOptions = {
+	encoding: "utf8",
+	env: { ...process.env, GITHUB_REPOSITORY: success.repository },
+};
 const absentAliases = {
 	versionTag: { state: "missing" },
 	latest: { state: "missing" },
@@ -122,14 +127,19 @@ test("CLI writes reviewed tags and refuses failed evidence without modifying its
 		registryPath,
 		output,
 	];
-	const result = JSON.parse(
-		execFileSync(process.execPath, args, { encoding: "utf8" }),
-	);
+	const result = JSON.parse(execFileSync(process.execPath, args, cliOptions));
 	assert.deepEqual(result.tags, ["0.10.0", "0.10", "latest"]);
 	const written = readFileSync(output, "utf8");
 	assert.ok(written.includes("type=raw,value=latest\nRELEASE_TAGS\n"));
+	const mismatch = spawnSync(process.execPath, args, {
+		...cliOptions,
+		env: { ...process.env, GITHUB_REPOSITORY: "other/fork" },
+	});
+	assert.notEqual(mismatch.status, 0);
+	assert.match(mismatch.stderr, /CI evidence does not describe this repository/);
+	assert.equal(readFileSync(output, "utf8"), written);
 	writeFileSync(statusPath, JSON.stringify({ sha, statuses: [] }));
-	assert.notEqual(spawnSync(process.execPath, args).status, 0);
+	assert.notEqual(spawnSync(process.execPath, args, cliOptions).status, 0);
 	assert.equal(readFileSync(output, "utf8"), written);
 });
 
@@ -482,7 +492,7 @@ for (const mode of [
 				join(root, "registry"),
 				join(root, "output"),
 			],
-			{ encoding: "utf8" },
+			cliOptions,
 		);
 		assert.equal(cli.status, 0);
 		assert.deepEqual(JSON.parse(cli.stdout).tags, result.tags);
@@ -626,7 +636,7 @@ test("CLI refuses unreadable or malformed immutable registry evidence", (t) => {
 				join(root, "releases"),
 				join(root, "registry"),
 			],
-			{ encoding: "utf8" },
+			cliOptions,
 		);
 		assert.notEqual(cli.status, 0);
 		assert.match(cli.stderr, /immutable/);
