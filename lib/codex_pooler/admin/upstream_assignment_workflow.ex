@@ -123,9 +123,7 @@ defmodule CodexPooler.Admin.UpstreamAssignmentWorkflow do
   end
 
   defp catalog_enqueue_error_code(%Ecto.Changeset{}), do: "invalid_job"
-  defp catalog_enqueue_error_code(%{code: code}) when is_atom(code), do: Atom.to_string(code)
   defp catalog_enqueue_error_code(reason) when is_atom(reason), do: Atom.to_string(reason)
-  defp catalog_enqueue_error_code(_reason), do: "unknown"
 
   defp workflow_error(code, message), do: %{code: code, message: message}
 end

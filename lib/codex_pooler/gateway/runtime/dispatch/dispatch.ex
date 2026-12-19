@@ -340,7 +340,7 @@ defmodule CodexPooler.Gateway.Runtime.Dispatch do
 
     routing_attempt_metadata =
       if reserve_mode? do
-        metadata = selection.attempt_metadata || %{}
+        metadata = selection.attempt_metadata
         routing = Map.get(metadata, "routing", %{})
         Map.put(metadata, "routing", Map.put(routing, "quota_lane", "gpt_reserve"))
       else

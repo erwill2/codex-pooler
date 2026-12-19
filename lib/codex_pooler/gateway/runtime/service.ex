@@ -465,8 +465,8 @@ defmodule CodexPooler.Gateway.Runtime.Service do
     priorities =
       Enum.map(candidates, fn {assignment, _identity} ->
         case ModelMetadata.selected_assignment_metadata(model, assignment.id) do
-          %{} = metadata -> Map.get(metadata, "priority")
-          _invalid -> nil
+          %{"priority" => priority} -> priority
+          _metadata -> nil
         end
       end)
       |> Enum.filter(&is_integer/1)
